@@ -1,0 +1,39 @@
+{
+  "name": "neon-relay",
+  "version": "0.1.0",
+  "description": "Zero-dependency terminal coding agent for Gemini 4 Neon with step-by-step audit protocoling and Linux/shell training dataset export.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "neon-relay": "./neon.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node neon.mjs",
+    "test": "node --test",
+    "check": "node --check neon.mjs audit.mjs context.mjs gemini-stream.mjs queue.mjs terminal.mjs tools.mjs"
+  },
+  "keywords": [
+    "cli",
+    "coding-agent",
+    "gemini",
+    "terminal",
+    "audit-log",
+    "linux",
+    "shell",
+    "agent-training",
+    "jsonl",
+    "rlhf",
+    "sft"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alexanderfrey/neon-relay.git"
+  },
+  "homepage": "https://github.com/alexanderfrey/neon-relay#readme",
+  "bugs": {
+    "url": "https://github.com/alexanderfrey/neon-relay/issues"
+  }
+}
