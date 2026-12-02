@@ -16,6 +16,7 @@ const secretPatterns = [
   [/sk-(?:proj-)?[0-9A-Za-z_-]{20,}/g, '[redacted]'],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1[redacted]'],
   [/\b(x-goog-api-key\s*[:=]\s*)[^\s'"]+/gi, '$1[redacted]'],
+  [/\b\d{6,14}:[A-Za-z0-9_-]{30,}\b/g, '[redacted]'],
 ];
 
 export function defaultAuditDir(env = process.env) {

@@ -19,7 +19,8 @@ Neon Relay runs straight from Node.js 22+ with no build step and no `node_module
 - **Live human feedback tagging** — Label turns inline during a session (`/audit tag good`, `/audit tag bad "wrong flag"`) for filtering and preference datasets.
 - **Smart tool execution** — Batches independent read-only tools (`list_directory`, `read_file`, `search_files`) in parallel while running `shell` commands sequentially with optional interactive approval (`--confirm`) and collapsible previews (`/expand`).
 - **400k-token context compaction** — Automatically summarizes older history inline or in the background at the 400,000-token threshold without losing your active request.
-- **Voice input & multiline paste** — Supports bracketed paste, stdin piping, and `/voice` recording via FFmpeg on macOS.
+- **Remote control via Telegram** — Run `neon-relay --telegram` on a remote Linux/macOS machine and control it from your iPhone (text + voice notes, inline shell approval buttons, live step updates, 👍/👎 training tags) with outbound long-polling and zero open ports.
+- **Voice input & multiline paste** — Supports bracketed paste, stdin piping, Telegram voice notes, and `/voice` recording via FFmpeg on macOS.
 
 ---
 
@@ -87,6 +88,9 @@ git diff | neon-relay --confirm "Review this diff for potential bugs."
 | `--export-audit <file\|dir>` | — | — | Export raw audit JSONL file(s) to training JSONL and exit (offline) |
 | `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories` or `shell` |
 | `--export-out <file>` | — | `stdout` | Output file for `--export-audit` |
+| `--telegram` | — | off | Run as a remote Telegram bot relay (outbound long-polling, no open ports) |
+| `--telegram-token <tok>` | `TELEGRAM_BOT_TOKEN` | — | Bot token from `@BotFather` |
+| `--telegram-user <id>` | `TELEGRAM_ALLOWED_USERS` | — | Allowlisted numeric Telegram user ID(s) (repeatable or comma-separated) |
 | `-h, --help` | — | — | Show CLI usage and slash commands |
 | — | `NO_COLOR=1` | — | Disable ANSI colors for monochrome output |
 
@@ -117,6 +121,46 @@ While running interactively, slash commands take effect immediately even if a ba
 - **Ctrl-C with text in prompt** — clears your current draft without interrupting running background work
 - **Ctrl-C on empty prompt** — cancels the active turn and clears queued instructions
 - **Ctrl-C twice while idle** (or **Ctrl-D**) — exits cleanly
+
+---
+
+## Remote Control via Telegram (iPhone / Mobile)
+
+Run `neon-relay` on a remote Linux or macOS server and control it from Telegram on your phone—no public IP, no firewall ports, and no extra npm packages required (uses outbound HTTPS long-polling).
+
+### 1. Create your bot (~2 minutes)
+
+1. Message **`@BotFather`** on Telegram → run `/newbot` → copy your bot token.
+2. Add it to `.env` on your remote machine:
+   ```sh
+   GEMINI_API_KEY=...
+   TELEGRAM_BOT_TOKEN=123456789:AA...
+   ```
+3. Start Neon Relay in Telegram mode (leave `TELEGRAM_ALLOWED_USERS` unset the first time if you don't know your numeric user ID yet):
+   ```sh
+   neon-relay --telegram -C ~/Projects/my-project
+   ```
+4. Send any message to your new bot on Telegram. Because no allowlist is set yet, it **refuses to run anything** and replies with your numeric Telegram user ID.
+5. Lock the bot strictly to your ID in `.env` and restart:
+   ```sh
+   TELEGRAM_ALLOWED_USERS=123456789
+   ```
+
+### 2. Run persistently on a remote machine
+
+```sh
+# Inside tmux (recommended for quick setup)
+tmux new -s neon 'neon-relay --telegram --confirm -C ~/Projects/my-project'
+```
+
+Pass `--confirm` (or run `/auto off` in Telegram) to get **✅ Run / ⚡ Always / ❌ Decline** inline buttons before shell commands execute.
+
+### What works from Telegram
+
+- **Text & iPhone voice notes** — Send text prompts or record Telegram voice notes (downloaded and sent natively to Gemini as `audio/ogg`, no `ffmpeg` required).
+- **Live progress updates** — Typing indicator + editable status message tracking each round, file read, search, and shell exit code.
+- **Training feedback buttons** — Every completed reply includes **👍 Good / 👎 Bad** buttons that write `turn.annotation` events straight into your `~/.neon/audit/` JSONL log.
+- **Slash commands** — `/status`, `/effort`, `/auto`, `/queue`, `/audit`, `/cancel`, `/reset`, `/help`.
 
 ---
 
@@ -217,7 +261,9 @@ neon-relay --export-audit ~/.neon/audit \
 
 | File | Responsibility |
 | --- | --- |
-| `neon.mjs` | CLI entrypoint, Gemini SSE requests with retry/backoff, turn loop, shell execution, slash commands, voice capture |
+| `neon.mjs` | CLI entrypoint, interactive terminal UI, voice capture, flag routing (`--telegram`, `--export-audit`) |
+| `agent.mjs` | Shared Gemini streaming client, retry/backoff, 24-round tool loop, shell execution, context compaction |
+| `telegram.mjs` | Zero-dependency Telegram Bot API long-polling relay, allowlist auth, voice download, inline approval & feedback buttons |
 | `audit.mjs` | Append-only JSONL audit logger, secret/blob sanitization, OS/Git environment capture, offline trajectory & shell dataset exporter |
 | `tools.mjs` | Workspace-sandboxed `list_directory`, `read_file`, `search_files`, protected-path filtering, parallel batch scheduler |
 | `context.mjs` | Token accounting, 400k-token compression planning, transcript serialization, background compactor |

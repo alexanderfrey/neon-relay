@@ -332,6 +332,7 @@ export function helpText(output) {
     ['/help', 'Show commands'],
   ];
   return style.accent('Neon') + '\n  neon.mjs [--workspace DIR] [--effort LEVEL] [--confirm] [--audit PATH|--no-audit] ["prompt"]\n' +
+    '  neon.mjs --telegram [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
     '  neon.mjs --export-audit PATH [--export-format trajectories|shell] [--export-out FILE]\n\n' +
     'Type or paste a message, then press Enter. The prompt stays active while instructions run; follow-ups queue in order.\n' +
     commands.map(([key, description]) => output.columns && output.columns < 52
