@@ -150,12 +150,13 @@ journalctl --user -u neon-relay -f
 
 ### What you can do from Telegram
 
-- **Text & iPhone voice notes** — Send any instruction as text or hold the mic icon to send a Telegram voice note (downloaded and sent natively to Gemini as `audio/ogg`—no `ffmpeg` needed).
+- **Text, voice notes, screenshots & files** — Send text, hold the mic icon for a voice note (`audio/ogg`—no `ffmpeg` needed), attach screenshots/photos, or upload PDFs and UTF-8 code/log files.
+- **Formatted code & Markdown replies** — Replies render with Telegram HTML formatting (`<pre><code>` blocks with Telegram’s built-in Copy button, inline code, bold, links, and blockquotes) with automatic plain-text fallback.
 - **Interactive questions with buttons** — When Neon needs clarification or a decision (`ask_user`), it sends tappable inline buttons in Telegram (and you can always reply with custom text instead).
 - **Interactive shell approvals** — Start with `--confirm` (or toggle `/auto off` in chat) to review proposed shell commands with **✅ Run / ⚡ Always / ❌ Decline** buttons before execution.
-- **Live step updates & queuing** — See typing status and a live progress message updating with each round, file read, search, and shell exit code. Send follow-up prompts while a task is running to queue them in order.
+- **Live step updates, one-tap cancel & queuing** — See typing status and a live progress message with a **⛔ Cancel** button updating on each round, file read, search, and shell exit code. Send follow-up prompts while a task is running to queue them in order.
 - **Optional 👍/👎 training tags** — Completed replies include **👍 Good / 👎 Bad** buttons that write `turn.annotation` labels directly into your audit JSONL log. Toggle them off/on anytime with `/feedback off` / `/feedback on` (or start with `--no-feedback-buttons` / `TELEGRAM_FEEDBACK_BUTTONS=0`).
-- **Telegram slash commands** — `/status`, `/effort`, `/auto`, `/feedback`, `/queue`, `/audit`, `/cancel`, `/reset`, `/help`.
+- **Native `/` command menu & button pickers** — Commands auto-populate Telegram’s `/` menu on startup (`setMyCommands`); `/effort` and `/auto` open tappable inline button pickers.
 
 ---
 

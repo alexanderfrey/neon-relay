@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createAgentSession, createRedactor } from './agent.mjs';
 import { createAuditLogger, parseAuditJsonl } from './audit.mjs';
-import { buildQuestionKeyboard, createTelegramApi, createTelegramRelay, parseAllowedUsers, splitTelegramText } from './telegram.mjs';
+import { buildQuestionKeyboard, createTelegramApi, createTelegramRelay, markdownToTelegramHtml, parseAllowedUsers, runTelegramPolling, splitTelegramMarkdown, splitTelegramText, telegramBotCommands } from './telegram.mjs';
 
 function makeSseResponse(events) {
   const body = events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('');
@@ -710,4 +710,268 @@ test('relay accepts custom text replies and /cancel for pending ask_user questio
 
   assert.equal(relay.pendingQuestions.size, 0);
   assert.ok(api.edits.some(e => e.text.includes('⛔ Question cancelled')));
+});
+
+test('markdownToTelegramHtml converts code blocks, inline code, formatting, links, and blockquotes safely', () => {
+  const md = [
+    '### Fix Summary',
+    '',
+    'Updated `my_helper_fn<T>` with **bold** and *italic* text (keeping snake_case_name intact) plus ~~old~~.',
+    '> Quote with <tag> & ampersand',
+    '',
+    '[Docs](https://example.com/a?x=1&y=2)',
+    '',
+    '```js',
+    'const x = a < b && c > 0;',
+    '```',
+  ].join('\n');
+
+  const html = markdownToTelegramHtml(md);
+  assert.match(html, /<b>Fix Summary<\/b>/);
+  assert.match(html, /<code>my_helper_fn&lt;T&gt;<\/code>/);
+  assert.match(html, /<b>bold<\/b> and <i>italic<\/i> text \(keeping snake_case_name intact\)/);
+  assert.match(html, /<s>old<\/s>/);
+  assert.match(html, /<blockquote>Quote with &lt;tag&gt; &amp; ampersand<\/blockquote>/);
+  assert.match(html, /<a href="https:\/\/example\.com\/a\?x=1&amp;y=2">Docs<\/a>/);
+  assert.match(html, /<pre><code class="language-js">const x = a &lt; b &amp;&amp; c &gt; 0;<\/code><\/pre>/);
+});
+
+test('splitTelegramMarkdown balances fenced code blocks across chunks and createTelegramApi falls back on HTML parse errors', async () => {
+  const longCode = '```py\n' + 'print("hello world")\n'.repeat(20) + '```';
+  const chunks = splitTelegramMarkdown(longCode, 120);
+  assert.ok(chunks.length >= 2);
+  for (const chunk of chunks) {
+    assert.ok(chunk.startsWith('```py\n'));
+    assert.ok(chunk.endsWith('\n```'));
+  }
+
+  // Test real createTelegramApi sendMessage with format: markdown + fallback on HTTP 400 parse error
+  const calls = [];
+  let failFirstHtml = true;
+  const api = createTelegramApi('123456:AAFakeTokenValue_1234567890abcdef', {
+    fetchImpl: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      calls.push(body);
+      if (body.parse_mode === 'HTML' && failFirstHtml) {
+        failFirstHtml = false;
+        return new Response(JSON.stringify({ ok: false, description: "Bad Request: can't parse entities" }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: calls.length } }), { status: 200 });
+    },
+  });
+
+  // First call triggers HTML -> HTTP 400 -> plain-text fallback
+  await api.sendMessage(42, '**Hello** `world`', { format: 'markdown' });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].parse_mode, 'HTML');
+  assert.equal(calls[0].text, '<b>Hello</b> <code>world</code>');
+  assert.equal(calls[1].parse_mode, undefined);
+  assert.equal(calls[1].text, '**Hello** `world`');
+
+  // Second call succeeds directly with HTML
+  await api.sendMessage(42, '**OK**', { format: 'markdown' });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].parse_mode, 'HTML');
+  assert.equal(calls[2].text, '<b>OK</b>');
+});
+
+test('relay handles Telegram photos and document attachments (PDF, UTF-8 text, and rejects binaries)', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-media-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const capturedRequests = [];
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    fetchImpl: async (_url, opts) => {
+      capturedRequests.push(JSON.parse(opts.body));
+      return makeSseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: 'Inspected attachment.' }] },
+          finishReason: 'STOP',
+        }],
+      }]);
+    },
+  });
+
+  const api = createFakeTelegramApi();
+  api.files.set('photo-lg', { path: 'photos/screen.png', bytes: Buffer.from('PNG_BYTES') });
+  api.files.set('doc-pdf', { path: 'docs/spec.pdf', bytes: Buffer.from('%PDF-1.7') });
+  api.files.set('doc-log', { path: 'docs/error.log', bytes: Buffer.from('TypeError: boom at line 42\n') });
+  api.files.set('doc-bin', { path: 'docs/archive.zip', bytes: Buffer.from([0x50, 0x4b, 0x00, 0x04]) });
+
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // 1. Photo (uses largest variant)
+  await relay.handleUpdate({
+    update_id: 80,
+    message: {
+      chat: { id: 42 },
+      from: { id: 42 },
+      caption: 'Why is this misaligned?',
+      photo: [
+        { file_id: 'photo-sm', file_size: 10 },
+        { file_id: 'photo-lg', file_size: 50 },
+      ],
+    },
+  });
+  await relay.turnQueue.waitForIdle();
+  const photoParts = capturedRequests[0].contents[0].parts;
+  assert.equal(photoParts[0].text, 'Why is this misaligned?');
+  assert.equal(photoParts[1].inlineData.mimeType, 'image/png');
+  assert.equal(Buffer.from(photoParts[1].inlineData.data, 'base64').toString('utf8'), 'PNG_BYTES');
+
+  // 2. PDF document -> inlineData
+  await relay.handleUpdate({
+    update_id: 81,
+    message: {
+      chat: { id: 42 },
+      from: { id: 42 },
+      document: { file_id: 'doc-pdf', file_name: 'spec.pdf', mime_type: 'application/pdf', file_size: 8 },
+    },
+  });
+  await relay.turnQueue.waitForIdle();
+  const pdfParts = capturedRequests[1].contents.at(-1).parts;
+  assert.equal(pdfParts[1].inlineData.mimeType, 'application/pdf');
+
+  // 3. UTF-8 text/log document -> embedded text
+  await relay.handleUpdate({
+    update_id: 82,
+    message: {
+      chat: { id: 42 },
+      from: { id: 42 },
+      caption: 'Explain this stack trace',
+      document: { file_id: 'doc-log', file_name: 'error.log', mime_type: 'text/plain', file_size: 27 },
+    },
+  });
+  await relay.turnQueue.waitForIdle();
+  const logText = capturedRequests[2].contents.at(-1).parts[0].text;
+  assert.match(logText, /Explain this stack trace/);
+  assert.match(logText, /Begin attached file: error\.log/);
+  assert.match(logText, /TypeError: boom at line 42/);
+
+  // 4. Binary document -> rejected cleanly without calling Gemini
+  await relay.handleUpdate({
+    update_id: 83,
+    message: {
+      chat: { id: 42 },
+      from: { id: 42 },
+      document: { file_id: 'doc-bin', file_name: 'archive.zip', mime_type: 'application/zip', file_size: 4 },
+    },
+  });
+  assert.equal(capturedRequests.length, 3);
+  assert.match(api.sent.at(-1).text, /Unsupported file/);
+});
+
+test('relay provides /effort and /auto button pickers, registers bot commands, and supports live Cancel button', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-ui-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let unblockTurn;
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    initialEffort: 'default',
+    initialAutoApprove: true,
+    fetchImpl: async (_url, opts) => new Promise((resolve, reject) => {
+      opts.signal?.addEventListener('abort', () => reject(opts.signal.reason || new Error('aborted')), { once: true });
+      unblockTurn = () => resolve(makeSseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: 'Done!' }] },
+          finishReason: 'STOP',
+        }],
+      }]));
+    }),
+  });
+
+  const api = createFakeTelegramApi();
+  let registeredCommands = null;
+  api.setMyCommands = async commands => { registeredCommands = commands; };
+  api.getUpdates = async (_opts, signal) => {
+    // Abort right after first poll check to test startup command registration
+    return [];
+  };
+
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // 1. runTelegramPolling registers slash commands via setMyCommands
+  const pollController = new AbortController();
+  api.getUpdates = async () => { pollController.abort(); return []; };
+  await runTelegramPolling({ api, relay, signal: pollController.signal, log: () => {}, allowedUsers: new Set(['42']) });
+  assert.deepEqual(registeredCommands, telegramBotCommands);
+
+  // 2. /effort opens interactive picker and button tap updates effort
+  await relay.handleUpdate({
+    update_id: 90,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/effort' },
+  });
+  const effortMsg = api.sent.at(-1);
+  assert.match(effortMsg.text, /Effort level: default/);
+  assert.equal(effortMsg.extra.reply_markup.inline_keyboard[0][0].text, '✓ default');
+
+  await relay.handleUpdate({
+    update_id: 91,
+    callback_query: {
+      id: 'cb-eff',
+      from: { id: 42 },
+      data: 'set:effort:high',
+      message: { chat: { id: 42 }, message_id: effortMsg.message_id },
+    },
+  });
+  assert.equal(session.getEffort(), 'high');
+  assert.ok(api.edits.some(e => e.messageId === effortMsg.message_id && e.text === 'Effort level: high'));
+
+  // 3. /auto opens interactive picker and button tap switches to confirm mode
+  await relay.handleUpdate({
+    update_id: 92,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/auto' },
+  });
+  const autoMsg = api.sent.at(-1);
+  assert.match(autoMsg.text, /Shell auto-approve: ON/);
+  await relay.handleUpdate({
+    update_id: 93,
+    callback_query: {
+      id: 'cb-auto',
+      from: { id: 42 },
+      data: 'set:auto:off',
+      message: { chat: { id: 42 }, message_id: autoMsg.message_id },
+    },
+  });
+  assert.equal(session.getAutoApprove(), false);
+
+  // 4. Running task shows ⛔ Cancel button on status message; tapping it cancels the task and clears the button
+  await relay.handleUpdate({
+    update_id: 94,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'Run long task' },
+  });
+  for (let i = 0; i < 50 && !unblockTurn; i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  const statusMsg = api.sent.find(m => m.text.includes('Task #1 started'));
+  assert.ok(statusMsg);
+  assert.equal(statusMsg.extra.reply_markup.inline_keyboard[0][0].callback_data, 'cancel:1');
+
+  await relay.handleUpdate({
+    update_id: 95,
+    callback_query: { id: 'cb-cancel', from: { id: 42 }, data: 'cancel:1' },
+  });
+  await relay.turnQueue.waitForIdle();
+
+  const finalStatusEdit = api.edits.filter(e => e.messageId === statusMsg.message_id).at(-1);
+  assert.match(finalStatusEdit.text, /Task #1 cancelled/);
+  assert.equal(finalStatusEdit.extra?.reply_markup, undefined);
 });

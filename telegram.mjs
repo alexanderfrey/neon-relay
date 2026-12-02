@@ -5,7 +5,22 @@ import { defaultExportPath, exportAuditFile } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 
 const maxTelegramMessageLength = 4000;
+const maxTelegramHtmlLength = 4096;
 const defaultMaxVoiceBytes = 4 * 1024 * 1024;
+const defaultMaxAttachmentBytes = 10 * 1024 * 1024;
+const maxTextDocumentBytes = 256 * 1024;
+
+export const telegramBotCommands = [
+  { command: 'status', description: 'Show model, workspace, queue & audit status' },
+  { command: 'effort', description: 'Choose thinking effort level' },
+  { command: 'auto', description: 'Toggle shell command auto-approval' },
+  { command: 'feedback', description: 'Toggle 👍/👎 training buttons on replies' },
+  { command: 'queue', description: 'Show or clear queued tasks' },
+  { command: 'audit', description: 'Audit log status, pause/resume, tag or export' },
+  { command: 'cancel', description: 'Cancel active task and clear queue' },
+  { command: 'reset', description: 'Clear conversation history' },
+  { command: 'help', description: 'Show commands and usage' },
+];
 
 export function parseAllowedUsers(inputs = []) {
   const list = Array.isArray(inputs) ? inputs : [inputs];
@@ -44,6 +59,131 @@ export function splitTelegramText(text, limit = maxTelegramMessageLength) {
   return chunks.filter(Boolean);
 }
 
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeHtmlAttr(text) {
+  return escapeHtml(text).replace(/"/g, '&quot;');
+}
+
+export function splitTelegramMarkdown(text, limit = 3500) {
+  const input = String(text ?? '');
+  if (!input) return [];
+  if (input.length <= limit) return [input];
+
+  const chunks = [];
+  let remaining = input;
+  while (remaining.length > limit) {
+    const window = remaining.slice(0, limit);
+    let cut = window.lastIndexOf('\n\n');
+    if (cut < Math.floor(limit * 0.4)) cut = window.lastIndexOf('\n');
+    if (cut < Math.floor(limit * 0.4)) cut = window.lastIndexOf(' ');
+    if (cut <= 0) cut = limit;
+
+    let piece = remaining.slice(0, cut).trimEnd();
+    let rest = remaining.slice(cut).replace(/^\n+/, '');
+
+    // Keep fenced code blocks balanced when splitting across Telegram messages.
+    let openFence = null;
+    for (const line of piece.split('\n')) {
+      const m = line.match(/^```([a-zA-Z0-9_+-]*)\s*$/);
+      if (m) {
+        if (openFence === null) openFence = m[1] || '';
+        else if (!m[1]) openFence = null;
+      }
+    }
+    if (openFence !== null) {
+      piece += '\n```';
+      rest = '```' + openFence + '\n' + rest;
+    }
+    if (piece) chunks.push(piece);
+    remaining = rest;
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks.filter(Boolean);
+}
+
+export function markdownToTelegramHtml(markdown) {
+  const input = String(markdown ?? '').replace(/\r\n?/g, '\n');
+  if (!input) return '';
+
+  const placeholders = [];
+  const stash = html => {
+    const token = `\x00TGPH${placeholders.length}\x00`;
+    placeholders.push(html);
+    return token;
+  };
+
+  // 1. Fenced code blocks
+  let text = input.replace(/(^|\n)```([a-zA-Z0-9_+-]*)?[ \t]*\n([\s\S]*?)\n```(?=[ \t]*(?:\n|$))/g, (_m, lead, lang, code) => {
+    const escapedCode = escapeHtml(code);
+    const block = lang
+      ? `<pre><code class="language-${escapeHtmlAttr(lang)}">${escapedCode}</code></pre>`
+      : `<pre>${escapedCode}</pre>`;
+    return lead + stash(block);
+  });
+
+  // 2. Inline code spans
+  text = text.replace(/`([^`\n]+)`/g, (_m, code) => stash(`<code>${escapeHtml(code)}</code>`));
+
+  // 3. Escape remaining prose
+  text = escapeHtml(text);
+
+  // 4. Markdown links [label](https://...) (text is already HTML-escaped in step 3)
+  text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
+    stash(`<a href="${url.replace(/"/g, '&quot;')}">${label}</a>`),
+  );
+
+  // 5. Blockquotes (consecutive lines starting with >)
+  text = text.replace(/(?:^|\n)((?:&gt;[ \t]?.*(?:\n|$))+)/g, (match, block) => {
+    const inner = block
+      .replace(/\n$/, '')
+      .split('\n')
+      .map(line => line.replace(/^&gt;[ \t]?/, ''))
+      .join('\n');
+    const prefix = match.startsWith('\n') ? '\n' : '';
+    const suffix = block.endsWith('\n') ? '\n' : '';
+    return `${prefix}<blockquote>${inner}</blockquote>${suffix}`;
+  });
+
+  // 6. Headings (# Heading -> bold)
+  text = text.replace(/^#{1,6}[ \t]+(.+)$/gm, '<b>$1</b>');
+
+  // 7. Bold, strikethrough, and italic (skip underscore italics so snake_case stays intact)
+  text = text.replace(/\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*/g, '<b>$1</b>');
+  text = text.replace(/~~(?=\S)([^~\n]+?)(?<=\S)~~/g, '<s>$1</s>');
+  text = text.replace(/(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)/g, '<i>$1</i>');
+
+  // 8. Restore placeholders
+  for (let i = placeholders.length - 1; i >= 0; i--) {
+    text = text.replaceAll(`\x00TGPH${i}\x00`, placeholders[i]);
+  }
+  return text;
+}
+
+function inferMimeFromPath(filePath = '', fallback = 'application/octet-stream') {
+  const lower = String(filePath).toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  return fallback;
+}
+
+function isInlineMultimodalMime(mimeType = '') {
+  const mime = String(mimeType).toLowerCase();
+  return (
+    mime === 'application/pdf' ||
+    mime.startsWith('image/') ||
+    mime.startsWith('audio/')
+  );
+}
+
 export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } = {}) {
   if (!token || !String(token).trim()) {
     throw Error('Missing Telegram bot token. Set TELEGRAM_BOT_TOKEN in your environment or .env, or pass --telegram-token.');
@@ -77,7 +217,43 @@ export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } 
   }
 
   async function sendMessage(chatId, text, extra = {}) {
+    const { format = 'plain', ...apiExtra } = extra || {};
     const safeText = redact(String(text ?? ''));
+    if (!safeText) return [];
+
+    if (format === 'markdown') {
+      const chunks = splitTelegramMarkdown(safeText, 3500);
+      if (!chunks.length) return [];
+      const sent = [];
+      for (let i = 0; i < chunks.length; i++) {
+        const isLast = i === chunks.length - 1;
+        const html = markdownToTelegramHtml(chunks[i]);
+        if (html.length <= maxTelegramHtmlLength) {
+          try {
+            sent.push(await call('sendMessage', {
+              chat_id: chatId,
+              text: html,
+              parse_mode: 'HTML',
+              ...(isLast ? apiExtra : {}),
+            }));
+            continue;
+          } catch (error) {
+            if (!/parse entities|HTTP 400/i.test(error.message)) throw error;
+          }
+        }
+        const fallbackChunks = splitTelegramText(chunks[i]);
+        for (let j = 0; j < fallbackChunks.length; j++) {
+          const isFallbackLast = isLast && j === fallbackChunks.length - 1;
+          sent.push(await call('sendMessage', {
+            chat_id: chatId,
+            text: fallbackChunks[j],
+            ...(isFallbackLast ? apiExtra : {}),
+          }));
+        }
+      }
+      return sent;
+    }
+
     const chunks = splitTelegramText(safeText);
     if (!chunks.length) return [];
     const sent = [];
@@ -86,7 +262,7 @@ export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } 
       const body = {
         chat_id: chatId,
         text: chunks[i],
-        ...(isLast ? extra : {}),
+        ...(isLast ? apiExtra : {}),
       };
       sent.push(await call('sendMessage', body));
     }
@@ -146,17 +322,18 @@ export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } 
     }
     const contentLength = Number(response.headers.get('content-length'));
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-      throw Error(`Voice attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+      throw Error(`Attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
     }
     const buf = Buffer.from(await response.arrayBuffer());
     if (buf.length > maxBytes) {
-      throw Error(`Voice attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+      throw Error(`Attachment exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
     }
     return buf;
   }
 
   return {
     getMe: signal => call('getMe', {}, signal, 15000),
+    setMyCommands: (commands, signal) => call('setMyCommands', { commands }, signal, 15000),
     getUpdates: ({ offset = 0, timeout = 30, allowedUpdates = ['message', 'callback_query'] } = {}, signal) =>
       call('getUpdates', { offset, timeout, allowed_updates: allowedUpdates }, signal, (timeout + 20) * 1000),
     sendMessage,
@@ -218,6 +395,28 @@ function formatQuestionMessage(question, options = []) {
   return lines.join('\n');
 }
 
+function effortPickerMarkup(current) {
+  const btn = level => ({
+    text: level === current ? `✓ ${level}` : level,
+    callback_data: `set:effort:${level}`,
+  });
+  return {
+    inline_keyboard: [
+      effortLevels.slice(0, 3).map(btn),
+      effortLevels.slice(3).map(btn),
+    ],
+  };
+}
+
+function autoPickerMarkup(enabled) {
+  return {
+    inline_keyboard: [[
+      { text: enabled ? '✓ Auto-approve ON' : 'Auto-approve ON', callback_data: 'set:auto:on' },
+      { text: !enabled ? '✓ Confirm shell' : 'Confirm shell', callback_data: 'set:auto:off' },
+    ]],
+  };
+}
+
 export function createTelegramRelay({
   api,
   session,
@@ -228,6 +427,7 @@ export function createTelegramRelay({
   statusThrottleMs = 900,
   typingIntervalMs = 4500,
   maxVoiceBytes = defaultMaxVoiceBytes,
+  maxAttachmentBytes = defaultMaxAttachmentBytes,
   initialFeedbackButtons = true,
 } = {}) {
   const pendingApprovals = new Map();
@@ -242,7 +442,7 @@ export function createTelegramRelay({
       `Effort: ${session.getEffort()} · Auto-approve: ${autoText}`,
       audit?.enabled ? `Audit: active (${audit.sessionId.slice(0, 8)})` : 'Audit: disabled',
       '',
-      'Send any message or voice note to run a task.',
+      'Send any text, voice note, screenshot/photo, or file to run a task.',
       '',
       'Commands:',
       '/status — show session, queue, context & audit status',
@@ -359,6 +559,10 @@ export function createTelegramRelay({
 
       let statusMessageId = null;
       let statusHeader = `⏳ Task #${item.id} started…`;
+      let statusActive = true;
+      const cancelMarkup = {
+        inline_keyboard: [[{ text: '⛔ Cancel', callback_data: `cancel:${item.id}` }]],
+      };
       const stepLines = [];
       let lastEditAt = 0;
       let pendingEditTimer = null;
@@ -382,10 +586,11 @@ export function createTelegramRelay({
           return;
         }
         lastEditAt = now;
-        await api.editMessageText(chatId, statusMessageId, formatStatusText()).catch(() => {});
+        const extra = statusActive ? { reply_markup: cancelMarkup } : {};
+        await api.editMessageText(chatId, statusMessageId, formatStatusText(), extra).catch(() => {});
       }
 
-      const initialSent = await api.sendMessage(chatId, statusHeader).catch(() => []);
+      const initialSent = await api.sendMessage(chatId, statusHeader, { reply_markup: cancelMarkup }).catch(() => []);
       statusMessageId = initialSent.at(-1)?.message_id ?? null;
 
       await api.sendChatAction(chatId, 'typing');
@@ -444,6 +649,7 @@ export function createTelegramRelay({
         );
 
         if (typingTimer) clearInterval(typingTimer);
+        statusActive = false;
         const secs = (result.durationMs / 1000).toFixed(1);
         const parts = [
           `✓ Task #${item.id} done`,
@@ -455,16 +661,19 @@ export function createTelegramRelay({
         await flushStatus(true);
 
         const replyText = (result.replyText || '').trim() || '(Task completed with no text reply.)';
-        const replyExtra = (audit?.enabled && feedbackButtons)
-          ? {
-              reply_markup: {
-                inline_keyboard: [[
-                  { text: '👍 Good', callback_data: `fb:${result.turnId}:good` },
-                  { text: '👎 Bad', callback_data: `fb:${result.turnId}:bad` },
-                ]],
-              },
-            }
-          : {};
+        const replyExtra = {
+          format: 'markdown',
+          ...((audit?.enabled && feedbackButtons)
+            ? {
+                reply_markup: {
+                  inline_keyboard: [[
+                    { text: '👍 Good', callback_data: `fb:${result.turnId}:good` },
+                    { text: '👎 Bad', callback_data: `fb:${result.turnId}:bad` },
+                  ]],
+                },
+              }
+            : {}),
+        };
         await api.sendMessage(chatId, replyText, replyExtra);
         log(`[telegram] Task #${item.id} completed (${result.rounds} rounds, ${result.shellCommands} shell, ${secs}s)`);
       } catch (error) {
@@ -473,6 +682,7 @@ export function createTelegramRelay({
           clearTimeout(pendingEditTimer);
           pendingEditTimer = null;
         }
+        statusActive = false;
         if (isCancelled(error, signal)) {
           statusHeader = `⛔ Task #${item.id} cancelled.`;
           await flushStatus(true);
@@ -583,7 +793,10 @@ export function createTelegramRelay({
     if (effortCmd) {
       const arg = effortCmd[1]?.toLowerCase();
       if (!arg) {
-        await api.sendMessage(chatId, `Effort level: ${session.getEffort()} (${effortLevels.join(', ')})`);
+        const current = session.getEffort();
+        await api.sendMessage(chatId, `Effort level: ${current}`, {
+          reply_markup: effortPickerMarkup(current),
+        });
         return true;
       }
       if (!effortLevels.includes(arg)) {
@@ -598,11 +811,20 @@ export function createTelegramRelay({
     const autoCmd = normalized.match(/^\/auto(?:\s+(\S+))?$/i);
     if (autoCmd) {
       const arg = autoCmd[1]?.toLowerCase();
-      if (arg && arg !== 'on' && arg !== 'off') {
+      if (!arg) {
+        const enabled = session.getAutoApprove();
+        await api.sendMessage(
+          chatId,
+          enabled ? 'Shell auto-approve: ON (runs automatically)' : 'Shell auto-approve: OFF (asks via buttons)',
+          { reply_markup: autoPickerMarkup(enabled) },
+        );
+        return true;
+      }
+      if (arg !== 'on' && arg !== 'off') {
         await api.sendMessage(chatId, 'Use /auto, /auto on, or /auto off.');
         return true;
       }
-      const next = session.setAutoApprove(arg ? arg === 'on' : !session.getAutoApprove());
+      const next = session.setAutoApprove(arg === 'on');
       await api.sendMessage(chatId, next
         ? '✓ Auto-approve enabled. Shell commands will run without prompting.'
         : '✓ Auto-approve disabled. Shell commands will ask for approval via buttons.');
@@ -749,6 +971,55 @@ export function createTelegramRelay({
       return;
     }
 
+    const cancelMatch = data.match(/^cancel:(\d+)$/);
+    if (cancelMatch) {
+      const taskId = Number(cancelMatch[1]);
+      const active = turnQueue.snapshot().active;
+      if (!active || active.id !== taskId) {
+        await api.answerCallbackQuery(queryId, 'Task is no longer running.');
+        return;
+      }
+      turnQueue.cancelActive({ clearQueue: false });
+      await api.answerCallbackQuery(queryId, `Cancelling task #${taskId}…`);
+      return;
+    }
+
+    const effortSetMatch = data.match(/^set:effort:([a-z]+)$/);
+    if (effortSetMatch) {
+      const level = effortSetMatch[1];
+      if (!effortLevels.includes(level)) {
+        await api.answerCallbackQuery(queryId, 'Invalid effort level.');
+        return;
+      }
+      session.setEffort(level);
+      await api.answerCallbackQuery(queryId, `Effort set to ${level}`);
+      const chatId = query.message?.chat?.id;
+      const messageId = query.message?.message_id;
+      if (chatId && messageId) {
+        await api.editMessageText(chatId, messageId, `Effort level: ${level}`, {
+          reply_markup: effortPickerMarkup(level),
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    const autoSetMatch = data.match(/^set:auto:(on|off)$/);
+    if (autoSetMatch) {
+      const next = session.setAutoApprove(autoSetMatch[1] === 'on');
+      await api.answerCallbackQuery(queryId, next ? 'Auto-approve enabled' : 'Shell confirmation enabled');
+      const chatId = query.message?.chat?.id;
+      const messageId = query.message?.message_id;
+      if (chatId && messageId) {
+        await api.editMessageText(
+          chatId,
+          messageId,
+          next ? 'Shell auto-approve: ON (runs automatically)' : 'Shell auto-approve: OFF (asks via buttons)',
+          { reply_markup: autoPickerMarkup(next) },
+        ).catch(() => {});
+      }
+      return;
+    }
+
     const fbMatch = data.match(/^fb:(\d+):(good|bad)$/);
     if (fbMatch) {
       const turnId = Number(fbMatch[1]);
@@ -830,6 +1101,93 @@ export function createTelegramRelay({
       return;
     }
 
+    if (Array.isArray(message.photo) && message.photo.length) {
+      const photo = message.photo.at(-1);
+      if (photo?.file_id) {
+        if (typeof photo.file_size === 'number' && photo.file_size > maxAttachmentBytes) {
+          await api.sendMessage(chatId, `Photo is too large (max ${Math.round(maxAttachmentBytes / (1024 * 1024))} MiB).`);
+          return;
+        }
+        try {
+          await api.sendChatAction(chatId, 'typing');
+          const fileInfo = await api.getFile(photo.file_id);
+          if (!fileInfo?.file_path) throw Error('Telegram did not return a file path for this photo.');
+          const imgBuf = await api.downloadFile(fileInfo.file_path, { maxBytes: maxAttachmentBytes });
+          const mimeType = inferMimeFromPath(fileInfo.file_path, 'image/jpeg');
+          const caption = (message.caption || '').trim();
+          const parts = [
+            { text: caption || 'Inspect this image and help me with it.' },
+            { inlineData: { mimeType, data: imgBuf.toString('base64') } },
+          ];
+          turnQueue.enqueue({
+            chatId,
+            label: caption || 'Telegram photo',
+            parts,
+            inputSource: 'telegram_photo',
+          });
+        } catch (error) {
+          const msg = display(redact(error.message));
+          log(`[telegram] Photo download error: ${msg}`);
+          await api.sendMessage(chatId, `❌ Could not process photo: ${msg}`);
+        }
+        return;
+      }
+    }
+
+    if (message.document?.file_id) {
+      const doc = message.document;
+      const fileName = display(doc.file_name || 'attachment');
+      if (typeof doc.file_size === 'number' && doc.file_size > maxAttachmentBytes) {
+        await api.sendMessage(chatId, `File "${fileName}" is too large (max ${Math.round(maxAttachmentBytes / (1024 * 1024))} MiB).`);
+        return;
+      }
+      try {
+        await api.sendChatAction(chatId, 'typing');
+        const fileInfo = await api.getFile(doc.file_id);
+        if (!fileInfo?.file_path) throw Error('Telegram did not return a file path for this document.');
+        const docBuf = await api.downloadFile(fileInfo.file_path, { maxBytes: maxAttachmentBytes });
+        const mimeType = doc.mime_type || inferMimeFromPath(doc.file_name || fileInfo.file_path);
+        const caption = (message.caption || '').trim();
+        let parts;
+        if (isInlineMultimodalMime(mimeType)) {
+          parts = [
+            { text: caption || `Inspect the attached file "${fileName}" and help me with it.` },
+            { inlineData: { mimeType, data: docBuf.toString('base64') } },
+          ];
+        } else {
+          if (docBuf.length > maxTextDocumentBytes || docBuf.includes(0)) {
+            await api.sendMessage(chatId, `Unsupported file "${fileName}" (${mimeType}). Supported: images, PDFs, audio, and UTF-8 text/code files up to 256 KiB.`);
+            return;
+          }
+          let decoded;
+          try {
+            decoded = new TextDecoder('utf-8', { fatal: true }).decode(docBuf);
+          } catch {
+            await api.sendMessage(chatId, `Unsupported binary file "${fileName}". Supported: images, PDFs, audio, and UTF-8 text/code files up to 256 KiB.`);
+            return;
+          }
+          const prompt = [
+            caption || `Inspect the attached file "${fileName}" and help me with it.`,
+            `--- Begin attached file: ${fileName} ---`,
+            decoded,
+            `--- End attached file: ${fileName} ---`,
+          ].join('\n\n');
+          parts = [{ text: prompt }];
+        }
+        turnQueue.enqueue({
+          chatId,
+          label: caption ? `${caption} (${fileName})` : `File: ${fileName}`,
+          parts,
+          inputSource: 'telegram_document',
+        });
+      } catch (error) {
+        const msg = display(redact(error.message));
+        log(`[telegram] Document download error: ${msg}`);
+        await api.sendMessage(chatId, `❌ Could not process file "${fileName}": ${msg}`);
+      }
+      return;
+    }
+
     if (!text) return;
     const pendingQuestion = [...pendingQuestions.values()].find(q => q.chatId === chatId);
     if (pendingQuestion) {
@@ -896,6 +1254,11 @@ export async function runTelegramPolling({
   const me = await api.getMe(signal);
   const botTag = me?.username ? `@${me.username}` : (me?.first_name || 'bot');
   log(`◆ Neon Relay (Telegram)  ${botTag}`);
+  if (typeof api.setMyCommands === 'function') {
+    await api.setMyCommands(telegramBotCommands, signal).catch(err => {
+      log(`[telegram] Command menu registration skipped: ${display(redact(err.message))}`);
+    });
+  }
   if (workspace) log(`  workspace · ${display(workspace)}`);
   if (auditPath) log(`  audit · ${display(auditPath)}`);
   if (allowedUsers.size === 0) {
