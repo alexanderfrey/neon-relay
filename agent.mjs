@@ -471,7 +471,7 @@ export function createAgentSession({
     const collectedReplies = [];
 
     try {
-      for (let round = 0; round < 24; round++) {
+      for (let round = 0; ; round++) {
         if (signal?.aborted) throw new CancelledError();
         rounds = round + 1;
         const roundMeta = { ...baseTurnMeta, round: rounds };
@@ -644,7 +644,6 @@ export function createAgentSession({
         }));
         pending = appendMessage(pending, { role: 'user', parts: results });
       }
-      throw Error('Reached 24 tool rounds. Review the work before continuing.');
     } catch (error) {
       const cancelled = isCancelled(error, signal);
       audit?.record('turn.end', {

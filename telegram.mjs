@@ -200,8 +200,10 @@ export function createTelegramRelay({
   statusThrottleMs = 900,
   typingIntervalMs = 4500,
   maxVoiceBytes = defaultMaxVoiceBytes,
+  initialFeedbackButtons = true,
 } = {}) {
   const pendingApprovals = new Map();
+  let feedbackButtons = Boolean(initialFeedbackButtons);
 
   function helpMessage() {
     const autoText = session.getAutoApprove() ? 'on (auto-approve)' : 'off (confirm shell)';
@@ -217,6 +219,7 @@ export function createTelegramRelay({
       '/status — show session, queue, context & audit status',
       '/effort [level] — default | minimal | low | medium | high',
       '/auto [on|off] — toggle shell auto-approval',
+      '/feedback [on|off] — toggle 👍/👎 training buttons on replies',
       '/queue [clear] — show or clear queued tasks',
       '/audit [status|on|off|tag <label> [note]|note <text>|export [trajectories|shell]]',
       '/cancel — cancel active task and clear queue',
@@ -370,7 +373,7 @@ export function createTelegramRelay({
         await flushStatus(true);
 
         const replyText = (result.replyText || '').trim() || '(Task completed with no text reply.)';
-        const replyExtra = audit?.enabled
+        const replyExtra = (audit?.enabled && feedbackButtons)
           ? {
               reply_markup: {
                 inline_keyboard: [[
@@ -429,7 +432,7 @@ export function createTelegramRelay({
       const lines = [
         `Model: ${session.model} · effort: ${session.getEffort()}`,
         `Workspace: ${display(session.workspace)}`,
-        `Auto-approve: ${session.getAutoApprove() ? 'on' : 'off'}`,
+        `Auto-approve: ${session.getAutoApprove() ? 'on' : 'off'} · Feedback buttons: ${feedbackButtons ? 'on' : 'off'}`,
         `Context: ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / 400,000 tokens`,
         q.active
           ? `Active: Task #${q.active.id} (${truncateLabel(display(q.active.label), 60)})`
@@ -521,6 +524,24 @@ export function createTelegramRelay({
       await api.sendMessage(chatId, next
         ? '✓ Auto-approve enabled. Shell commands will run without prompting.'
         : '✓ Auto-approve disabled. Shell commands will ask for approval via buttons.');
+      return true;
+    }
+
+    const feedbackCmd = normalized.match(/^\/feedback(?:\s+(\S+))?$/i);
+    if (feedbackCmd) {
+      const arg = feedbackCmd[1]?.toLowerCase();
+      if (arg && arg !== 'on' && arg !== 'off') {
+        await api.sendMessage(chatId, 'Use /feedback, /feedback on, or /feedback off.');
+        return true;
+      }
+      const previous = feedbackButtons;
+      feedbackButtons = arg ? arg === 'on' : !feedbackButtons;
+      if (previous !== feedbackButtons) {
+        audit?.record('session.setting', { key: 'feedbackButtons', previous, value: feedbackButtons });
+      }
+      await api.sendMessage(chatId, feedbackButtons
+        ? '✓ Feedback buttons enabled (👍/👎 will appear on completed replies).'
+        : '✓ Feedback buttons disabled (you can still tag turns with /audit tag <label>).');
       return true;
     }
 
@@ -735,6 +756,7 @@ export function createTelegramRelay({
     turnQueue,
     shutdown,
     pendingApprovals,
+    get feedbackButtons() { return feedbackButtons; },
   };
 }
 

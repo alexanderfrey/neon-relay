@@ -47,6 +47,7 @@ const { values, positionals } = parseArgs({
     telegram: { type: 'boolean' },
     'telegram-token': { type: 'string' },
     'telegram-user': { type: 'string', multiple: true },
+    'no-feedback-buttons': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   },
   allowPositionals: true,
@@ -579,12 +580,19 @@ async function main() {
       enableBackgroundCompaction: true,
     });
     const api = createTelegramApi(telegramToken, { redact });
+    const envFeedback = getConfigValue(['TELEGRAM_FEEDBACK_BUTTONS'], process.env, localEnv);
+    const initialFeedbackButtons = values['no-feedback-buttons']
+      ? false
+      : !envFeedback
+        ? true
+        : !/^(?:0|false|no|off)$/i.test(envFeedback);
     const relay = createTelegramRelay({
       api,
       session,
       audit,
       allowedUsers,
       redact,
+      initialFeedbackButtons,
       log: line => console.error(line),
     });
 
@@ -941,7 +949,7 @@ async function main() {
     let shellCommandsCount = 0;
     let finalReply = '';
     try {
-      for (let round = 0; round < 24; round++) {
+      for (let round = 0; ; round++) {
         if (signal?.aborted) throw new CancelledError();
         rounds = round + 1;
         const roundMeta = { ...baseTurnMeta, round: rounds };
@@ -1105,7 +1113,6 @@ async function main() {
         }));
         pending = appendMessage(pending, { role: 'user', parts: results });
       }
-      throw Error('Reached 24 tool rounds. Review the work before continuing.');
     } catch (error) {
       const cancelled = isCancelled(error, signal);
       audit.record('turn.end', {

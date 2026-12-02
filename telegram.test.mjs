@@ -397,3 +397,107 @@ test('createTelegramApi redacts bot token from error messages', async () => {
     return true;
   });
 });
+
+test('relay supports toggling 👍/👎 feedback buttons with /feedback and initialFeedbackButtons', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-fb-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const auditPath = join(dir, 'audit.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'tg-fb-1' });
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    audit,
+    fetchImpl: async () => makeSseResponse([{
+      candidates: [{
+        content: { role: 'model', parts: [{ text: 'Reply text.' }] },
+        finishReason: 'STOP',
+      }],
+    }]),
+  });
+
+  const api = createFakeTelegramApi();
+  const relay = createTelegramRelay({
+    api,
+    session,
+    audit,
+    allowedUsers: new Set(['42']),
+    initialFeedbackButtons: false,
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  assert.equal(relay.feedbackButtons, false);
+
+  // First turn: buttons disabled at startup
+  await relay.handleUpdate({
+    update_id: 40,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'hi' },
+  });
+  await relay.turnQueue.waitForIdle();
+  assert.equal(api.sent.at(-1).extra?.reply_markup, undefined);
+
+  // Toggle on with /feedback
+  await relay.handleUpdate({
+    update_id: 41,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/feedback' },
+  });
+  assert.equal(relay.feedbackButtons, true);
+  assert.match(api.sent.at(-1).text, /Feedback buttons enabled/);
+
+  // Second turn: buttons appear
+  await relay.handleUpdate({
+    update_id: 42,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'second' },
+  });
+  await relay.turnQueue.waitForIdle();
+  assert.ok(api.sent.at(-1).extra?.reply_markup?.inline_keyboard);
+
+  // Turn off explicitly with /feedback off
+  await relay.handleUpdate({
+    update_id: 43,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/feedback off' },
+  });
+  assert.equal(relay.feedbackButtons, false);
+  assert.match(api.sent.at(-1).text, /Feedback buttons disabled/);
+
+  await audit.close({ exitReason: 'normal' });
+});
+
+test('createAgentSession runs more than 24 tool rounds without a round limit', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-rounds-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const totalToolRounds = 26;
+  let round = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    fetchImpl: async () => {
+      round++;
+      if (round <= totalToolRounds) {
+        return makeSseResponse([{
+          candidates: [{
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { id: `call_${round}`, name: 'list_directory', args: { path: '.' } } }],
+            },
+            finishReason: 'STOP',
+          }],
+        }]);
+      }
+      return makeSseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: `Completed after ${round} rounds.` }] },
+          finishReason: 'STOP',
+        }],
+      }]);
+    },
+  });
+
+  const result = await session.turn([{ text: 'inspect repeatedly' }]);
+  assert.equal(result.rounds, totalToolRounds + 1);
+  assert.equal(result.toolCalls, totalToolRounds);
+  assert.equal(result.replyText, `Completed after ${totalToolRounds + 1} rounds.`);
+});
