@@ -21,6 +21,7 @@ import {
   isCancelled,
   loadApiKey,
   model,
+  normalizeQuestionArgs,
   parseEffort,
   readLocalEnv,
   truncateLabel,
@@ -342,6 +343,78 @@ async function runTool(
       return modelResult;
     } finally { progress.stop(); }
   }
+  if (name === 'ask_user') {
+    const { question, options } = normalizeQuestionArgs(args);
+    const askStart = performance.now();
+    activity('Question', truncateLabel(question, 72), step, emit);
+    emit('  ' + question);
+    for (const [i, opt] of options.entries()) {
+      emit('  ' + ui.muted(`${i + 1}) `) + opt);
+    }
+    if (!ask) {
+      const unavailableError = 'Interactive user questions are unavailable in non-interactive mode. Ask the user directly in your final response.';
+      emit('  ' + ui.muted('Question skipped · non-interactive mode'));
+      audit?.record('tool.result', {
+        tool: 'ask_user',
+        callId,
+        status: 'error',
+        durationMs: 0,
+        question,
+        options,
+        error: unavailableError,
+      }, callMeta);
+      return { error: unavailableError };
+    }
+    const prompt = options.length
+      ? ui.attention('Your choice') + ' ' + ui.muted(`[1-${options.length} or reply]`) + ' '
+      : ui.attention('Your answer ›') + ' ';
+    let rawAnswer = '';
+    for (;;) {
+      try {
+        rawAnswer = await ask(prompt, signal, 'Question');
+      } catch (error) {
+        if (isCancelled(error, signal)) {
+          process.stderr.write('\n');
+          emit('  ' + ui.muted('Question cancelled'));
+          audit?.record('tool.result', {
+            tool: 'ask_user',
+            callId,
+            status: 'cancelled',
+            durationMs: Math.round(performance.now() - askStart),
+            question,
+            options,
+            error: 'User question cancelled.',
+          }, callMeta);
+          throw new CancelledError();
+        }
+        throw error;
+      }
+      if (rawAnswer.trim()) break;
+    }
+    const trimmed = rawAnswer.trim();
+    const numeric = /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+    const selectedOption = numeric && numeric >= 1 && numeric <= options.length ? options[numeric - 1] : null;
+    const answer = selectedOption ?? trimmed;
+    const source = selectedOption ? 'option' : 'text';
+    const durationMs = Math.round(performance.now() - askStart);
+    emit('  ' + ui.success('✓') + ' ' + truncateLabel(display(answer), 80));
+    const payload = {
+      answer,
+      source,
+      ...(selectedOption ? { selectedOption } : {}),
+    };
+    audit?.record('tool.result', {
+      tool: 'ask_user',
+      callId,
+      status: 'ok',
+      durationMs,
+      question,
+      options,
+      result: payload,
+    }, callMeta);
+    return payload;
+  }
+
   const toolStart = performance.now();
   if (name === 'list_directory') {
     const result = await listDirectory(workspace, args?.path);
@@ -882,7 +955,7 @@ async function main() {
   let voiceDone = null;
   let lastIdleInterrupt = 0;
 
-  async function askApproval(promptText, signal) {
+  async function askApproval(promptText, signal, phaseLabel = 'Approval needed') {
     if (!chat) return ask ? ask(promptText, signal) : '';
     if (!rl || rlClosed) throw new CancelledError();
     if (voiceDone) {
@@ -918,7 +991,7 @@ async function main() {
       });
       if (rlClosed) throw new CancelledError();
       approvalActive = true;
-      refreshFooter(statusContext, 'Approval needed');
+      refreshFooter(statusContext, phaseLabel);
       return await rl.question(promptText, signal ? { signal } : undefined);
     } finally {
       approvalActive = false;

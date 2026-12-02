@@ -182,12 +182,40 @@ function formatToolStepLine(event) {
       return `• ${mark} Shell (${outcome}): ${preview}`;
     }
   }
+  if (event.tool === 'ask_user') {
+    if (event.phase === 'question_requested') return `• Waiting for your answer: ${truncateLabel(display(event.question || ''), 64)}`;
+    if (event.phase === 'done') return `• ✓ Answered: ${truncateLabel(display(event.answer || ''), 64)}`;
+    if (event.phase === 'cancelled') return `• Question cancelled: ${truncateLabel(display(event.question || ''), 64)}`;
+  }
   if (event.phase === 'done') {
     if (event.tool === 'read_file') return `• Read file: ${display(event.path)} (${event.bytes.toLocaleString('en-US')} B)`;
     if (event.tool === 'list_directory') return `• List dir: ${display(event.path)} (${event.total} ${event.total === 1 ? 'entry' : 'entries'})`;
     if (event.tool === 'search_files') return `• Search ${JSON.stringify(display(event.query || ''))}: ${event.totalMatches} ${event.totalMatches === 1 ? 'match' : 'matches'}`;
   }
   return null;
+}
+
+export function buildQuestionKeyboard(reqId, options = []) {
+  if (!options.length) return null;
+  const buttons = options.map((opt, index) => ({
+    text: truncateLabel(opt, 60),
+    callback_data: `uq:${reqId}:${index}`,
+  }));
+  const singleRow =
+    (options.length === 2 && options.every(o => o.length <= 20)) ||
+    (options.length === 3 && options.every(o => o.length <= 14));
+  return {
+    inline_keyboard: singleRow ? [buttons] : buttons.map(b => [b]),
+  };
+}
+
+function formatQuestionMessage(question, options = []) {
+  const lines = [`❓ ${question}`];
+  if (options.some(o => o.length > 60)) {
+    lines.push('', ...options.map((o, i) => `${i + 1}. ${o}`));
+  }
+  lines.push('', options.length ? 'Tap a button or reply with a message.' : 'Reply with a message.');
+  return lines.join('\n');
 }
 
 export function createTelegramRelay({
@@ -203,6 +231,7 @@ export function createTelegramRelay({
   initialFeedbackButtons = true,
 } = {}) {
   const pendingApprovals = new Map();
+  const pendingQuestions = new Map();
   let feedbackButtons = Boolean(initialFeedbackButtons);
 
   function helpMessage() {
@@ -276,6 +305,48 @@ export function createTelegramRelay({
     });
   }
 
+  async function requestUserQuestion(chatId, { question, options = [], step, signal }) {
+    const reqId = randomUUID().slice(0, 8);
+    const promptText = formatQuestionMessage(question, options);
+    const replyMarkup = buildQuestionKeyboard(reqId, options);
+    const sent = await api.sendMessage(chatId, promptText, replyMarkup ? { reply_markup: replyMarkup } : {});
+    const messageId = sent.at(-1)?.message_id ?? null;
+
+    return new Promise((resolveQuestion, rejectQuestion) => {
+      const cleanup = () => {
+        pendingQuestions.delete(reqId);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        if (messageId) {
+          api.editMessageText(chatId, messageId, `⛔ Question cancelled:\n\n${truncateLabel(question, 300)}`).catch(() => {});
+        }
+        rejectQuestion(new CancelledError());
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      pendingQuestions.set(reqId, {
+        reqId,
+        chatId,
+        messageId,
+        step,
+        question,
+        options,
+        resolve(answer, { source = 'text', selectedOption = null } = {}) {
+          cleanup();
+          resolveQuestion({ answer, source, selectedOption });
+        },
+        cancel() {
+          onAbort();
+        },
+      });
+    });
+  }
+
   const turnQueue = createTurnQueue({
     isCancelled,
     createCancelError: () => new CancelledError(),
@@ -319,7 +390,10 @@ export function createTelegramRelay({
 
       await api.sendChatAction(chatId, 'typing');
       const typingTimer = typingIntervalMs > 0
-        ? setInterval(() => { api.sendChatAction(chatId, 'typing').catch(() => {}); }, typingIntervalMs)
+        ? setInterval(() => {
+            if (pendingApprovals.size > 0 || pendingQuestions.size > 0) return;
+            api.sendChatAction(chatId, 'typing').catch(() => {});
+          }, typingIntervalMs)
         : null;
 
       try {
@@ -347,6 +421,13 @@ export function createTelegramRelay({
                 } else {
                   stepLines.push(line);
                 }
+              } else if (event.tool === 'ask_user' && (event.phase === 'done' || event.phase === 'cancelled')) {
+                const last = stepLines.at(-1) || '';
+                if (last.startsWith('• Waiting for your answer:')) {
+                  stepLines[stepLines.length - 1] = line;
+                } else {
+                  stepLines.push(line);
+                }
               } else {
                 stepLines.push(line);
               }
@@ -357,6 +438,7 @@ export function createTelegramRelay({
               flushStatus(false).catch(() => {});
             },
             requestShellApproval: opts => requestShellApproval(chatId, opts),
+            requestUserQuestion: opts => requestUserQuestion(chatId, opts),
             shouldStartBackgroundCompact: () => !turnQueue.snapshot().pendingCount,
           },
         );
@@ -642,6 +724,31 @@ export function createTelegramRelay({
       return;
     }
 
+    const questionMatch = data.match(/^uq:([a-zA-Z0-9_-]+):(\d+)$/);
+    if (questionMatch) {
+      const [, reqId, indexStr] = questionMatch;
+      const pending = pendingQuestions.get(reqId);
+      if (!pending) {
+        await api.answerCallbackQuery(queryId, 'Question already answered or expired.');
+        return;
+      }
+      const chosen = pending.options[Number(indexStr)];
+      if (chosen === undefined) {
+        await api.answerCallbackQuery(queryId, 'Invalid option.');
+        return;
+      }
+      await api.answerCallbackQuery(queryId, `Selected: ${truncateLabel(chosen, 120)}`);
+      if (pending.messageId) {
+        await api.editMessageText(
+          pending.chatId,
+          pending.messageId,
+          `❓ ${truncateLabel(pending.question, 3500)}\n\n✓ ${chosen}`,
+        ).catch(() => {});
+      }
+      pending.resolve(chosen, { source: 'button', selectedOption: chosen });
+      return;
+    }
+
     const fbMatch = data.match(/^fb:(\d+):(good|bad)$/);
     if (fbMatch) {
       const turnId = Number(fbMatch[1]);
@@ -724,6 +831,18 @@ export function createTelegramRelay({
     }
 
     if (!text) return;
+    const pendingQuestion = [...pendingQuestions.values()].find(q => q.chatId === chatId);
+    if (pendingQuestion) {
+      if (pendingQuestion.messageId) {
+        await api.editMessageText(
+          pendingQuestion.chatId,
+          pendingQuestion.messageId,
+          `❓ ${truncateLabel(pendingQuestion.question, 3500)}\n\n💬 ${truncateLabel(text, 300)}`,
+        ).catch(() => {});
+      }
+      pendingQuestion.resolve(text, { source: 'text', selectedOption: null });
+      return;
+    }
     turnQueue.enqueue({
       chatId,
       label: text,
@@ -746,6 +865,8 @@ export function createTelegramRelay({
   async function shutdown() {
     for (const pending of pendingApprovals.values()) pending.cancel();
     pendingApprovals.clear();
+    for (const pending of pendingQuestions.values()) pending.cancel();
+    pendingQuestions.clear();
     turnQueue.cancelActive({ clearQueue: true });
     await turnQueue.waitForIdle();
     session.bgCompactor.cancel();
@@ -756,6 +877,7 @@ export function createTelegramRelay({
     turnQueue,
     shutdown,
     pendingApprovals,
+    pendingQuestions,
     get feedbackButtons() { return feedbackButtons; },
   };
 }

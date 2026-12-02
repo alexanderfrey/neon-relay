@@ -13,7 +13,7 @@ Neon Relay runs straight from Node.js 22+ with no build step and no `node_module
 
 ## Highlights
 
-- **Remote control from your phone via Telegram** — Start `neon-relay --telegram` on any remote Linux/macOS box and control it from Telegram on iPhone/Android (text + voice notes, live step updates, inline shell approval buttons, optional 👍/👎 training tags) using outbound long-polling—no open ports, no webhooks, no ngrok.
+- **Remote control from your phone via Telegram** — Start `neon-relay --telegram` on any remote Linux/macOS box and control it from Telegram on iPhone/Android (text + voice notes, live step updates, inline question & shell-approval buttons, optional 👍/👎 training tags) using outbound long-polling—no open ports, no webhooks, no ngrok.
 - **Zero dependencies, instant startup** — Pure Node.js 22+ ES modules (`node:test`, native `fetch`, `parseArgs`, `parseEnv`).
 - **Step-by-step audit protocol (`neon.audit.v1`)** — Every local and Telegram session is automatically logged to append-only JSONL (`~/.neon/audit/`) with monotonic sequence numbers, latencies, token usage, reasoning traces, shell outputs, and Git/OS environment snapshots.
 - **Offline training dataset export** — Convert any audit file or directory into SFT/RL/RLHF datasets in two built-in formats (`trajectories` and `shell`) with zero API calls required.
@@ -151,6 +151,7 @@ journalctl --user -u neon-relay -f
 ### What you can do from Telegram
 
 - **Text & iPhone voice notes** — Send any instruction as text or hold the mic icon to send a Telegram voice note (downloaded and sent natively to Gemini as `audio/ogg`—no `ffmpeg` needed).
+- **Interactive questions with buttons** — When Neon needs clarification or a decision (`ask_user`), it sends tappable inline buttons in Telegram (and you can always reply with custom text instead).
 - **Interactive shell approvals** — Start with `--confirm` (or toggle `/auto off` in chat) to review proposed shell commands with **✅ Run / ⚡ Always / ❌ Decline** buttons before execution.
 - **Live step updates & queuing** — See typing status and a live progress message updating with each round, file read, search, and shell exit code. Send follow-up prompts while a task is running to queue them in order.
 - **Optional 👍/👎 training tags** — Completed replies include **👍 Good / 👎 Bad** buttons that write `turn.annotation` labels directly into your audit JSONL log. Toggle them off/on anytime with `/feedback off` / `/feedback on` (or start with `--no-feedback-buttons` / `TELEGRAM_FEEDBACK_BUTTONS=0`).

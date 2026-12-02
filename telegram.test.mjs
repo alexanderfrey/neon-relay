@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createAgentSession, createRedactor } from './agent.mjs';
 import { createAuditLogger, parseAuditJsonl } from './audit.mjs';
-import { createTelegramApi, createTelegramRelay, parseAllowedUsers, splitTelegramText } from './telegram.mjs';
+import { buildQuestionKeyboard, createTelegramApi, createTelegramRelay, parseAllowedUsers, splitTelegramText } from './telegram.mjs';
 
 function makeSseResponse(events) {
   const body = events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('');
@@ -500,4 +500,214 @@ test('createAgentSession runs more than 24 tool rounds without a round limit', a
   assert.equal(result.rounds, totalToolRounds + 1);
   assert.equal(result.toolCalls, totalToolRounds);
   assert.equal(result.replyText, `Completed after ${totalToolRounds + 1} rounds.`);
+});
+
+test('buildQuestionKeyboard places short options on one row and stacks longer options', () => {
+  assert.equal(buildQuestionKeyboard('abc', []), null);
+
+  const shortTwo = buildQuestionKeyboard('abc', ['Yes', 'No']);
+  assert.equal(shortTwo.inline_keyboard.length, 1);
+  assert.deepEqual(shortTwo.inline_keyboard[0], [
+    { text: 'Yes', callback_data: 'uq:abc:0' },
+    { text: 'No', callback_data: 'uq:abc:1' },
+  ]);
+
+  const longOpts = buildQuestionKeyboard('abc', [
+    'Migrate to PostgreSQL with connection pooling',
+    'Keep SQLite for single-node deployments',
+  ]);
+  assert.equal(longOpts.inline_keyboard.length, 2);
+  assert.equal(longOpts.inline_keyboard[0][0].callback_data, 'uq:abc:0');
+  assert.equal(longOpts.inline_keyboard[1][0].callback_data, 'uq:abc:1');
+});
+
+test('relay renders ask_user questions as Telegram inline buttons and handles button taps', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-ask-btn-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const auditPath = join(dir, 'audit.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'tg-ask-1' });
+
+  let round = 0;
+  let secondRequestBody = null;
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    audit,
+    fetchImpl: async (_url, opts) => {
+      round++;
+      if (round === 1) {
+        return makeSseResponse([{
+          candidates: [{
+            content: {
+              role: 'model',
+              parts: [{
+                functionCall: {
+                  id: 'ask_1',
+                  name: 'ask_user',
+                  args: {
+                    question: 'Which database should I configure?',
+                    options: ['PostgreSQL', 'SQLite'],
+                  },
+                },
+              }],
+            },
+            finishReason: 'STOP',
+          }],
+        }]);
+      }
+      secondRequestBody = JSON.parse(opts.body);
+      return makeSseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: 'Configured SQLite as requested.' }] },
+          finishReason: 'STOP',
+        }],
+      }]);
+    },
+  });
+
+  const api = createFakeTelegramApi();
+  const relay = createTelegramRelay({
+    api,
+    session,
+    audit,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({
+    update_id: 60,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'Set up the database' },
+  });
+
+  for (let i = 0; i < 50 && relay.pendingQuestions.size === 0; i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.equal(relay.pendingQuestions.size, 1);
+
+  const qMsg = api.sent.find(m => m.text.includes('Which database should I configure?'));
+  assert.ok(qMsg);
+  const buttons = qMsg.extra.reply_markup.inline_keyboard[0];
+  assert.equal(buttons.length, 2);
+  assert.equal(buttons[0].text, 'PostgreSQL');
+  assert.equal(buttons[1].text, 'SQLite');
+  assert.match(buttons[1].callback_data, /^uq:[a-z0-9-]+:1$/);
+
+  // User taps "SQLite"
+  await relay.handleUpdate({
+    update_id: 61,
+    callback_query: { id: 'cb-q1', from: { id: 42 }, data: buttons[1].callback_data },
+  });
+  await relay.turnQueue.waitForIdle();
+
+  assert.equal(relay.pendingQuestions.size, 0);
+  assert.equal(api.sent.at(-1).text, 'Configured SQLite as requested.');
+  const toolRespPart = secondRequestBody.contents.at(-1).parts[0].functionResponse;
+  assert.equal(toolRespPart.name, 'ask_user');
+  assert.deepEqual(toolRespPart.response, {
+    answer: 'SQLite',
+    source: 'button',
+    selectedOption: 'SQLite',
+  });
+  assert.ok(api.edits.some(e => e.messageId === qMsg.message_id && e.text.includes('✓ SQLite')));
+
+  await audit.close({ exitReason: 'normal' });
+  const events = parseAuditJsonl(await readFile(auditPath, 'utf8'));
+  const askResult = events.find(e => e.type === 'tool.result' && e.data.tool === 'ask_user');
+  assert.ok(askResult);
+  assert.equal(askResult.data.result.answer, 'SQLite');
+});
+
+test('relay accepts custom text replies and /cancel for pending ask_user questions', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-ask-text-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let round = 0;
+  let capturedBodies = [];
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    fetchImpl: async (_url, opts) => {
+      round++;
+      capturedBodies.push(JSON.parse(opts.body));
+      if (round === 1 || round === 3) {
+        return makeSseResponse([{
+          candidates: [{
+            content: {
+              role: 'model',
+              parts: [{
+                functionCall: {
+                  id: `ask_${round}`,
+                  name: 'ask_user',
+                  args: {
+                    question: round === 1 ? 'Target port?' : 'Continue deployment?',
+                    options: round === 1 ? ['3000', '8080'] : ['Yes', 'No'],
+                  },
+                },
+              }],
+            },
+            finishReason: 'STOP',
+          }],
+        }]);
+      }
+      return makeSseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: 'Using port 9090.' }] },
+          finishReason: 'STOP',
+        }],
+      }]);
+    },
+  });
+
+  const api = createFakeTelegramApi();
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // 1. Custom text answer resolves pending question instead of queueing a new turn
+  await relay.handleUpdate({
+    update_id: 70,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'Configure server' },
+  });
+  for (let i = 0; i < 50 && relay.pendingQuestions.size === 0; i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.equal(relay.pendingQuestions.size, 1);
+
+  await relay.handleUpdate({
+    update_id: 71,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '9090' },
+  });
+  await relay.turnQueue.waitForIdle();
+
+  assert.equal(round, 2);
+  assert.equal(api.sent.at(-1).text, 'Using port 9090.');
+  const firstAnswer = capturedBodies[1].contents.at(-1).parts[0].functionResponse.response;
+  assert.deepEqual(firstAnswer, { answer: '9090', source: 'text' });
+
+  // 2. /cancel aborts a pending question cleanly
+  await relay.handleUpdate({
+    update_id: 72,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'Deploy now' },
+  });
+  for (let i = 0; i < 50 && relay.pendingQuestions.size === 0; i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.equal(relay.pendingQuestions.size, 1);
+
+  await relay.handleUpdate({
+    update_id: 73,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/cancel' },
+  });
+  await relay.turnQueue.waitForIdle();
+
+  assert.equal(relay.pendingQuestions.size, 0);
+  assert.ok(api.edits.some(e => e.text.includes('⛔ Question cancelled')));
 });
