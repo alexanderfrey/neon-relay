@@ -1,0 +1,86 @@
+export function createTurnQueue({
+  run,
+  isCancelled = (_error, signal) => Boolean(signal?.aborted),
+  createCancelError = () => Object.assign(new Error('Cancelled.'), { name: 'AbortError' }),
+  onStateChange,
+  onQueued,
+  onStart,
+  onError,
+  onCancel,
+}) {
+  let nextId = 1;
+  let active = null;
+  const pending = [];
+  let runningPromise = null;
+
+  function snapshot() {
+    return {
+      busy: Boolean(active),
+      active: active ? { id: active.id, label: active.label } : null,
+      pending: pending.map(item => ({ id: item.id, label: item.label })),
+      pendingCount: pending.length,
+    };
+  }
+
+  async function drain() {
+    while (pending.length) {
+      const item = pending.shift();
+      const controller = new AbortController();
+      active = { ...item, controller };
+      try {
+        onStart?.(item, item.wasQueued);
+        onStateChange?.(snapshot());
+        await run(item, controller.signal);
+      } catch (error) {
+        if (isCancelled(error, controller.signal)) {
+          onCancel?.(error, item);
+        } else {
+          onError?.(error, item);
+        }
+      } finally {
+        active = null;
+        onStateChange?.(snapshot());
+      }
+    }
+  }
+
+  function enqueue({ label = '', parts, ...meta }) {
+    const wasQueued = Boolean(active || runningPromise);
+    const item = { id: nextId++, label, parts, ...meta, wasQueued };
+    pending.push(item);
+    if (wasQueued) {
+      const position = pending.length;
+      onQueued?.(item, position);
+      onStateChange?.(snapshot());
+      return { queued: true, item, position };
+    }
+    const p = drain().finally(() => {
+      if (runningPromise === p) runningPromise = null;
+    });
+    runningPromise = p;
+    return { queued: false, item, position: 0 };
+  }
+
+  function cancelActive({ clearQueue = true } = {}) {
+    const clearedQueued = clearQueue ? pending.splice(0).length : 0;
+    let cancelledActive = false;
+    if (active && !active.controller.signal.aborted) {
+      cancelledActive = true;
+      active.controller.abort(createCancelError());
+    }
+    if (cancelledActive || clearedQueued) onStateChange?.(snapshot());
+    return { cancelledActive, clearedQueued };
+  }
+
+  function clearPending() {
+    const cleared = pending.splice(0).length;
+    if (cleared) onStateChange?.(snapshot());
+    return cleared;
+  }
+
+  function waitForIdle() {
+    return runningPromise ?? Promise.resolve();
+  }
+
+  return { enqueue, cancelActive, clearPending, snapshot, waitForIdle };
+}

@@ -1,0 +1,10 @@
+.env
+.env.*
+*.jsonl
+*.ndjson
+*.log
+*.pem
+*.key
+*.p12
+.DS_Store
+node_modules/

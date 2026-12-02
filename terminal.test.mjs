@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+import { createStatusBar, formatShellCommand, statusLine, taskNotice, terminal } from './terminal.mjs';
+
+test('reserves the bottom row and repaints after readline erases or the terminal resizes', t => {
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 80 });
+  const footer = createStatusBar(output, { tokens: 10 });
+  t.after(() => footer.close());
+  const read = () => output.read()?.toString() || '';
+  assert.match(read(), /\x1b\[1;23r[\s\S]*\x1b\[24;1H[\s\S]*Context/);
+
+  footer.editorOutput.write('\x1b[0J');
+  assert.match(read(), /^\x1b\[0J\x1b7\x1b\[24;1H/);
+  footer.update({ tokens: 500 }, 'Replying');
+  assert.match(read(), /500 \/ 400k.*Replying/);
+
+  output.rows = 10;
+  output.columns = 32;
+  output.emit('resize');
+  assert.equal(footer.editorOutput.columns, 32);
+  assert.match(read(), /\x1b\[1;9r[\s\S]*\x1b\[10;1H[\s\S]*500 \/ 400k/);
+
+  footer.close();
+  assert.match(read(), /\x1b\[r\x1b\[10;1H\x1b\[2K/);
+  output.emit('resize');
+  footer.update({ tokens: 0 });
+  assert.equal(read(), '');
+});
+
+test('shows model and effort level in the status bar and updates effort dynamically', t => {
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 80 });
+  const footer = createStatusBar(output, { tokens: 500 }, { model: 'gemini-4-neon', effort: 'default' });
+  t.after(() => footer.close());
+  const read = () => output.read()?.toString() || '';
+  assert.match(read(), /gemini-4-neon · effort: default · Context  500 \/ 400k · Ready/);
+
+  footer.update({ tokens: 500 }, 'Ready · auto', { effort: 'high' });
+  assert.match(read(), /gemini-4-neon · effort: high · Context  500 \/ 400k · Ready · auto/);
+});
+
+test('statusLine adapts gracefully across terminal widths', () => {
+  const ctx = { tokens: 12345, estimated: false };
+  const wide = statusLine(ctx, { model: 'gemini-4-neon', effort: 'medium', phase: 'Ready · auto', width: 119 });
+  assert.ok(wide.length <= 119);
+  assert.match(wide, /gemini-4-neon  ·  effort: medium  ·  Context  .*12,345 \/ 400k tokens · 3%  ·  Ready · auto/);
+
+  const standard = statusLine(ctx, { model: 'gemini-4-neon', effort: 'medium', phase: 'Ready · auto', width: 79 });
+  assert.ok(standard.length <= 79);
+  assert.equal(standard, 'gemini-4-neon · effort: medium · Context  12,345 / 400k · Ready · auto');
+
+  const narrow = statusLine(ctx, { model: 'gemini-4-neon', effort: 'medium', phase: 'Ready · auto', width: 49 });
+  assert.ok(narrow.length <= 49);
+  assert.equal(narrow, 'gemini-4-neon · effort: medium · 12,345 / 400k');
+
+  const tiny = statusLine(ctx, { model: 'gemini-4-neon', effort: 'medium', phase: 'Ready · auto', width: 20 });
+  assert.ok(tiny.length <= 20);
+  assert.match(tiny, /12,345 \/ 400k/);
+});
+
+test('redirected output never reserves terminal rows', () => {
+  const output = new PassThrough();
+  assert.equal(createStatusBar(output, { tokens: 0 }), null);
+  assert.equal(output.read(), null);
+});
+
+test('createLiveTerminal writes logs and streamed replies above an active prompt without losing user input', async t => {
+  const { createInterface } = await import('node:readline/promises');
+  const { createLiveTerminal } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+
+  const input = new PassThrough();
+  const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 40 });
+  const footer = createStatusBar(tty, { tokens: 100 });
+  const rl = createInterface({ input, output: footer.editorOutput, terminal: true });
+  const live = createLiveTerminal({ stdout: tty, stderr: tty, footer, rl });
+  t.after(() => {
+    live.close();
+    rl.close();
+    footer.close();
+  });
+
+  const ac = new AbortController();
+  const pendingPrompt = rl.question('you › ', { signal: ac.signal }).catch(() => {});
+  live.setPromptVisible(true);
+  rl.write('draft follow-up');
+  // Drain initial output.
+  while (tty.read() !== null) {}
+
+  live.writeLog('  1/1  Read file  neon.mjs');
+  const afterLog = tty.read()?.toString() || '';
+  assert.match(afterLog, /\r\x1b\[0J/);
+  assert.match(afterLog, /Read file  neon\.mjs\n/);
+  assert.match(afterLog, /you › draft follow-up/);
+
+  live.writeReply('Hello ');
+  const chunk1 = tty.read()?.toString() || '';
+  assert.match(chunk1, /Hello \n[\s\S]*you › draft follow-up/);
+
+  live.writeReply('world!\nNext');
+  const chunk2 = tty.read()?.toString() || '';
+  // Moves up 1 row to erase previous partial "Hello " before writing completed line + new partial.
+  assert.match(chunk2, /\x1b\[1A\r\x1b\[0J/);
+  assert.match(chunk2, /Hello world!\nNext\n[\s\S]*you › draft follow-up/);
+
+  live.writeLog('  done');
+  const afterMidLog = tty.read()?.toString() || '';
+  assert.match(afterMidLog, /Next\n  done\n[\s\S]*you › draft follow-up/);
+
+  live.endReply();
+  live.clearPrompt();
+  assert.equal(live.promptVisible, false);
+  ac.abort('done');
+  await pendingPrompt;
+});
+
+test('createLiveTerminal keeps redirected stdout clean without duplicating partial chunks', async t => {
+  const { createInterface } = await import('node:readline/promises');
+  const { createLiveTerminal } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+
+  const input = new PassThrough();
+  const stdout = new PassThrough(); // isTTY is undefined/falsy
+  const stderr = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 80 });
+  const rl = createInterface({ input, output: stderr, terminal: true });
+  const live = createLiveTerminal({ stdout, stderr, rl });
+  t.after(() => {
+    live.close();
+    rl.close();
+  });
+
+  const ac = new AbortController();
+  const pendingPrompt = rl.question('you › ', { signal: ac.signal }).catch(() => {});
+  live.setPromptVisible(true);
+
+  live.writeReply('Hello ');
+  live.writeReply('world!\n');
+  live.endReply();
+
+  assert.equal(stdout.read()?.toString(), 'Hello world!\n');
+  ac.abort('done');
+  await pendingPrompt;
+});
+
+test('taskNotice formats started, queued, and dequeued background task messages', () => {
+  const plain = terminal(new PassThrough());
+  assert.equal(
+    taskNotice('started', { id: 1, label: 'fix the parser' }, plain),
+    '  ▸ Background task #1 started · fix the parser',
+  );
+  assert.equal(
+    taskNotice('queued', { id: 2, label: 'update README', position: 1 }, plain),
+    '  ◌ Background task #2 queued (#1) · update README',
+  );
+  assert.equal(
+    taskNotice('dequeued', { id: 2, label: 'update README' }, plain),
+    '  ▸ Background task #2 started (from queue) · update README',
+  );
+  assert.equal(
+    taskNotice('started', { id: 3 }, plain),
+    '  ▸ Background task #3 started',
+  );
+});
+
+test('formatShellCommand keeps short single-line commands inline and collapses multiline or long scripts', () => {
+  const plain = terminal(new PassThrough());
+
+  let expandCalls = 0;
+  const short = formatShellCommand('node --test && node --check neon.mjs', {
+    maxLength: 80,
+    getExpandId: () => ++expandCalls,
+    style: plain,
+  });
+  assert.equal(short.collapsed, false);
+  assert.equal(short.text, '  node --test && node --check neon.mjs');
+  assert.equal(expandCalls, 0);
+
+  const script = "node -e '\nconst fs = require(\"node:fs\");\nconsole.log(1);\n'\n";
+  const multi = formatShellCommand(script, {
+    maxLength: 76,
+    getExpandId: () => ++expandCalls,
+    style: plain,
+  });
+  assert.equal(multi.collapsed, true);
+  assert.equal(multi.lines, 4);
+  assert.equal(multi.expandId, 1);
+  assert.equal(expandCalls, 1);
+  assert.match(multi.text, /^  ▸ node -e '  \(4 lines · \d+ B collapsed · \/expand 1\)$/);
+
+  const longSingle = 'node -e "' + 'x'.repeat(120) + '"';
+  const collapsedLong = formatShellCommand(longSingle, {
+    maxLength: 76,
+    expandId: 2,
+    style: plain,
+  });
+  assert.equal(collapsedLong.collapsed, true);
+  assert.equal(collapsedLong.lines, 1);
+  assert.ok(collapsedLong.text.length <= 78);
+  assert.match(collapsedLong.text, /chars collapsed · \/expand 2\)$/);
+});

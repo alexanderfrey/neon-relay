@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { appendMessage, compressIfNeeded, contextBar, createBackgroundCompactor, emptyContext, transcriptParts } from './context.mjs';
+
+const user = text => ({ role: 'user', parts: [{ text }] });
+const model = text => ({ role: 'model', parts: [{ text }] });
+const call = { role: 'model', parts: [{ functionCall: { name: 'read_file', id: '1' }, thoughtSignature: 'signed' }] };
+const result = { role: 'user', parts: [{ functionResponse: { name: 'read_file', id: '1', response: { text: 'data' } } }] };
+const compact = (state, overrides = {}) => compressIfNeeded(state, {
+  count: async () => 540, summarize: async () => 'Earlier decisions', onCompressed() {}, ...overrides,
+});
+
+test('counts one active context and compresses at exactly 400,000', async () => {
+  let state = appendMessage(emptyContext(), user('first'));
+  state = appendMessage(state, model('one'), { promptTokenCount: 399990, candidatesTokenCount: 9, thoughtsTokenCount: 5000 });
+  assert.equal(await compact(state, { summarize: assert.fail }), state);
+  const recent = [user('next'), model('two')];
+  state = appendMessage(appendMessage(state, recent[0]), recent[1], { promptTokenCount: 399995, candidatesTokenCount: 5 });
+  const compressed = await compact(state, { summarize: async prefix => {
+    assert.deepEqual(prefix, [user('first'), model('one')]);
+    return 'Earlier decisions';
+  } });
+  assert.deepEqual(compressed.contents.slice(2), recent);
+  assert.equal(compressed.tokens, 540);
+  assert.match(contextBar(compressed), /540 \/ 400k/);
+  assert.equal(compressed.estimated, false);
+});
+
+test('checks new tool results before the follow-up and preserves the active call and response', async () => {
+  const request = user('original wording');
+  let state = [request, call, result, call].reduce((state, message) => appendMessage(state, message), emptyContext());
+  state = appendMessage({ ...state, tokens: 399999, upperBound: 399999 }, result);
+  const counts = [400050, 320];
+  const compressed = await compact(state, { count: async () => counts.shift(), summarize: async prefix => {
+    assert.deepEqual(prefix, [request, call, result]);
+    return 'First file already read';
+  } });
+  assert.equal(counts.length, 0);
+  assert.deepEqual(compressed.contents.slice(2), [request, call, result]);
+  assert.equal(compressed.tokens, 320);
+});
+
+test('keeps an oversized pending prompt and uses the measured size for estimates', async () => {
+  const state = appendMessage(emptyContext(), user('a'.repeat(410000)));
+  assert.match(contextBar(state), /~/);
+  for (const measured of [110000, 410000]) {
+    const checked = await compact(state, { count: async () => measured, summarize: assert.fail });
+    assert.equal(checked.contents, state.contents);
+    assert.equal(checked.tokens, measured);
+  }
+});
+
+test('failed or larger summaries leave the original history usable', async () => {
+  const state = appendMessage(appendMessage(emptyContext(), user('task')), model('done'), { totalTokenCount: 410000 });
+  await assert.rejects(compact(state, { summarize: async () => '  ' }), /empty summary/);
+  await assert.rejects(compact(state, { count: async () => 420000 }), /did not reduce/);
+  assert.deepEqual(state.contents, [user('task'), model('done')]);
+  assert.equal(state.tokens, 410000);
+});
+
+test('summary input preserves tool outcomes and audio while omitting internal model parts', () => {
+  const audio = { inlineData: { mimeType: 'audio/flac', data: 'c2FtcGxl' } };
+  const transcript = transcriptParts([{ role: 'user', parts: [audio] }, call, result,
+    { role: 'model', parts: [{ text: 'private', thought: true }, { text: 'done' }] }]);
+  assert.ok(transcript.some(part => part.inlineData === audio.inlineData));
+  assert.match(JSON.stringify(transcript), /read_file/);
+  assert.match(JSON.stringify(transcript), /data/);
+  assert.doesNotMatch(JSON.stringify(transcript), /private|signed/);
+});
+
+test('background compactor runs asynchronously, updates on completion, and supports awaiting or cancelling', async () => {
+  const big = { ...emptyContext(), tokens: 410000, upperBound: 410000 };
+  const small = { ...emptyContext(), tokens: 1200, upperBound: 1200 };
+  let updated = null;
+  let notice = null;
+  let waited = [];
+
+  const compactor = createBackgroundCompactor(async (_ctx, signal) => {
+    await delay(25, undefined, { signal });
+    return { context: small, notice: 'compressed' };
+  });
+
+  // Below threshold does not start.
+  assert.equal(compactor.start(small), false);
+  assert.equal(compactor.running, false);
+
+  // Above threshold runs in background and can be awaited.
+  assert.equal(compactor.start(big, {
+    onUpdate(next, msg) { updated = next; notice = msg; },
+  }), true);
+  assert.equal(compactor.running, true);
+  await compactor.awaitPending(undefined, {
+    onWaitStart: () => waited.push('start'),
+    onWaitEnd: () => waited.push('end'),
+  });
+  assert.equal(compactor.running, false);
+  assert.deepEqual(waited, ['start', 'end']);
+  assert.equal(updated, small);
+  assert.equal(notice, 'compressed');
+
+  // Cancelling aborts in-flight compression and ignores late results.
+  let staleUpdate = false;
+  let aborted = false;
+  const cancellable = createBackgroundCompactor(async (_ctx, signal) => {
+    signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+    await delay(30);
+    return { context: small, notice: 'stale' };
+  });
+  cancellable.start(big, { onUpdate() { staleUpdate = true; } });
+  cancellable.cancel();
+  assert.equal(cancellable.running, false);
+  assert.equal(aborted, true);
+  await delay(40);
+  assert.equal(staleUpdate, false);
+
+  // Aborting awaitPending cancels background work and rejects.
+  const turnAbort = new AbortController();
+  const abortable = createBackgroundCompactor(async (_ctx, signal) => {
+    await delay(100, undefined, { signal });
+    return { context: small };
+  });
+  abortable.start(big);
+  setTimeout(() => turnAbort.abort(Error('cancelled')), 10);
+  await assert.rejects(abortable.awaitPending(turnAbort.signal), /cancelled/);
+  assert.equal(abortable.running, false);
+});
