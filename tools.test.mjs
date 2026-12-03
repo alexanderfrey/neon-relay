@@ -13,7 +13,9 @@ import {
   groupToolCalls,
   moveWorkspaceFile,
   multiEditWorkspaceFile,
+  planEditWorkspaceFile,
   readWorkspaceFile,
+  resolveWorkspaceDirectory,
   searchFiles,
   writeWorkspaceFile,
 } from './tools.mjs';
@@ -531,4 +533,68 @@ test('groupToolCalls parallelizes distinct-path writes when parallelizeWrites is
     [true, [2, 3]],
     [true, [4]],
   ]);
+});
+
+test('readWorkspaceFile outline mode, searchFiles filesOnly/pagination, stale-file guard, post-edit snippet, and resolveWorkspaceDirectory', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tools-next-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'sub'), { recursive: true });
+  await writeFile(join(dir, 'mod.mjs'), [
+    'import fs from "node:fs";',
+    'export async function alpha(x) {',
+    '  return x + 1;',
+    '}',
+    'export class Runner {',
+    '  run() { return alpha(1); }',
+    '}',
+  ].join('\n') + '\n');
+  await writeFile(join(dir, 'doc.md'), '# Title\nbody\n## Section\nalpha\n');
+  await writeFile(join(dir, 'sub/other.js'), 'const v = alpha(2);\n');
+
+  // Outline mode
+  const jsOutline = await readWorkspaceFile(dir, 'mod.mjs', { outline: true });
+  assert.equal(jsOutline.outline, true);
+  assert.ok(jsOutline.matchedSymbols >= 2);
+  assert.match(jsOutline.text, /2\|export async function alpha/);
+  assert.match(jsOutline.text, /5\|export class Runner/);
+
+  const mdOutline = await readWorkspaceFile(dir, 'doc.md', { outline: true });
+  assert.match(mdOutline.text, /1\|# Title/);
+  assert.match(mdOutline.text, /3\|## Section/);
+
+  // searchFiles filesOnly + maxMatches + offset
+  const filesRes = await searchFiles(dir, { query: 'alpha', filesOnly: true, maxMatches: 2 });
+  assert.equal(filesRes.filesOnly, true);
+  assert.equal(filesRes.files.length, 2);
+  assert.equal(filesRes.totalMatches, 3);
+  assert.equal(filesRes.truncated, true);
+  const page2 = await searchFiles(dir, { query: 'alpha', filesOnly: true, maxMatches: 2, offset: 2 });
+  assert.equal(page2.files.length, 1);
+  assert.equal(page2.offset, 2);
+
+  // Stale-file guard blocks editing when file changed externally after read
+  const readRes = await readWorkspaceFile(dir, 'mod.mjs');
+  assert.ok(readRes.fileState?.sha256);
+  await writeFile(join(dir, 'mod.mjs'), 'export async function alpha(x) {\n  return x + 99;\n}\n');
+  await assert.rejects(
+    planEditWorkspaceFile(dir, 'mod.mjs', {
+      oldText: 'return x + 99;',
+      newText: 'return x + 100;',
+      expectedState: readRes.fileState,
+    }),
+    /changed on disk since you last read it/i,
+  );
+
+  // Post-edit numbered snippet returned on edit
+  const edited = await editWorkspaceFile(dir, 'mod.mjs', {
+    oldText: 'return x + 99;',
+    newText: 'return x + 100;',
+  });
+  assert.match(edited.snippet, /2\|  return x \+ 100;/);
+
+  // resolveWorkspaceDirectory allows subdirs and rejects files / traversal
+  const subDir = await resolveWorkspaceDirectory(dir, 'sub');
+  assert.equal(subDir.local, 'sub');
+  await assert.rejects(resolveWorkspaceDirectory(dir, 'mod.mjs'), /Expected a directory/i);
+  await assert.rejects(resolveWorkspaceDirectory(dir, '..'), /outside the workspace/i);
 });

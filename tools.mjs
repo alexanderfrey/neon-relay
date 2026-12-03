@@ -25,6 +25,15 @@ export async function resolveWorkspacePath(workspace, input) {
   return { root, target, local: local || '.' };
 }
 
+export async function resolveWorkspaceDirectory(workspace, input = '.') {
+  const { root, target, local } = await resolveWorkspacePath(workspace, input);
+  const info = await stat(target);
+  if (!info.isDirectory()) {
+    throw Error(`Expected a directory for cwd: ${local}`);
+  }
+  return { root, target, local };
+}
+
 export async function listDirectory(workspace, inputPath) {
   const { target, local } = await resolveWorkspacePath(workspace, inputPath);
   const items = (await readdir(target, { withFileTypes: true })).filter(e => !protectedPath(e.name));
@@ -52,11 +61,66 @@ function formatNumberedLines(lines, startLineNum) {
   return lines.map((line, idx) => `${String(startLineNum + idx).padStart(width, ' ')}|${line}`).join('');
 }
 
-export async function readWorkspaceFile(workspace, inputPath, { startLine, endLine, lineNumbers = false, signal } = {}) {
+export function extractFileOutline(text, filePath = '', { maxEntries = 200 } = {}) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  const ext = (String(filePath).match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
+  const entries = [];
+
+  if (ext === 'json') {
+    for (let i = 0; i < lines.length && entries.length < maxEntries; i++) {
+      if (/^\s{0,2}"([^"]+)"\s*:/.test(lines[i])) {
+        entries.push({ line: i + 1, text: lines[i].trimEnd().slice(0, 140) });
+      }
+    }
+  } else if (ext === 'md' || ext === 'mdx' || ext === 'markdown') {
+    let inFence = false;
+    for (let i = 0; i < lines.length && entries.length < maxEntries; i++) {
+      const line = lines[i];
+      if (/^\s*```/.test(line)) { inFence = !inFence; continue; }
+      if (!inFence && /^#{1,6}\s+/.test(line)) {
+        entries.push({ line: i + 1, text: line.trimEnd().slice(0, 140) });
+      }
+    }
+  } else {
+    const patterns = [
+      /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s+[A-Za-z_$][\w$]*/,
+      /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(?:class|interface|type|enum)\s+[A-Za-z_$][\w$]*/,
+      /^\s*(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/,
+      /^\s*(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s+)?function\b/,
+      /^\s*(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(/,
+      /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|mod)\s+[A-Za-z_]\w*/,
+      /^\s*func\s+(?:\([^)]+\)\s*)?[A-Za-z_]\w*\s*\(/,
+      /^\s*(?:public|private|protected|static|final|abstract|override|virtual|inline|extern)\s+[\w<>\[\]*&\s]+\s+[A-Za-z_]\w*\s*\(/,
+      /^\s*test(?:\.only|\.skip)?\s*\(\s*['"`]/,
+      /^\s*(?:describe|it)\s*\(\s*['"`]/,
+    ];
+    for (let i = 0; i < lines.length && entries.length < maxEntries; i++) {
+      const line = lines[i];
+      if (!line.trim() || /^\s*(?:\/\/|#|\/\*|\*)/.test(line)) continue;
+      if (patterns.some(re => re.test(line))) {
+        entries.push({ line: i + 1, text: line.trimEnd().slice(0, 140) });
+      }
+    }
+  }
+
+  const width = String(Math.max(1, lines.length)).length;
+  const formatted = entries.map(e => `${String(e.line).padStart(width, ' ')}|${e.text}`).join('\n');
+  return {
+    outline: formatted,
+    matchedSymbols: entries.length,
+    totalLines: lines.length,
+    truncated: entries.length >= maxEntries,
+  };
+}
+
+export async function readWorkspaceFile(workspace, inputPath, { startLine, endLine, lineNumbers = false, outline = false, signal } = {}) {
   const reqStart = parseOptionalLine(startLine, 'startLine');
   const reqEnd = parseOptionalLine(endLine, 'endLine');
   if (typeof lineNumbers !== 'boolean') {
     throw Error('lineNumbers must be a boolean.');
+  }
+  if (typeof outline !== 'boolean') {
+    throw Error('outline must be a boolean.');
   }
   if (reqStart !== null && reqEnd !== null && reqEnd < reqStart) {
     throw Error('endLine must be greater than or equal to startLine.');
@@ -72,6 +136,26 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
   }
   const data = await readFile(target, signal ? { signal } : undefined);
   const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+  const fileState = { mtimeMs: info.mtimeMs, sha256: sha256Hex(data), bytes: data.length };
+
+  if (outline) {
+    const out = extractFileOutline(text, local);
+    return {
+      path: local,
+      bytes: Buffer.byteLength(out.outline, 'utf8'),
+      fileBytes: data.length,
+      startLine: null,
+      endLine: null,
+      totalLines: out.totalLines,
+      partial: true,
+      outline: true,
+      matchedSymbols: out.matchedSymbols,
+      ...(out.truncated ? { truncated: true } : {}),
+      text: out.outline || '(no outline symbols detected — read with startLine/endLine)',
+      fileState,
+    };
+  }
+
   const lines = text.match(/[^\n]*\n|[^\n]+/g) || [];
   const totalLines = lines.length;
 
@@ -100,9 +184,10 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
         totalLines,
         partial: true,
         truncated: true,
-        note: `File exceeds 128 KiB (${data.length.toLocaleString('en-US')} bytes, ${totalLines.toLocaleString('en-US')} lines). Showing lines 1-${endPreviewLine}; pass startLine and endLine to read further.`,
+        note: `File exceeds 128 KiB (${data.length.toLocaleString('en-US')} bytes, ${totalLines.toLocaleString('en-US')} lines). Showing lines 1-${endPreviewLine}; pass startLine/endLine or outline: true to inspect further.`,
         ...(lineNumbers ? { lineNumbers: true } : {}),
         text: previewText,
+        fileState,
       };
     }
     const outputText = lineNumbers ? formatNumberedLines(lines, 1) : text;
@@ -120,6 +205,7 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
       partial: false,
       ...(lineNumbers ? { lineNumbers: true } : {}),
       text: outputText,
+      fileState,
     };
   }
 
@@ -136,6 +222,7 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
       partial: true,
       ...(lineNumbers ? { lineNumbers: true } : {}),
       text: '',
+      fileState,
     };
   }
 
@@ -155,6 +242,7 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
     partial: from > 1 || to < totalLines,
     ...(lineNumbers ? { lineNumbers: true } : {}),
     text: slice,
+    fileState,
   };
 }
 
@@ -398,6 +486,8 @@ async function searchFilesWithRipgrep(root, target, local, {
   caseSensitive,
   fileGlob,
   contextLines,
+  filesOnly = false,
+  offset = 0,
   maxMatches,
   signal,
 }) {
@@ -406,7 +496,7 @@ async function searchFilesWithRipgrep(root, target, local, {
   if (!isSingleFile && !targetStat.isDirectory()) return null;
 
   const args = [
-    '--json',
+    filesOnly ? '--files-with-matches' : '--json',
     '--hidden',
     '--no-messages',
     '--max-filesize', '256K',
@@ -417,7 +507,7 @@ async function searchFilesWithRipgrep(root, target, local, {
     args.push(query);
   }
   args.push(caseSensitive ? '--case-sensitive' : '--ignore-case');
-  if (contextLines > 0) {
+  if (!filesOnly && contextLines > 0) {
     args.push('-C', String(contextLines));
   }
   if (!useRegex) {
@@ -443,7 +533,7 @@ async function searchFilesWithRipgrep(root, target, local, {
     let earlyStopped = false;
     let buf = '';
     let settled = false;
-    const hardLimit = maxMatches * 4;
+    const hardLimit = (offset + maxMatches) * 4;
 
     const finish = (err, val) => {
       if (settled) return;
@@ -473,6 +563,18 @@ async function searchFilesWithRipgrep(root, target, local, {
     };
 
     const handleLine = line => {
+      if (filesOnly) {
+        const cleaned = line.replace(/\r$/, '');
+        if (!cleaned) return;
+        const relPath = normalizeRel(cleaned);
+        if (!relPath) return;
+        matchedFiles.add(relPath);
+        if (matchedFiles.size >= hardLimit) {
+          earlyStopped = true;
+          try { child.kill('SIGTERM'); } catch {}
+        }
+        return;
+      }
       if (!line || line[0] !== '{') return;
       let event;
       try {
@@ -536,6 +638,21 @@ async function searchFilesWithRipgrep(root, target, local, {
         finish(null, null);
         return;
       }
+      if (filesOnly) {
+        const sortedFiles = [...matchedFiles].sort((a, b) => a.localeCompare(b));
+        const sliced = sortedFiles.slice(offset, offset + maxMatches);
+        const truncated = sortedFiles.length > offset + maxMatches || earlyStopped;
+        finish(null, {
+          path: local,
+          filesOnly: true,
+          files: sliced,
+          totalMatches: sortedFiles.length,
+          filesScanned: Math.max(filesScanned, sortedFiles.length),
+          ...(offset > 0 ? { offset } : {}),
+          truncated,
+        });
+        return;
+      }
       if (contextLines > 0) {
         for (const m of rawMatches) {
           const lineMap = contextByFile.get(m.path);
@@ -554,12 +671,14 @@ async function searchFilesWithRipgrep(root, target, local, {
         }
       }
       rawMatches.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
-      const truncated = rawMatches.length > maxMatches || earlyStopped;
+      const sliced = rawMatches.slice(offset, offset + maxMatches);
+      const truncated = rawMatches.length > offset + maxMatches || earlyStopped;
       finish(null, {
         path: local,
-        matches: rawMatches.slice(0, maxMatches),
+        matches: sliced,
         totalMatches: rawMatches.length,
         filesScanned: Math.max(filesScanned, matchedFiles.size),
+        ...(offset > 0 ? { offset } : {}),
         truncated,
       });
     });
@@ -624,6 +743,15 @@ export async function searchFiles(workspace, args, { signal } = {}) {
   if (typeof contextLines !== 'number' || !Number.isSafeInteger(contextLines) || contextLines < 0 || contextLines > 5) {
     throw Error('context must be an integer between 0 and 5.');
   }
+  const filesOnly = Boolean(args?.filesOnly ?? false);
+  const maxMatches = args?.maxMatches ?? 100;
+  if (typeof maxMatches !== 'number' || !Number.isSafeInteger(maxMatches) || maxMatches < 1 || maxMatches > 200) {
+    throw Error('maxMatches must be an integer between 1 and 200.');
+  }
+  const offset = args?.offset ?? 0;
+  if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > 10000) {
+    throw Error('offset must be an integer between 0 and 10000.');
+  }
 
   let lineMatcher;
   let quickFilter = null;
@@ -645,8 +773,8 @@ export async function searchFiles(workspace, args, { signal } = {}) {
   const inputPath = args?.path === undefined || args.path === '' ? '.' : args.path;
   const { root, target, local } = await resolveWorkspacePath(workspace, inputPath);
   const maxFileBytes = 256 * 1024;
-  const maxMatches = 100;
   const concurrency = 16;
+  const collectTarget = offset + maxMatches;
 
   // Fast path: ripgrep (respects .gitignore, skips binaries, C/Rust speed).
   if (await hasRipgrep()) {
@@ -656,6 +784,8 @@ export async function searchFiles(workspace, args, { signal } = {}) {
       caseSensitive,
       fileGlob,
       contextLines,
+      filesOnly,
+      offset,
       maxMatches,
       signal,
     }).catch(err => {
@@ -678,13 +808,14 @@ export async function searchFiles(workspace, args, { signal } = {}) {
   let filesScanned = 0;
   let earlyStopped = false;
   const allMatches = [];
+  const matchedFileSet = new Set();
   const capLine = s => (s.length > 240 ? s.slice(0, 239) + '…' : s);
 
   async function worker() {
     const decoder = new TextDecoder('utf-8', { fatal: true });
     while (nextIndex < files.length) {
       throwIfAborted(signal);
-      if (allMatches.length >= maxMatches) {
+      if ((filesOnly ? matchedFileSet.size : allMatches.length) >= collectTarget) {
         earlyStopped = true;
         break;
       }
@@ -715,13 +846,18 @@ export async function searchFiles(workspace, args, { signal } = {}) {
       const lines = text.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
         if (lineMatcher(lines[i])) {
+          if (filesOnly) {
+            matchedFileSet.add(item.relPath);
+            if (matchedFileSet.size >= collectTarget) earlyStopped = true;
+            break;
+          }
           const entry = { path: item.relPath, line: i + 1, text: capLine(lines[i]) };
           if (contextLines > 0) {
             entry.before = lines.slice(Math.max(0, i - contextLines), i).map(capLine);
             entry.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + contextLines)).map(capLine);
           }
           allMatches.push(entry);
-          if (allMatches.length >= maxMatches) {
+          if (allMatches.length >= collectTarget) {
             earlyStopped = true;
           }
         }
@@ -731,13 +867,27 @@ export async function searchFiles(workspace, args, { signal } = {}) {
 
   const workerCount = Math.min(concurrency, files.length);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  if (filesOnly) {
+    const sortedFiles = [...matchedFileSet].sort((a, b) => a.localeCompare(b));
+    const truncated = sortedFiles.length > offset + maxMatches || earlyStopped || filesTruncated;
+    return {
+      path: local,
+      filesOnly: true,
+      files: sortedFiles.slice(offset, offset + maxMatches),
+      totalMatches: sortedFiles.length,
+      filesScanned,
+      ...(offset > 0 ? { offset } : {}),
+      truncated,
+    };
+  }
   allMatches.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
-  const truncated = allMatches.length > maxMatches || earlyStopped || filesTruncated;
+  const truncated = allMatches.length > offset + maxMatches || earlyStopped || filesTruncated;
   return {
     path: local,
-    matches: allMatches.slice(0, maxMatches),
+    matches: allMatches.slice(offset, offset + maxMatches),
     totalMatches: allMatches.length,
     filesScanned,
+    ...(offset > 0 ? { offset } : {}),
     truncated,
   };
 }
@@ -834,7 +984,31 @@ export async function resolveWorkspaceWritePath(workspace, input) {
   return { root, target, local: relative(root, target), existed, statInfo };
 }
 
-export async function planWriteWorkspaceFile(workspace, inputPath, content, { signal } = {}) {
+function checkStaleFileState(local, actualSha256, expectedState) {
+  if (expectedState?.sha256 && actualSha256 && expectedState.sha256 !== actualSha256) {
+    throw Error(`File ${local} changed on disk since you last read it. Call read_file on ${local} first before editing so you do not overwrite external changes.`);
+  }
+}
+
+export function buildPostEditSnippet(text, startLine, endLine, { context = 3, maxLines = 24 } = {}) {
+  if (typeof text !== 'string' || !Number.isSafeInteger(startLine) || startLine < 1) return '';
+  const lines = text.split(/\r?\n/);
+  const from = Math.max(1, startLine - context);
+  const rawTo = Math.min(lines.length, Math.max(startLine, endLine || startLine) + context);
+  const to = Math.min(rawTo, from + maxLines - 1);
+  const width = String(to).length;
+  const out = [];
+  for (let ln = from; ln <= to; ln++) {
+    const raw = lines[ln - 1] ?? '';
+    out.push(`${String(ln).padStart(width, ' ')}|${raw.length > 180 ? raw.slice(0, 179) + '…' : raw}`);
+  }
+  if (rawTo > to) {
+    out.push(`... (+${rawTo - to} more edited lines)`);
+  }
+  return out.join('\n');
+}
+
+export async function planWriteWorkspaceFile(workspace, inputPath, content, { expectedState = null, signal } = {}) {
   if (typeof content !== 'string') {
     throw Error('Expected string content for write_file.');
   }
@@ -855,6 +1029,7 @@ export async function planWriteWorkspaceFile(workspace, inputPath, content, { si
       const beforeBuf = await readFile(target, signal ? { signal } : undefined);
       beforeBytes = beforeBuf.length;
       beforeSha256 = sha256Hex(beforeBuf);
+      checkStaleFileState(local, beforeSha256, expectedState);
       if (beforeBuf.includes(0)) {
         beforeBinary = true;
       } else {
@@ -1021,7 +1196,7 @@ function applySingleTextEdit(currentText, local, { oldText, newText, replaceAll 
   };
 }
 
-export async function planEditWorkspaceFile(workspace, inputPath, { oldText, newText, replaceAll = false, signal } = {}) {
+export async function planEditWorkspaceFile(workspace, inputPath, { oldText, newText, replaceAll = false, expectedState = null, signal } = {}) {
   if (typeof oldText !== 'string' || !oldText.length) {
     throw Error('Expected non-empty oldText for edit_file.');
   }
@@ -1045,6 +1220,8 @@ export async function planEditWorkspaceFile(workspace, inputPath, { oldText, new
   }
 
   const beforeBuf = await readFile(target, signal ? { signal } : undefined);
+  const beforeSha256 = sha256Hex(beforeBuf);
+  checkStaleFileState(local, beforeSha256, expectedState);
   if (beforeBuf.includes(0)) {
     throw Error('Cannot edit a binary file with edit_file.');
   }
@@ -1076,13 +1253,13 @@ export async function planEditWorkspaceFile(workspace, inputPath, { oldText, new
     afterText: applied.afterText,
     beforeBytes: beforeBuf.length,
     bytes: afterBuf.length,
-    beforeSha256: sha256Hex(beforeBuf),
+    beforeSha256,
     afterSha256: sha256Hex(afterBuf),
     beforeBinary: false,
   };
 }
 
-export async function planMultiEditWorkspaceFile(workspace, inputPath, { edits, signal } = {}) {
+export async function planMultiEditWorkspaceFile(workspace, inputPath, { edits, expectedState = null, signal } = {}) {
   if (!Array.isArray(edits) || edits.length === 0 || edits.length > 50) {
     throw Error('Expected edits to be a non-empty array of 1 to 50 edit objects.');
   }
@@ -1096,6 +1273,8 @@ export async function planMultiEditWorkspaceFile(workspace, inputPath, { edits, 
   }
 
   const beforeBuf = await readFile(target, signal ? { signal } : undefined);
+  const beforeSha256 = sha256Hex(beforeBuf);
+  checkStaleFileState(local, beforeSha256, expectedState);
   if (beforeBuf.includes(0)) {
     throw Error('Cannot edit a binary file with multi_edit.');
   }
@@ -1149,7 +1328,7 @@ export async function planMultiEditWorkspaceFile(workspace, inputPath, { edits, 
     afterText: currentText,
     beforeBytes: beforeBuf.length,
     bytes: afterBuf.length,
-    beforeSha256: sha256Hex(beforeBuf),
+    beforeSha256,
     afterSha256: sha256Hex(afterBuf),
     beforeBinary: false,
   };
@@ -1159,6 +1338,7 @@ export async function applyMultiEditWorkspaceFile(plan, { signal } = {}) {
   if (plan.change !== 'unchanged') {
     await writeFile(plan.target, plan.afterText, { encoding: 'utf8', signal });
   }
+  const snippet = buildPostEditSnippet(plan.afterText, plan.startLine, plan.endLine);
   return {
     path: plan.path,
     change: plan.change,
@@ -1173,6 +1353,7 @@ export async function applyMultiEditWorkspaceFile(plan, { signal } = {}) {
     afterText: plan.afterText,
     beforeSha256: plan.beforeSha256,
     afterSha256: plan.afterSha256,
+    ...(snippet ? { snippet } : {}),
   };
 }
 
@@ -1359,6 +1540,7 @@ export async function moveWorkspaceFile(workspace, fromPath, toPath, options = {
 
 export async function applyEditWorkspaceFile(plan, { signal } = {}) {
   await writeFile(plan.target, plan.afterText, { encoding: 'utf8', signal });
+  const snippet = buildPostEditSnippet(plan.afterText, plan.startLine, plan.endLine);
   return {
     path: plan.path,
     change: plan.change,
@@ -1372,6 +1554,7 @@ export async function applyEditWorkspaceFile(plan, { signal } = {}) {
     afterText: plan.afterText,
     beforeSha256: plan.beforeSha256,
     afterSha256: plan.afterSha256,
+    ...(snippet ? { snippet } : {}),
   };
 }
 

@@ -9,6 +9,8 @@ import { performance } from 'node:perf_hooks';
 export const auditSchemaVersion = 'neon.audit.v1';
 export const trajectorySchemaVersion = 'neon.training.trajectory.v1';
 export const shellStepSchemaVersion = 'neon.training.shell-step.v1';
+export const editStepSchemaVersion = 'neon.training.edit-step.v1';
+export const preferencePairSchemaVersion = 'neon.training.preference.v1';
 
 const secretPatterns = [
   [/AIza[0-9A-Za-z_-]{35}/g, '[redacted]'],
@@ -1356,6 +1358,9 @@ function userPartsToText(parts) {
   return chunks.join('\n');
 }
 
+const editToolNames = new Set(['edit_file', 'multi_edit', 'write_file', 'delete_file', 'move_file']);
+const verificationCommandPattern = /\b(?:test|check|lint|tsc|typecheck|pytest|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|jest|vitest|mocha|rspec|phpunit|mvn\s+test|gradle\s+test|npm\s+run\s+(?:test|check|lint|build)|pnpm\s+(?:test|check|lint|build)|yarn\s+(?:test|check|lint|build)|node\s+--(?:test|check)|make\s+(?:test|check))\b/i;
+
 function toTrainingToolResult(data) {
   if (data.tool === 'shell') {
     if (data.status === 'declined') {
@@ -1373,13 +1378,70 @@ function toTrainingToolResult(data) {
       stderr: data.stderr ?? '',
     };
   }
+  if (data.status === 'declined') {
+    return { error: data.error || 'User declined the tool call.' };
+  }
+  if (data.status === 'cancelled') {
+    return { error: data.error || 'Tool call cancelled.' };
+  }
   if (data.status === 'error') {
-    return { error: data.error || 'Tool failed.' };
+    return {
+      error: data.error || 'Tool failed.',
+      ...(data.invalidArgsError ? { invalidArgsError: data.invalidArgsError } : {}),
+    };
   }
   return data.result ?? {};
 }
 
-export function buildTrajectories(events) {
+function computeTrajectorySignals(segment, tracking) {
+  const hasFileChanges = segment.stats.filesChanged > 0 || segment.fileChanges.length > 0;
+  const verifiedAfterLastEdit = hasFileChanges
+    ? (tracking.lastVerificationSeq > tracking.lastEditSeq && tracking.lastVerificationPassed)
+    : tracking.lastVerificationPassed;
+  const firstTryEditRate = tracking.editAttempts > 0
+    ? Number((tracking.editSuccesses / tracking.editAttempts).toFixed(3))
+    : null;
+  const reviewVerdicts = segment.reviews.map(r => r.verdict).filter(Boolean);
+  const finalReviewVerdict = reviewVerdicts.length ? reviewVerdicts.at(-1) : null;
+  const resolvedByReview = reviewVerdicts.includes('issues') && finalReviewVerdict === 'lgtm';
+  const hadSteer = segment.stats.steers > 0;
+  const hadUndo = segment.stats.undos > 0;
+  const hadCancel = segment.stats.cancelledTurns > 0;
+  const hadDeclinedTool = segment.stats.declinedToolCalls > 0;
+
+  let tier = 'silver';
+  if (segment.stats.completedTurns === 0 || (segment.stats.failedTurns > 0 && segment.stats.completedTurns === 0)) {
+    tier = 'failed';
+  } else if (
+    !hadUndo &&
+    !hadCancel &&
+    !hadDeclinedTool &&
+    segment.stats.failedTurns === 0 &&
+    (finalReviewVerdict === 'lgtm' || (hasFileChanges && verifiedAfterLastEdit) || (!hasFileChanges && !hadSteer && segment.annotations.some(a => a.label === 'good')))
+  ) {
+    tier = 'gold';
+  } else if (hadUndo || hadSteer || hadDeclinedTool || finalReviewVerdict === 'issues') {
+    tier = 'mixed';
+  }
+
+  return {
+    hasFileChanges,
+    verifiedAfterLastEdit,
+    lastVerificationCommand: tracking.lastVerificationCommand || null,
+    firstTryEditRate,
+    reviewVerdicts,
+    finalReviewVerdict,
+    resolvedByReview,
+    hadSteer,
+    hadUndo,
+    hadCancel,
+    hadDeclinedTool,
+    tier,
+  };
+}
+
+export function buildTrajectories(events, { contextMode = 'full' } = {}) {
+  const exactContext = String(contextMode || 'full').trim().toLowerCase() === 'exact';
   const trajectories = [];
   let sessionMeta = {
     sessionId: null,
@@ -1392,6 +1454,8 @@ export function buildTrajectories(events) {
   };
   let segmentIndex = 0;
   let segment = null;
+  let tracking = null;
+  let eventSeq = 0;
   const callIdMap = new Map();
 
   function startSegment() {
@@ -1399,6 +1463,14 @@ export function buildTrajectories(events) {
     if (sessionMeta.systemInstruction) {
       messages.push({ role: 'system', content: sessionMeta.systemInstruction });
     }
+    tracking = {
+      lastEditSeq: -1,
+      lastVerificationSeq: -1,
+      lastVerificationPassed: false,
+      lastVerificationCommand: null,
+      editAttempts: 0,
+      editSuccesses: 0,
+    };
     segment = {
       schema: trajectorySchemaVersion,
       sessionId: sessionMeta.sessionId,
@@ -1413,8 +1485,12 @@ export function buildTrajectories(events) {
       tools: sessionMeta.tools,
       messages,
       fileChanges: [],
+      netPatches: [],
       reviews: [],
       compressions: [],
+      prunings: [],
+      undos: [],
+      plan: [],
       annotations: [],
       stats: {
         turns: 0,
@@ -1427,20 +1503,30 @@ export function buildTrajectories(events) {
         shellSuccesses: 0,
         shellFailures: 0,
         declinedShellCalls: 0,
+        declinedToolCalls: 0,
+        editCalls: 0,
+        editSuccesses: 0,
+        editFailures: 0,
+        steers: 0,
+        undos: 0,
+        prunings: 0,
         fileChangeEvents: 0,
         filesChanged: 0,
       },
+      signals: null,
     };
   }
 
   function finalizeSegment() {
     if (!segment || segment.stats.turns === 0) return;
+    segment.signals = computeTrajectorySignals(segment, tracking);
     trajectories.push(segment);
     segment = null;
   }
 
   for (const event of events) {
     if (!event || typeof event !== 'object') continue;
+    eventSeq++;
     const { type, data = {}, ts } = event;
 
     if (type === 'session.start') {
@@ -1475,6 +1561,7 @@ export function buildTrajectories(events) {
     if (type === 'file.changes') {
       segment.stats.fileChangeEvents++;
       segment.stats.filesChanged += Number(data?.summary?.total) || 0;
+      tracking.lastEditSeq = eventSeq;
       segment.fileChanges.push({
         ts: ts || null,
         turnId: event.turnId ?? null,
@@ -1490,6 +1577,25 @@ export function buildTrajectories(events) {
         totalDiffBytes: data.totalDiffBytes ?? 0,
         diffTruncated: Boolean(data.diffTruncated),
       });
+      continue;
+    }
+
+    if (type === 'turn.patch') {
+      segment.netPatches.push({
+        ts: ts || null,
+        turnId: event.turnId ?? null,
+        files: Array.isArray(data.files) ? data.files : [],
+        totalFiles: data.totalFiles ?? 0,
+        totalDiffBytes: data.totalDiffBytes ?? 0,
+        diffTruncated: Boolean(data.diffTruncated),
+      });
+      continue;
+    }
+
+    if (type === 'plan.updated') {
+      if (Array.isArray(data.steps)) {
+        segment.plan = data.steps;
+      }
       continue;
     }
 
@@ -1509,6 +1615,17 @@ export function buildTrajectories(events) {
       continue;
     }
 
+    if (type === 'context.pruned') {
+      segment.stats.prunings++;
+      segment.prunings.push({
+        ts: ts || null,
+        prunedCount: data.prunedCount ?? 0,
+        bytesSaved: data.bytesSaved ?? 0,
+        tokensAfter: data.tokensAfter ?? null,
+      });
+      continue;
+    }
+
     if (type === 'context.compressed') {
       segment.compressions.push({
         ts: ts || null,
@@ -1517,6 +1634,15 @@ export function buildTrajectories(events) {
         tokensAfter: data.tokensAfter ?? null,
         summary: data.summary || null,
       });
+      if (exactContext && typeof data.summary === 'string' && data.summary.trim()) {
+        const nextMsgs = [];
+        if (sessionMeta.systemInstruction) {
+          nextMsgs.push({ role: 'system', content: sessionMeta.systemInstruction });
+        }
+        nextMsgs.push({ role: 'user', content: 'Recall the summary of our earlier conversation.' });
+        nextMsgs.push({ role: 'model', content: data.summary.trim() });
+        segment.messages = nextMsgs;
+      }
       continue;
     }
 
@@ -1529,6 +1655,29 @@ export function buildTrajectories(events) {
       segment.messages.push({
         role: 'user',
         content: userPartsToText(data.parts),
+      });
+      continue;
+    }
+
+    if (type === 'turn.steer') {
+      const notes = Array.isArray(data.notes) ? data.notes.map(String).filter(Boolean) : [];
+      if (notes.length) {
+        segment.stats.steers += notes.length;
+        segment.messages.push({
+          role: 'user',
+          content: notes.map(n => `[Mid-turn user steering]: ${n}`).join('\n'),
+          steered: true,
+        });
+      }
+      continue;
+    }
+
+    if (type === 'turn.undo') {
+      segment.stats.undos++;
+      segment.undos.push({
+        ts: ts || null,
+        undoneTurnId: data.undoneTurnId ?? event.turnId ?? null,
+        files: Array.isArray(data.files) ? data.files : [],
       });
       continue;
     }
@@ -1553,8 +1702,9 @@ export function buildTrajectories(events) {
             type: 'function',
             function: {
               name: call.name,
-              arguments: JSON.stringify(call.args ?? {}),
+              arguments: call.rawArgs !== undefined ? String(call.rawArgs) : JSON.stringify(call.args ?? {}),
             },
+            ...(call.invalidArgsError ? { invalidArgsError: call.invalidArgsError } : {}),
           };
         });
       }
@@ -1568,11 +1718,29 @@ export function buildTrajectories(events) {
       const round = event.round ?? 0;
       const callIndex = event.callIndex ?? 0;
       const callId = data.callId || callIdMap.get(`${turnId}:${round}:${callIndex}`) || `call_${turnId}_${round}_${callIndex}`;
+      if (data.status === 'declined') {
+        segment.stats.declinedToolCalls++;
+      }
       if (data.tool === 'shell') {
         segment.stats.shellCalls++;
         if (data.status === 'declined') segment.stats.declinedShellCalls++;
         else if (data.status === 'ok' && data.exitCode === 0) segment.stats.shellSuccesses++;
         else segment.stats.shellFailures++;
+        if (typeof data.command === 'string' && verificationCommandPattern.test(data.command)) {
+          tracking.lastVerificationSeq = eventSeq;
+          tracking.lastVerificationPassed = data.status === 'ok' && data.exitCode === 0;
+          tracking.lastVerificationCommand = data.command;
+        }
+      } else if (editToolNames.has(data.tool)) {
+        segment.stats.editCalls++;
+        tracking.editAttempts++;
+        if (data.status === 'ok') {
+          segment.stats.editSuccesses++;
+          tracking.editSuccesses++;
+          tracking.lastEditSeq = eventSeq;
+        } else {
+          segment.stats.editFailures++;
+        }
       }
       segment.messages.push({
         role: 'tool',
@@ -1767,10 +1935,322 @@ export function buildShellSteps(events) {
   return steps;
 }
 
-export async function exportAuditFile(inputPath, { format = 'trajectories', outputPath = null } = {}) {
+export function buildEditSteps(events) {
+  const steps = [];
+  let sessionId = null;
+  let environment = null;
+  let model = null;
+  const turns = new Map();
+  const callsByKey = new Map();
+  const approvals = new Map();
+  const roundReasoning = new Map();
+  const stepsByKey = new Map();
+  const pendingFileChanges = new Map();
+  const pendingAnnotations = [];
+
+  for (const event of events) {
+    if (!event || typeof event !== 'object') continue;
+    const { type, data = {}, ts } = event;
+
+    if (type === 'session.start') {
+      sessionId = event.sessionId || sessionId;
+      environment = data.environment || environment;
+      model = data.model || model;
+      continue;
+    }
+    if (type === 'turn.start') {
+      const turnId = event.turnId ?? 0;
+      turns.set(turnId, { turnId, userGoal: userPartsToText(data.parts), failedPaths: new Set() });
+      continue;
+    }
+    if (type === 'model.response') {
+      const turnId = event.turnId ?? 0;
+      const round = event.round ?? 0;
+      roundReasoning.set(`${turnId}:${round}`, {
+        thoughts: typeof data.thoughts === 'string' ? data.thoughts : '',
+        text: typeof data.text === 'string' ? data.text : '',
+      });
+      continue;
+    }
+    if (type === 'tool.call' && editToolNames.has(data.tool)) {
+      const key = `${event.turnId ?? 0}:${event.round ?? 0}:${event.callIndex ?? 0}`;
+      callsByKey.set(key, { tool: data.tool, args: data.args ?? {} });
+      continue;
+    }
+    if (type === 'tool.approval' && editToolNames.has(data.tool)) {
+      const key = `${event.turnId ?? 0}:${event.round ?? 0}:${event.callIndex ?? 0}`;
+      approvals.set(key, { decision: data.decision || null, durationMs: data.durationMs ?? null });
+      continue;
+    }
+    if (type === 'file.changes' && editToolNames.has(data.tool)) {
+      const key = `${event.turnId ?? 0}:${event.round ?? 0}:${event.callIndex ?? 0}`;
+      const changeSummary = {
+        mode: data.mode || null,
+        summary: data.summary || null,
+        files: Array.isArray(data.files) ? data.files : [],
+        totalDiffBytes: data.totalDiffBytes ?? 0,
+        diffTruncated: Boolean(data.diffTruncated),
+      };
+      const existing = stepsByKey.get(key);
+      if (existing) existing.fileChanges = changeSummary;
+      else pendingFileChanges.set(key, changeSummary);
+      continue;
+    }
+    if (type === 'tool.result' && editToolNames.has(data.tool)) {
+      const turnId = event.turnId ?? 0;
+      const round = event.round ?? 0;
+      const callIndex = event.callIndex ?? 0;
+      const key = `${turnId}:${round}:${callIndex}`;
+      const turn = turns.get(turnId) || { turnId, userGoal: '', failedPaths: new Set() };
+      const reason = roundReasoning.get(`${turnId}:${round}`) || { thoughts: '', text: '' };
+      const callInfo = callsByKey.get(key) || { tool: data.tool, args: data.args ?? {} };
+      const approval = approvals.get(key) || null;
+      const targetPath = data.path || callInfo.args?.path || callInfo.args?.to || null;
+      const succeeded = data.status === 'ok';
+      const firstTry = targetPath ? !turn.failedPaths.has(targetPath) : true;
+      if (!succeeded && targetPath) turn.failedPaths.add(targetPath);
+
+      const step = {
+        schema: editStepSchemaVersion,
+        sessionId: event.sessionId || sessionId,
+        ts: ts || null,
+        turnId,
+        round,
+        callIndex,
+        model,
+        environment,
+        userGoal: turn.userGoal,
+        reasoning: reason.thoughts,
+        assistantMessage: reason.text,
+        tool: data.tool,
+        path: targetPath,
+        args: callInfo.args,
+        approval: approval?.decision ?? null,
+        status: data.status || null,
+        succeeded,
+        firstTry,
+        error: data.error ?? null,
+        diagnostics: data.diagnostics ?? null,
+        durationMs: data.durationMs ?? null,
+        fileChanges: pendingFileChanges.get(key) ?? null,
+        annotations: [],
+      };
+      stepsByKey.set(key, step);
+      steps.push(step);
+      continue;
+    }
+    if (type === 'turn.annotation') {
+      pendingAnnotations.push({
+        turnId: event.turnId ?? data.turnId ?? null,
+        label: data.label || null,
+        note: data.note || null,
+        ts: ts || null,
+      });
+    }
+  }
+
+  for (const annotation of pendingAnnotations) {
+    for (const step of steps) {
+      if (annotation.turnId === null || step.turnId === annotation.turnId) {
+        step.annotations.push(annotation);
+      }
+    }
+  }
+  return steps;
+}
+
+export function buildPreferencePairs(events) {
+  const pairs = [];
+  let sessionId = null;
+  let model = null;
+  let environment = null;
+  const turns = new Map();
+  const reviews = [];
+
+  for (const event of events) {
+    if (!event || typeof event !== 'object') continue;
+    const { type, data = {}, ts } = event;
+    if (type === 'session.start') {
+      sessionId = event.sessionId || sessionId;
+      model = data.model || model;
+      environment = data.environment || environment;
+      continue;
+    }
+    if (type === 'turn.start') {
+      const turnId = event.turnId ?? 0;
+      turns.set(turnId, {
+        turnId,
+        ts: ts || null,
+        userPrompt: userPartsToText(data.parts),
+        rounds: [],
+        fileChanges: [],
+        steers: [],
+        declinedCalls: [],
+        approvedCalls: [],
+        finalReply: '',
+        status: 'in_progress',
+      });
+      continue;
+    }
+    const turnId = event.turnId ?? null;
+    const turn = turnId !== null ? turns.get(turnId) : null;
+
+    if (type === 'model.response' && turn) {
+      turn.rounds.push({
+        round: event.round ?? turn.rounds.length + 1,
+        text: typeof data.text === 'string' ? data.text : '',
+        thoughts: typeof data.thoughts === 'string' ? data.thoughts : '',
+        toolCalls: Array.isArray(data.toolCalls) ? data.toolCalls : [],
+      });
+      if (typeof data.text === 'string' && data.text.trim()) turn.finalReply = data.text.trim();
+      continue;
+    }
+    if (type === 'file.changes' && turn) {
+      turn.fileChanges.push({
+        tool: data.tool || 'shell',
+        files: Array.isArray(data.files) ? data.files : [],
+      });
+      continue;
+    }
+    if (type === 'tool.approval' && turn) {
+      if (data.decision === 'declined') {
+        turn.declinedCalls.push({
+          round: event.round ?? null,
+          tool: data.tool || null,
+          command: data.command ?? null,
+          path: data.path ?? null,
+        });
+      } else if (data.decision === 'approved' || data.decision === 'approved_always' || data.decision === 'auto_approved') {
+        turn.approvedCalls.push({
+          round: event.round ?? null,
+          tool: data.tool || null,
+          command: data.command ?? null,
+          path: data.path ?? null,
+        });
+      }
+      continue;
+    }
+    if (type === 'turn.steer' && turn) {
+      const notes = Array.isArray(data.notes) ? data.notes.map(String).filter(Boolean) : [];
+      if (notes.length) {
+        turn.steers.push({
+          afterRound: event.round ?? turn.rounds.length,
+          notes,
+        });
+      }
+      continue;
+    }
+    if (type === 'turn.end' && turn) {
+      turn.status = data.status || 'completed';
+      if (typeof data.finalReply === 'string' && data.finalReply.trim()) turn.finalReply = data.finalReply.trim();
+      continue;
+    }
+    if (type === 'review.result') {
+      reviews.push({
+        reviewId: data.reviewId ?? null,
+        ts: ts || null,
+        turnIds: Array.isArray(data.turnIds) ? data.turnIds : [],
+        backend: data.backend || null,
+        model: data.model || null,
+        verdict: data.verdict || null,
+        text: data.text || '',
+      });
+    }
+  }
+
+  // 1. Reviewer loop pairs: (issues/suggestions turn -> reviewer critique -> subsequent lgtm fix turn).
+  for (let i = 0; i < reviews.length - 1; i++) {
+    const rev = reviews[i];
+    if (rev.verdict !== 'issues' && rev.verdict !== 'suggestions') continue;
+    const nextRev = reviews[i + 1];
+    if (nextRev.verdict !== 'lgtm') continue;
+    const rejectedTurnId = rev.turnIds.at(-1);
+    const chosenTurnId = nextRev.turnIds.at(-1);
+    const rejectedTurn = rejectedTurnId != null ? turns.get(rejectedTurnId) : null;
+    const chosenTurn = chosenTurnId != null ? turns.get(chosenTurnId) : null;
+    if (!rejectedTurn || !chosenTurn || rejectedTurnId === chosenTurnId) continue;
+    pairs.push({
+      schema: preferencePairSchemaVersion,
+      source: 'reviewer_loop',
+      sessionId,
+      model,
+      environment,
+      prompt: rejectedTurn.userPrompt,
+      critique: rev.text,
+      critiqueBackend: rev.backend,
+      critiqueVerdict: rev.verdict,
+      rejected: {
+        turnId: rejectedTurn.turnId,
+        reply: rejectedTurn.finalReply,
+        rounds: rejectedTurn.rounds,
+        fileChanges: rejectedTurn.fileChanges,
+      },
+      chosen: {
+        turnId: chosenTurn.turnId,
+        reply: chosenTurn.finalReply,
+        rounds: chosenTurn.rounds,
+        fileChanges: chosenTurn.fileChanges,
+      },
+    });
+  }
+
+  // 2. Human mid-turn /steer & declined-approval pairs.
+  for (const turn of turns.values()) {
+    for (const steer of turn.steers) {
+      const beforeRounds = turn.rounds.filter(r => r.round <= steer.afterRound);
+      const afterRounds = turn.rounds.filter(r => r.round > steer.afterRound);
+      if (beforeRounds.length && afterRounds.length) {
+        pairs.push({
+          schema: preferencePairSchemaVersion,
+          source: 'human_steer',
+          sessionId,
+          model,
+          environment,
+          turnId: turn.turnId,
+          prompt: turn.userPrompt,
+          critique: steer.notes.join('\n'),
+          rejected: { rounds: beforeRounds },
+          chosen: { rounds: afterRounds, reply: turn.finalReply },
+        });
+      }
+    }
+    if (turn.declinedCalls.length && turn.approvedCalls.length) {
+      for (const declined of turn.declinedCalls) {
+        const laterApproved = turn.approvedCalls.find(a => (a.round ?? 0) > (declined.round ?? 0));
+        if (laterApproved) {
+          pairs.push({
+            schema: preferencePairSchemaVersion,
+            source: 'declined_approval',
+            sessionId,
+            model,
+            environment,
+            turnId: turn.turnId,
+            prompt: turn.userPrompt,
+            rejected: declined,
+            chosen: laterApproved,
+          });
+        }
+      }
+    }
+  }
+
+  return pairs;
+}
+
+export async function exportAuditFile(inputPath, {
+  format = 'trajectories',
+  outputPath = null,
+  onlyCompleted = false,
+  minTurns = 0,
+  label = '',
+  verdict = '',
+  verifiedOnly = false,
+  contextMode = 'full',
+} = {}) {
   const normalizedFormat = String(format || 'trajectories').trim().toLowerCase();
-  if (normalizedFormat !== 'trajectories' && normalizedFormat !== 'shell') {
-    throw Error('Invalid export format. Use "trajectories" or "shell".');
+  const allowedFormats = new Set(['trajectories', 'shell', 'edit-steps', 'preference']);
+  if (!allowedFormats.has(normalizedFormat)) {
+    throw Error('Invalid export format. Use "trajectories", "shell", "edit-steps", or "preference".');
   }
 
   const resolvedInput = resolve(inputPath);
@@ -1793,7 +2273,7 @@ export async function exportAuditFile(inputPath, { format = 'trajectories', outp
   }
 
   const inputFiles = [];
-  const records = [];
+  const rawRecords = [];
   for (const file of candidateFiles) {
     const raw = await readFile(file, 'utf8');
     const events = parseAuditJsonl(raw);
@@ -1803,18 +2283,55 @@ export async function exportAuditFile(inputPath, { format = 'trajectories', outp
       continue;
     }
     inputFiles.push(file);
-    const built = normalizedFormat === 'shell' ? buildShellSteps(events) : buildTrajectories(events);
-    records.push(...built);
+    let built;
+    if (normalizedFormat === 'shell') built = buildShellSteps(events);
+    else if (normalizedFormat === 'edit-steps') built = buildEditSteps(events);
+    else if (normalizedFormat === 'preference') built = buildPreferencePairs(events);
+    else built = buildTrajectories(events, { contextMode });
+    rawRecords.push(...built);
   }
+
+  const filterLabel = String(label || '').trim().toLowerCase();
+  const filterVerdict = String(verdict || '').trim().toLowerCase();
+  const minTurnsNum = Number.isFinite(Number(minTurns)) ? Math.max(0, Number(minTurns)) : 0;
+
+  const records = rawRecords.filter(rec => {
+    if (normalizedFormat === 'trajectories') {
+      if (onlyCompleted && (rec.stats.completedTurns === 0 || rec.stats.failedTurns > 0 || rec.stats.cancelledTurns > 0)) return false;
+      if (minTurnsNum > 0 && rec.stats.turns < minTurnsNum) return false;
+      if (filterLabel && !rec.annotations?.some(a => String(a.label || '').toLowerCase() === filterLabel)) return false;
+      if (filterVerdict && String(rec.signals?.finalReviewVerdict || '').toLowerCase() !== filterVerdict) return false;
+      if (verifiedOnly && !rec.signals?.verifiedAfterLastEdit) return false;
+      return true;
+    }
+    if (normalizedFormat === 'shell' || normalizedFormat === 'edit-steps') {
+      if (onlyCompleted && !rec.succeeded) return false;
+      if (filterLabel && !rec.annotations?.some(a => String(a.label || '').toLowerCase() === filterLabel)) return false;
+      return true;
+    }
+    return true;
+  });
+
+  const summary = {
+    inputFiles: inputFiles.length,
+    rawCount: rawRecords.length,
+    count: records.length,
+    filteredOut: rawRecords.length - records.length,
+    ...(normalizedFormat === 'trajectories' ? {
+      goldCount: records.filter(r => r.signals?.tier === 'gold').length,
+      verifiedCount: records.filter(r => r.signals?.verifiedAfterLastEdit).length,
+      lgtmCount: records.filter(r => r.signals?.finalReviewVerdict === 'lgtm').length,
+    } : {}),
+  };
 
   const jsonl = records.map(r => JSON.stringify(r)).join('\n') + (records.length ? '\n' : '');
   if (outputPath) {
     const resolvedOutput = resolve(outputPath);
     await mkdir(dirname(resolvedOutput), { recursive: true, mode: 0o700 });
     await writeFile(resolvedOutput, jsonl, { encoding: 'utf8', mode: 0o600 });
-    return { format: normalizedFormat, records, count: records.length, outputPath: resolvedOutput, inputFiles };
+    return { format: normalizedFormat, records, count: records.length, outputPath: resolvedOutput, inputFiles, summary };
   }
-  return { format: normalizedFormat, records, count: records.length, jsonl, inputFiles };
+  return { format: normalizedFormat, records, count: records.length, jsonl, inputFiles, summary };
 }
 
 export function defaultExportPath(auditFilePath, format = 'trajectories') {
@@ -1838,7 +2355,7 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
       throw Error(`No audit logs found in ${dir}.`);
     }
     const candidates = entries
-      .filter(e => e.isFile() && /\.(?:jsonl|ndjson)$/i.test(e.name) && !/\.(?:trajectories|shell)\.jsonl$/i.test(e.name))
+      .filter(e => e.isFile() && /\.(?:jsonl|ndjson)$/i.test(e.name) && !/\.(?:trajectories|shell|edit-steps|preference)\.jsonl$/i.test(e.name))
       .map(e => join(dir, e.name))
       .sort()
       .reverse();
@@ -1892,6 +2409,17 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
   }
   const activeEvents = events.slice(startIdx);
 
+  // Restore latest active plan and Codex reviewer threadId from the active segment.
+  let restoredPlan = [];
+  let restoredReviewerThreadId = null;
+  for (const ev of activeEvents) {
+    if (ev?.type === 'plan.updated' && Array.isArray(ev?.data?.steps)) {
+      restoredPlan = ev.data.steps;
+    } else if (ev?.type === 'review.result' && ev?.data?.backend === 'codex' && ev?.data?.threadId) {
+      restoredReviewerThreadId = ev.data.threadId;
+    }
+  }
+
   // If the segment had context compaction, start from the latest summary and replay turns after it.
   let summaryIdx = -1;
   let summaryText = '';
@@ -1926,7 +2454,7 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
         .filter(Boolean)
         .join('\n')
         .trim();
-      const entry = { turnId, userText: userText || String(data.label || '').trim(), actions: [], reply: '', status: 'in_progress' };
+      const entry = { turnId, userText: userText || String(data.label || '').trim(), actions: [], diffs: [], reply: '', status: 'in_progress' };
       turns.set(turnId, entry);
       turnOrder.push(entry);
     } else if (type === 'tool.result' && turnId !== null) {
@@ -1940,6 +2468,14 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
         turn.actions.push(`${tool} ${data.path}${data.status && data.status !== 'ok' ? ` (${data.status})` : ''}`);
       } else {
         turn.actions.push(`${tool}${data.status && data.status !== 'ok' ? ` (${data.status})` : ''}`);
+      }
+    } else if (type === 'file.changes' && turnId !== null) {
+      const turn = turns.get(turnId);
+      if (!turn || !Array.isArray(data.files)) continue;
+      for (const f of data.files) {
+        if (f?.diff && turn.diffs.length < 6) {
+          turn.diffs.push(String(f.diff).slice(0, 2000));
+        }
       }
     } else if (type === 'model.response' && turnId !== null) {
       const turn = turns.get(turnId);
@@ -1957,13 +2493,18 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
   }
 
   let turnsRestored = 0;
-  for (const turn of turnOrder) {
+  for (let idx = 0; idx < turnOrder.length; idx++) {
+    const turn = turnOrder[idx];
     if (!turn.userText) continue;
+    const isRecent = idx >= turnOrder.length - 2;
     const replyBlocks = [];
     if (turn.actions.length) {
       const shown = turn.actions.slice(0, 20).join('; ');
       const extra = turn.actions.length > 20 ? ` (+${turn.actions.length - 20} more)` : '';
       replyBlocks.push(`[Actions taken: ${shown}${extra}]`);
+    }
+    if (isRecent && turn.diffs.length) {
+      replyBlocks.push('[Recent file diffs]\n' + turn.diffs.join('\n').slice(0, 6000));
     }
     if (turn.reply) {
       replyBlocks.push(turn.reply);
@@ -1976,6 +2517,12 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
     turnsRestored++;
   }
 
+  if (restoredPlan.length) {
+    const planLines = restoredPlan.map(item => `- [${item.status === 'done' ? 'x' : item.status === 'in_progress' ? '~' : ' '}] ${item.step}`).join('\n');
+    contents.push({ role: 'user', parts: [{ text: '[Restored active task checklist]\n' + planLines }] });
+    contents.push({ role: 'model', parts: [{ text: 'Noted — I have the active checklist ready to continue.' }] });
+  }
+
   const totalBytes = Buffer.byteLength(JSON.stringify(contents));
   const estTokens = Math.ceil(totalBytes / 4);
   const sessionStart = events.find(e => e.type === 'session.start');
@@ -1984,6 +2531,8 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
     sessionId: sessionStart?.sessionId || events[0]?.sessionId || null,
     turnsRestored,
     hadSummary: hasSummary,
+    plan: restoredPlan,
+    reviewerThreadId: restoredReviewerThreadId,
     context: {
       contents,
       tokens: estTokens,

@@ -970,6 +970,11 @@ export function createSessionReviewer({
     };
   }
 
+  function setThreadId(nextId) {
+    threadId = nextId ? String(nextId).trim() : null;
+    return threadId;
+  }
+
   return {
     recordTurn,
     notifyUserActivity,
@@ -981,6 +986,7 @@ export function createSessionReviewer({
     setAutoApply,
     setAutoApplyLevel,
     setMaxAutoRounds,
+    setThreadId,
     buildApplyPrompt,
     cancel,
     reset,

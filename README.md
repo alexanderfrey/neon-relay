@@ -318,6 +318,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/feedback [on\|off]` | — | ✓ | Toggle 👍/👎 training feedback buttons on completed Telegram replies |
 | `/queue [clear]` | ✓ | ✓ | Inspect or clear queued follow-up instructions |
 | `/steer <note>` | ✓ | ✓ | Inject live guidance into the currently running turn between tool rounds |
+| `/undo` | ✓ | ✓ | Revert file changes made during the last turn |
 | `/expand [id\|list]` | ✓ | — | Show full text of collapsed multiline or long shell commands |
 | `/review [cmd]` | ✓ | ✓ | Run reviewer (`[focus]`, `apply`, `auto [on\|off\|issues\|all]`, `rounds <n>`, `codex`/`api`/`on`/`off`, `changes`/`always`/`manual`, `status`, `reset`) |
 | `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |
@@ -361,8 +362,10 @@ Slash commands execute immediately—even while a background task is running:
 | `--reviewer-model <id>` | `NEON_REVIEWER_MODEL` | backend default | Optional model override passed to Codex CLI or API reviewer |
 | `--codex-bin <path>` | `NEON_CODEX_BIN` | `codex` | Optional path to the `codex` CLI binary |
 | `--export-audit <file\|dir>` | — | — | Export raw audit JSONL file(s) to training JSONL and exit (offline) |
-| `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories` or `shell` |
+| `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories`, `shell`, `edit-steps`, or `preference` (DPO/critic pairs) |
 | `--export-out <file>` | — | `stdout` | Output file for `--export-audit` |
+| `--only-completed`, `--verified-only`, `--verdict <v>`, `--label <tag>`, `--min-turns <n>`, `--context-mode <full\|exact>` | — | — | Optional quality filters & exact post-compaction context mode for `--export-audit` |
+| — | `NEON_POST_EDIT_CHECK` | `1` | Fast syntax check after edits (`node --check`, `JSON.parse`, `py_compile`), `0` to disable, or custom command |
 | — | `NEON_INPUT_COST_PER_M` / `NEON_OUTPUT_COST_PER_M` | — | Optional USD per 1M input/output tokens for cost estimation in status bar & `/status` |
 | — | `NEON_CACHED_INPUT_COST_PER_M` | input rate | Optional USD per 1M cached input tokens |
 | — | `NO_COLOR=1` | — | Disable ANSI colors and render plain text |

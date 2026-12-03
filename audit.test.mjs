@@ -8,6 +8,8 @@ import { promisify } from 'node:util';
 import { buildShellEnv, buildWorkspaceSystemInstruction, createAgentSession, executeShellCommand, loadWorkspaceContext } from './agent.mjs';
 import {
   auditSchemaVersion,
+  buildEditSteps,
+  buildPreferencePairs,
   buildShellSteps,
   buildTrajectories,
   captureEnvironment,
@@ -17,9 +19,11 @@ import {
   createUnifiedDiff,
   diffWorkspaceSnapshots,
   defaultExportPath,
+  editStepSchemaVersion,
   exportAuditFile,
   loadAuditSessionContext,
   parseAuditJsonl,
+  preferencePairSchemaVersion,
   resolveAuditTarget,
   sanitizeValue,
   shellStepSchemaVersion,
@@ -1009,4 +1013,181 @@ test('createAgentSession supports multi_edit, delete_file, move_file, mid-turn s
   assert.equal(loaded.context.contents.length, 2);
   assert.match(loaded.context.contents[0].parts[0].text, /Update src\.js/);
   assert.match(loaded.context.contents[1].parts[0].text, /moved src\.js to app\.js/);
+});
+
+test('createAgentSession supports shell cwd + ANSI stripping, post-edit syntax diagnostics, loop guard, update_plan, delegate_explore, and /undo', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agentic-v2-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'pkg'), { recursive: true });
+  await writeFile(join(dir, 'pkg/calc.mjs'), 'export const val = 1;\n');
+
+  const auditPath = join(dir, 'audit.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'agentic-v2' });
+  audit.record('session.start', { model: 'gemini-4-neon', environment: { workspace: dir } });
+
+  const sse = parts => {
+    const body = `data: ${JSON.stringify({ candidates: [{ content: { parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 15 } })}\n\n`;
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+
+  let callNum = 0;
+  const seenToolResponses = [];
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    audit,
+    fetchImpl: async (_url, init) => {
+      callNum++;
+      const body = JSON.parse(init.body);
+      const lastMsg = body.contents?.at(-1);
+      if (lastMsg?.role === 'user' && lastMsg.parts?.some(p => p.functionResponse)) {
+        seenToolResponses.push(...lastMsg.parts.map(p => p.functionResponse).filter(Boolean));
+      }
+      // Sub-agent delegate_explore call (identified by read-only researcher system instruction)
+      if (String(body.systemInstruction?.parts?.[0]?.text || '').includes('read-only codebase researcher')) {
+        return sse([{ text: 'Found export `val` at pkg/calc.mjs:1.' }]);
+      }
+      if (callNum === 1) {
+        return sse([
+          { functionCall: { id: 'p1', name: 'update_plan', args: { steps: [{ step: 'Check pkg', status: 'in_progress' }, { step: 'Edit calc.mjs', status: 'pending' }] } } },
+          { functionCall: { id: 'e1', name: 'delegate_explore', args: { question: 'Where is val defined?', path: 'pkg' } } },
+          { functionCall: { id: 's1', name: 'shell', args: { command: 'printf "\\033[32mOK\\033[0m from $(basename "$PWD")\\n"', cwd: 'pkg' } } },
+        ]);
+      }
+      if (callNum === 3) {
+        // Edit with intentional JS syntax error -> triggers post-edit node --check diagnostics!
+        // Also trigger a failing read_file twice across rounds 3 & 4 to test loop guard.
+        return sse([
+          { functionCall: { id: 'ed1', name: 'edit_file', args: { path: 'pkg/calc.mjs', oldText: 'export const val = 1;', newText: 'export const val = ;' } } },
+          { functionCall: { id: 'rf1', name: 'read_file', args: { path: 'missing.txt' } } },
+        ]);
+      }
+      if (callNum === 4) {
+        return sse([
+          { functionCall: { id: 'ed2', name: 'edit_file', args: { path: 'pkg/calc.mjs', oldText: 'export const val = ;', newText: 'export const val = 42;' } } },
+          { functionCall: { id: 'rf2', name: 'read_file', args: { path: 'missing.txt' } } },
+        ]);
+      }
+      return sse([{ text: 'Updated pkg/calc.mjs to 42.' }]);
+    },
+  });
+
+  const res = await session.turn([{ text: 'Update val in pkg/calc.mjs' }]);
+  assert.equal(res.replyText, 'Updated pkg/calc.mjs to 42.');
+  assert.equal(await readFile(join(dir, 'pkg/calc.mjs'), 'utf8'), 'export const val = 42;\n');
+  assert.equal(session.getPlan().length, 2);
+
+  // Verify ANSI stripping & cwd in shell response
+  const shellResp = seenToolResponses.find(r => r.name === 'shell')?.response;
+  assert.equal(shellResp.stdout, 'OK from pkg\n');
+
+  // Verify delegate_explore returned sub-agent answer
+  const exploreResp = seenToolResponses.find(r => r.name === 'delegate_explore')?.response;
+  assert.match(exploreResp.answer, /pkg\/calc\.mjs:1/);
+
+  // Verify post-edit syntax diagnostics caught the broken JS edit on round 3
+  const brokenEditResp = seenToolResponses.find(r => r.id === 'ed1')?.response;
+  assert.equal(brokenEditResp.diagnostics?.checker, 'node --check');
+  assert.match(brokenEditResp.diagnostics?.error || '', /SyntaxError|Unexpected/i);
+
+  // Verify loopGuard fired on the second identical failing read_file
+  const loopResp = seenToolResponses.find(r => r.id === 'rf2')?.response;
+  assert.match(loopResp.loopGuard || '', /already tried this exact read_file call 2 times/i);
+
+  // Verify /undo restores pkg/calc.mjs to original pre-turn content
+  assert.equal(session.canUndo(), true);
+  const undone = await session.undoLastTurn();
+  assert.equal(undone.undone, true);
+  assert.equal(await readFile(join(dir, 'pkg/calc.mjs'), 'utf8'), 'export const val = 1;\n');
+
+  // Close audit and verify resume restores plan + diffs, and net patch was logged
+  await audit.close({ exitReason: 'normal' });
+  const events = parseAuditJsonl(await readFile(auditPath, 'utf8'));
+  assert.ok(events.some(e => e.type === 'turn.patch'));
+  assert.ok(events.some(e => e.type === 'turn.undo'));
+  const resumed = await loadAuditSessionContext(auditPath);
+  assert.equal(resumed.plan.length, 2);
+});
+
+test('buildTrajectories signals, contextMode=exact, buildEditSteps, buildPreferencePairs, and exportAuditFile filters', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-train-export-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const auditPath = join(dir, 'train.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'train-1' });
+
+  audit.record('session.start', { model: 'gemini-4-neon', systemInstruction: 'sys', environment: { workspace: dir } });
+  // Turn 1: fails edit once, then succeeds, gets reviewed as ISSUES, gets a mid-turn steer
+  audit.record('turn.start', { parts: [{ text: 'Fix parser bug' }] }, { turnId: 1 });
+  audit.record('model.response', { text: '', thoughts: 'trying edit', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'p.js' } }] }, { turnId: 1, round: 1 });
+  audit.record('tool.call', { tool: 'edit_file', callId: 'e1', args: { path: 'p.js' } }, { turnId: 1, round: 1, callIndex: 0 });
+  audit.record('tool.approval', { tool: 'edit_file', callId: 'e1', path: 'p.js', decision: 'declined' }, { turnId: 1, round: 1, callIndex: 0 });
+  audit.record('tool.result', { tool: 'edit_file', callId: 'e1', path: 'p.js', status: 'declined', error: 'User declined edit.' }, { turnId: 1, round: 1, callIndex: 0 });
+  audit.record('turn.steer', { notes: ['Keep it minimal'] }, { turnId: 1, round: 1 });
+  audit.record('model.response', { text: '', thoughts: 'minimal edit', toolCalls: [{ id: 'e2', name: 'edit_file', args: { path: 'p.js' } }] }, { turnId: 1, round: 2 });
+  audit.record('tool.call', { tool: 'edit_file', callId: 'e2', args: { path: 'p.js' } }, { turnId: 1, round: 2, callIndex: 0 });
+  audit.record('tool.approval', { tool: 'edit_file', callId: 'e2', path: 'p.js', decision: 'approved' }, { turnId: 1, round: 2, callIndex: 0 });
+  audit.record('tool.result', { tool: 'edit_file', callId: 'e2', path: 'p.js', status: 'ok', result: { path: 'p.js' } }, { turnId: 1, round: 2, callIndex: 0 });
+  audit.record('file.changes', { tool: 'edit_file', callId: 'e2', summary: { total: 1 }, files: [{ path: 'p.js', diff: '-a\n+b\n' }] }, { turnId: 1, round: 2, callIndex: 0 });
+  audit.record('model.response', { text: 'Applied initial fix.', toolCalls: [] }, { turnId: 1, round: 3 });
+  audit.record('turn.end', { status: 'completed', finalReply: 'Applied initial fix.' }, { turnId: 1 });
+  audit.record('review.result', { reviewId: 1, turnIds: [1], backend: 'codex', threadId: 'thr_resume_99', verdict: 'issues', text: 'VERDICT: ISSUES\n- handle null' });
+
+  // Turn 2: fixes review issue + runs npm test -> exit 0 + reviewed as LGTM
+  audit.record('turn.start', { parts: [{ text: 'Handle null from review' }] }, { turnId: 2 });
+  audit.record('model.response', { text: '', toolCalls: [{ id: 'e3', name: 'edit_file', args: { path: 'p.js' } }] }, { turnId: 2, round: 1 });
+  audit.record('tool.call', { tool: 'edit_file', callId: 'e3', args: { path: 'p.js' } }, { turnId: 2, round: 1, callIndex: 0 });
+  audit.record('tool.result', { tool: 'edit_file', callId: 'e3', path: 'p.js', status: 'ok', result: { path: 'p.js' } }, { turnId: 2, round: 1, callIndex: 0 });
+  audit.record('file.changes', { tool: 'edit_file', callId: 'e3', summary: { total: 1 }, files: [{ path: 'p.js', diff: '-b\n+c\n' }] }, { turnId: 2, round: 1, callIndex: 0 });
+  audit.record('model.response', { text: '', toolCalls: [{ id: 's1', name: 'shell', args: { command: 'npm test' } }] }, { turnId: 2, round: 2 });
+  audit.record('tool.result', { tool: 'shell', callId: 's1', command: 'npm test', status: 'ok', exitCode: 0, stdout: 'ok', stderr: '' }, { turnId: 2, round: 2, callIndex: 0 });
+  audit.record('model.response', { text: 'Handled null and tests pass.', toolCalls: [] }, { turnId: 2, round: 3 });
+  audit.record('turn.end', { status: 'completed', finalReply: 'Handled null and tests pass.' }, { turnId: 2 });
+  audit.record('review.result', { reviewId: 2, turnIds: [2], backend: 'codex', threadId: 'thr_resume_99', verdict: 'lgtm', text: 'VERDICT: LGTM' });
+  await audit.close({ exitReason: 'normal' });
+
+  const events = parseAuditJsonl(await readFile(auditPath, 'utf8'));
+
+  // 1. Trajectories: declined non-shell edit preserved, turn.steer preserved, signals computed
+  const trajs = buildTrajectories(events);
+  assert.equal(trajs.length, 1);
+  const t0 = trajs[0];
+  const declinedToolMsg = t0.messages.find(m => m.role === 'tool' && m.tool_call_id === 'e1');
+  assert.match(declinedToolMsg.content, /User declined edit/);
+  assert.ok(t0.messages.some(m => m.role === 'user' && m.steered === true && m.content.includes('Keep it minimal')));
+  assert.equal(t0.signals.verifiedAfterLastEdit, true);
+  assert.equal(t0.signals.resolvedByReview, true);
+  assert.equal(t0.signals.finalReviewVerdict, 'lgtm');
+  assert.equal(t0.signals.hadSteer, true);
+  assert.equal(t0.signals.hadDeclinedTool, true);
+
+  // 2. Edit steps exporter tracks firstTry & diffs
+  const editSteps = buildEditSteps(events);
+  assert.equal(editSteps.length, 3);
+  assert.equal(editSteps[0].schema, editStepSchemaVersion);
+  assert.equal(editSteps[0].succeeded, false);
+  assert.equal(editSteps[1].firstTry, false); // second attempt on p.js in turn 1
+  assert.equal(editSteps[2].firstTry, true);  // first attempt on p.js in turn 2
+  assert.equal(editSteps[2].fileChanges.files[0].diff, '-b\n+c\n');
+
+  // 3. Preference pairs exporter extracts reviewer_loop, human_steer, and declined_approval
+  const pairs = buildPreferencePairs(events);
+  assert.ok(pairs.every(p => p.schema === preferencePairSchemaVersion));
+  assert.ok(pairs.some(p => p.source === 'reviewer_loop' && p.critiqueVerdict === 'issues'));
+  assert.ok(pairs.some(p => p.source === 'human_steer' && p.critique.includes('Keep it minimal')));
+  assert.ok(pairs.some(p => p.source === 'declined_approval' && p.rejected.tool === 'edit_file'));
+
+  // 4. exportAuditFile supports new formats & filters
+  const filtered = await exportAuditFile(auditPath, { format: 'trajectories', verifiedOnly: true, verdict: 'lgtm' });
+  assert.equal(filtered.count, 1);
+  assert.equal(filtered.summary.verifiedCount, 1);
+  const mismatch = await exportAuditFile(auditPath, { format: 'trajectories', verdict: 'issues' });
+  assert.equal(mismatch.count, 0);
+  assert.equal(mismatch.summary.filteredOut, 1);
+  const prefOut = await exportAuditFile(auditPath, { format: 'preference' });
+  assert.equal(prefOut.count, pairs.length);
+
+  // 5. Resume restores Codex reviewer threadId and recent file diffs
+  const resumed = await loadAuditSessionContext(auditPath);
+  assert.equal(resumed.reviewerThreadId, 'thr_resume_99');
+  assert.match(JSON.stringify(resumed.context.contents), /Recent file diffs/);
 });

@@ -1463,3 +1463,37 @@ test('relay supports /steer to inject live mid-turn guidance into an active task
   await relay.turnQueue.waitForIdle();
   assert.ok(api.edits.some(e => e.text.includes('🧭 Steered: focus on tests')));
 });
+
+test('relay supports /undo to revert the last turn file changes', async () => {
+  const api = createFakeTelegramApi();
+  let undoneCount = 0;
+  const session = {
+    model: 'gemini-4-neon',
+    workspace: '/tmp/ws',
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => ({ tokens: 0, estimated: false }),
+    async undoLastTurn() {
+      if (undoneCount++ === 0) {
+        return { undone: true, turnId: 3, files: [{ path: 'src/app.mjs', action: 'restored' }] };
+      }
+      return { undone: false, reason: 'nothing_to_undo', files: [] };
+    },
+  };
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({ update_id: 310, message: { chat: { id: 42 }, from: { id: 42 }, text: '/undo' } });
+  assert.match(api.sent.at(-1).text, /Reverted turn #3/);
+  assert.match(api.sent.at(-1).text, /src\/app\.mjs/);
+
+  await relay.handleUpdate({ update_id: 311, message: { chat: { id: 42 }, from: { id: 42 }, text: '/undo' } });
+  assert.match(api.sent.at(-1).text, /Nothing to undo/i);
+});

@@ -21,6 +21,7 @@ export const telegramBotCommands = [
   { command: 'auto', description: 'Toggle shell command auto-approval' },
   { command: 'feedback', description: 'Toggle 👍/👎 training buttons on replies' },
   { command: 'steer', description: 'Inject live guidance into the running task' },
+  { command: 'undo', description: 'Revert file changes from the last turn' },
   { command: 'queue', description: 'Show or clear queued tasks' },
   { command: 'review', description: 'Run or manage Codex/API code reviewer' },
   { command: 'audit', description: 'Audit log status, pause/resume, tag or export' },
@@ -587,12 +588,14 @@ function formatToolStepLine(event) {
   }
   if (event.phase === 'done') {
     if (event.tool === 'read_file') {
-      const range = event.partial && event.startLine !== null ? `:${event.startLine}-${event.endLine}` : '';
+      const range = event.outline ? ':outline' : (event.partial && event.startLine !== null ? `:${event.startLine}-${event.endLine}` : '');
       return `• Read <code>${escapeHtml(display(event.path) + range)}</code> (${event.bytes.toLocaleString('en-US')} B)`;
     }
     if (event.tool === 'find_files') return `• Find <code>${escapeHtml(display(event.pattern || '*'))}</code> (${event.totalMatches} ${event.totalMatches === 1 ? 'file' : 'files'})`;
     if (event.tool === 'list_directory') return `• List <code>${escapeHtml(display(event.path))}</code> (${event.total} ${event.total === 1 ? 'entry' : 'entries'})`;
-    if (event.tool === 'search_files') return `• Search <code>${escapeHtml(display(event.query || ''))}</code> (${event.totalMatches} ${event.totalMatches === 1 ? 'match' : 'matches'})`;
+    if (event.tool === 'search_files') return `• Search <code>${escapeHtml(display(event.query || ''))}</code> (${event.totalMatches} ${event.filesOnly ? (event.totalMatches === 1 ? 'file' : 'files') : (event.totalMatches === 1 ? 'match' : 'matches')})`;
+    if (event.tool === 'update_plan') return `• Plan updated (${event.done ?? 0}/${event.total ?? 0} done)`;
+    if (event.tool === 'delegate_explore') return `• Explore <i>${escapeHtml(truncateLabel(display(event.question || ''), 48))}</i> (${event.rounds ?? 0} rounds)`;
   }
   return null;
 }
@@ -1293,6 +1296,25 @@ export function createTelegramRelay({
       }
       session.steer(note);
       await api.sendMessage(chatId, `🧭 Steering note queued for the active task: ${truncateLabel(display(note), 120)}`);
+      return true;
+    }
+
+    if (/^\/undo$/i.test(normalized)) {
+      if (turnQueue.snapshot().busy) {
+        await api.sendMessage(chatId, 'Wait for the active task to finish (or /cancel it) before running /undo.');
+        return true;
+      }
+      if (typeof session.undoLastTurn !== 'function') {
+        await api.sendMessage(chatId, 'Undo is unavailable in this session.');
+        return true;
+      }
+      const res = await session.undoLastTurn();
+      if (!res.undone) {
+        await api.sendMessage(chatId, 'Nothing to undo — no file edits from this session are on the undo stack.');
+        return true;
+      }
+      const list = res.files.map(f => `• ${f.action} <code>${escapeHtml(display(f.path))}</code>`).join('\n');
+      await api.sendMessage(chatId, `↩️ Reverted turn #${res.turnId}:\n${list}`, { format: 'html' });
       return true;
     }
 

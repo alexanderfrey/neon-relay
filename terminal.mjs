@@ -574,6 +574,7 @@ export function helpText(output) {
     ['/effort [level]', 'Set thinking effort (default, minimal, low, medium, high)'],
     ['/auto [on|off]', 'Toggle auto-approval for shell commands'],
     ['/steer <msg>', 'Inject live guidance into the currently running turn'],
+    ['/undo', 'Revert file changes from the last turn'],
     ['/queue [clear]', 'Show or clear queued instructions'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
     ['/review [cmd]', 'Run Codex/API reviewer, apply feedback, or change review mode'],
@@ -1572,7 +1573,7 @@ export function createActivityPanel({
     if (activeList.length === 1) {
       const item = activeList[0];
       const activeLabel = item.tool === 'shell'
-        ? `Shell · ${item.command}`
+        ? `Shell · ${item.command}${item.outputLine ? `  (${item.outputLine})` : ''}`
         : item.tool === 'edit_file' || item.tool === 'multi_edit'
           ? `Edit · ${item.path || ''}`
         : item.tool === 'write_file'
@@ -1582,13 +1583,15 @@ export function createActivityPanel({
         : item.tool === 'move_file'
           ? `Move · ${item.fromPath || ''} -> ${item.toPath || item.path || ''}`
         : item.tool === 'read_file'
-          ? `Read · ${item.path}${item.startLine ? `:${item.startLine}-${item.endLine ?? ''}` : ''}`
+          ? `Read · ${item.path}${item.outline ? ':outline' : item.startLine ? `:${item.startLine}-${item.endLine ?? ''}` : ''}`
           : item.tool === 'search_files'
             ? `Search · ${JSON.stringify(item.query || '')}`
             : item.tool === 'find_files'
               ? `Find · ${item.pattern || '*'}`
             : item.tool === 'list_directory'
               ? `List · ${item.path || '.'}`
+            : item.tool === 'delegate_explore'
+              ? `Explore · ${item.question || ''}`
               : item.tool;
       rows.push(frameRow(`${style.accent('▸')} ${fitPlain(activeLabel, innerWidth - 2)}`));
     } else if (activeList.length > 1) {
@@ -1642,6 +1645,14 @@ export function createActivityPanel({
     ensureTimer();
     render();
     return key;
+  }
+
+  function updateTool(key, patch) {
+    if (!active || collapsed || key === null || key === undefined) return;
+    const existing = activeTools.get(key);
+    if (!existing) return;
+    activeTools.set(key, { ...existing, ...patch });
+    render();
   }
 
   function finishTool(key, info) {
@@ -1749,6 +1760,7 @@ export function createActivityPanel({
   return {
     setPhase,
     startTool,
+    updateTool,
     finishTool,
     pause,
     resume,

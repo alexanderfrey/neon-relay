@@ -64,6 +64,12 @@ const { values, positionals } = parseArgs({
     'export-audit': { type: 'string' },
     'export-out': { type: 'string' },
     'export-format': { type: 'string' },
+    'only-completed': { type: 'boolean' },
+    'min-turns': { type: 'string' },
+    label: { type: 'string' },
+    verdict: { type: 'string' },
+    'verified-only': { type: 'boolean' },
+    'context-mode': { type: 'string' },
     telegram: { type: 'boolean' },
     'telegram-token': { type: 'string' },
     'telegram-user': { type: 'string', multiple: true },
@@ -203,9 +209,20 @@ async function main() {
     const result = await exportAuditFile(values['export-audit'], {
       format: values['export-format'] || 'trajectories',
       outputPath: values['export-out'] || null,
+      onlyCompleted: Boolean(values['only-completed']),
+      minTurns: values['min-turns'] ? Number(values['min-turns']) : 0,
+      label: values.label || '',
+      verdict: values.verdict || '',
+      verifiedOnly: Boolean(values['verified-only']),
+      contextMode: values['context-mode'] || 'full',
     });
     if (result.outputPath) {
-      console.error(ui.success('✓') + ` Exported ${result.count} ${result.format} ${result.count === 1 ? 'record' : 'records'} from ${result.inputFiles.length} ${result.inputFiles.length === 1 ? 'file' : 'files'} to ${display(result.outputPath)}`);
+      const s = result.summary || {};
+      const extras = [];
+      if (s.filteredOut) extras.push(`${s.filteredOut} filtered out`);
+      if (s.goldCount !== undefined) extras.push(`${s.goldCount} gold · ${s.verifiedCount} verified · ${s.lgtmCount} LGTM`);
+      const extraText = extras.length ? ` (${extras.join(' · ')})` : '';
+      console.error(ui.success('✓') + ` Exported ${result.count} ${result.format} ${result.count === 1 ? 'record' : 'records'} from ${result.inputFiles.length} ${result.inputFiles.length === 1 ? 'file' : 'files'} to ${display(result.outputPath)}${extraText}`);
     } else {
       process.stdout.write(result.jsonl);
     }
@@ -348,6 +365,12 @@ async function main() {
       initialEffort,
       initialAutoApprove,
       initialContext: resumedSession?.context ?? null,
+      initialPlan: resumedSession?.plan ?? [],
+      postEditCheck: !/^(?:0|false|no|off)$/i.test(getConfigValue(['NEON_POST_EDIT_CHECK'], process.env, localEnv) || '1'),
+      postEditCheckCommand: (() => {
+        const v = getConfigValue(['NEON_POST_EDIT_CHECK'], process.env, localEnv) || '';
+        return /^(?:0|1|true|false|yes|no|on|off)$/i.test(v) ? '' : v;
+      })(),
       enableBackgroundCompaction: true,
       shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
       pricing,
@@ -400,6 +423,9 @@ async function main() {
         if (!cancelled) console.error(`[reviewer] Error: ${display(redact(error.message))}`);
       },
     });
+    if (resumedSession?.reviewerThreadId) {
+      reviewer.setThreadId(resumedSession.reviewerThreadId);
+    }
     relay = createTelegramRelay({
       api,
       session,
@@ -603,6 +629,12 @@ async function main() {
     initialEffort,
     initialAutoApprove,
     initialContext: resumedSession?.context ?? null,
+    initialPlan: resumedSession?.plan ?? [],
+    postEditCheck: !/^(?:0|false|no|off)$/i.test(getConfigValue(['NEON_POST_EDIT_CHECK'], process.env, localEnv) || '1'),
+    postEditCheckCommand: (() => {
+      const v = getConfigValue(['NEON_POST_EDIT_CHECK'], process.env, localEnv) || '';
+      return /^(?:0|1|true|false|yes|no|on|off)$/i.test(v) ? '' : v;
+    })(),
     enableBackgroundCompaction: interactiveChat,
     shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
     pricing,
@@ -983,6 +1015,14 @@ async function main() {
               return;
             }
 
+            if (event.phase === 'output') {
+              if (activePanel) {
+                const pKey = activeToolKeys.get(keyId) ?? null;
+                if (pKey !== null) activePanel.updateTool(pKey, { outputLine: event.line });
+              }
+              return;
+            }
+
             if (event.phase === 'declined' || event.phase === 'cancelled' || event.phase === 'done' || event.phase === 'error') {
               const pKey = activeToolKeys.get(keyId) ?? null;
               activeToolKeys.delete(keyId);
@@ -1303,6 +1343,9 @@ async function main() {
       }
     },
   });
+  if (resumedSession?.reviewerThreadId) {
+    reviewer.setThreadId(resumedSession.reviewerThreadId);
+  }
 
   turnQueue = chat ? createTurnQueue({
     isCancelled,
@@ -1936,6 +1979,20 @@ async function main() {
         }
         session.steer(note);
         log('  ' + ui.accent('🧭 Steering queued') + '  ' + ui.muted(truncateLabel(display(note), 90)));
+        continue;
+      }
+      if (/^\/undo$/i.test(line)) {
+        if (turnQueue.snapshot().busy) {
+          log('  ' + ui.muted('Wait for the active task to finish (or press Esc / /cancel) before running /undo.'));
+          continue;
+        }
+        const undone = await session.undoLastTurn();
+        if (!undone.undone) {
+          log('  ' + ui.muted('Nothing to undo — no file edits from this session are on the undo stack.'));
+          continue;
+        }
+        const summary = undone.files.map(f => `${f.action} ${display(f.path)}`).join(', ');
+        log(ui.success('✓') + ` Reverted turn #${undone.turnId}: ${summary}`);
         continue;
       }
       const effortCmd = line.match(/^\/effort(?:\s+(\S+))?$/i);
