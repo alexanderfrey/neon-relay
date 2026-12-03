@@ -29,7 +29,7 @@ import {
 import { captureEnvironment, createAuditLogger, defaultExportPath, exportAuditFile, resolveAuditTarget, truncateAuditStream } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, createLiveTerminal, createStatusBar, formatShellCommand, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
+import { activity, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatShellCommand, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
 import { listDirectory, readWorkspaceFile, searchFiles } from './tools.mjs';
 
 const { values, positionals } = parseArgs({
@@ -984,9 +984,13 @@ async function main() {
     }
   }
 
+  const formatTerminalMarkdown = Boolean(process.stdout.isTTY && process.env.TERM !== 'dumb' && !process.env.NO_COLOR);
+
   async function runLocalTurn(parts, signal, turnMeta = {}) {
     let compactProgress = null;
     let roundProgress = null;
+    let mdRenderer = null;
+    let latestStreamContext = statusContext;
     try {
       const result = await session.turn(
         parts,
@@ -1019,6 +1023,8 @@ async function main() {
           },
           onRoundStart({ round, context: pending }) {
             roundProgress?.stop();
+            mdRenderer = null;
+            latestStreamContext = pending;
             refreshFooter(pending, 'Waiting');
             const stage = round > 1 ? 'Awaiting reply to tool results · round ' + round : 'Waiting for Gemini to respond';
             roundProgress = beginProgress(stage, pending);
@@ -1031,6 +1037,7 @@ async function main() {
           },
           onUsage(liveContext, showedReply, liveUsage) {
             statusContext = liveContext;
+            latestStreamContext = liveContext;
             if (liveUsage) statusUsage = liveUsage;
             if (!showedReply) {
               footer?.update(liveContext, formatPhase(currentPhase), {
@@ -1041,16 +1048,34 @@ async function main() {
           },
           onStreamStart({ context: liveContext }) {
             roundProgress?.stop();
+            latestStreamContext = liveContext;
             refreshFooter(liveContext, 'Replying');
             if (chat && process.stdout.isTTY && process.stderr.isTTY) log('\n' + ui.accent('neon ›'));
+            if (formatTerminalMarkdown) {
+              mdRenderer = createMarkdownTerminalRenderer({
+                output: process.stdout,
+                width: process.stdout.columns || 80,
+                write(chunk) {
+                  live.writeReply(chunk);
+                  if (chunk.endsWith('\n')) refreshFooter(latestStreamContext, currentPhase);
+                },
+              });
+            }
           },
           onStreamText(text, { context: liveContext }) {
-            live.writeReply(text);
-            // Moving the terminal cursor resets a pending soft wrap at the right edge.
-            // Refresh the footer between output lines so streaming preserves every character.
-            if (text.endsWith('\n')) refreshFooter(liveContext, currentPhase);
+            latestStreamContext = liveContext;
+            if (mdRenderer) {
+              mdRenderer.write(text);
+            } else {
+              live.writeReply(text);
+              // Moving the terminal cursor resets a pending soft wrap at the right edge.
+              // Refresh the footer between output lines so streaming preserves every character.
+              if (text.endsWith('\n')) refreshFooter(liveContext, currentPhase);
+            }
           },
           onStreamEnd() {
+            mdRenderer?.finish();
+            mdRenderer = null;
             roundProgress?.stop();
             roundProgress = null;
             live.endReply();

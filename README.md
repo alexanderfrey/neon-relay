@@ -1,20 +1,20 @@
 # Neon Relay
 
 [![Node.js 22+](https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0ea5e9)](#architecture)
+[![Chalk Colors](https://img.shields.io/badge/terminal-Chalk%20Truecolor-0ea5e9)](#architecture)
 [![Telegram Remote](https://img.shields.io/badge/remote-Telegram%20Bot-26A5E4?logo=telegram&logoColor=white)](#remote-control-via-telegram-iphone--mobile)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A zero-dependency terminal coding agent for Gemini 4 Neon—controllable locally in your terminal or remotely from your phone via Telegram, with full step-by-step audit protocoling and ready-to-train Linux/shell dataset export.**
+**A lightweight terminal coding agent for Gemini 4 Neon—controllable locally in your terminal or remotely from your phone via Telegram, with rich Chalk terminal Markdown rendering, full step-by-step audit protocoling, and ready-to-train Linux/shell dataset export.**
 
-Neon Relay runs straight from Node.js 22+ with no build step and no `node_modules`. Start it on your laptop or on a remote Linux server, control it from your iPhone via Telegram with **no public IP or open firewall ports**, and automatically capture secret-redacted JSONL trajectories of every reasoning trace, tool call, shell command, approval decision, and exit code for training command-line agents.
+Neon Relay runs straight from Node.js 22+ with no build step and just one tiny dependency (`chalk`) for rich Truecolor/256-color terminal rendering. Start it on your laptop or on a remote Linux server, control it from your iPhone via Telegram with **no public IP or open firewall ports**, and automatically capture secret-redacted JSONL trajectories of every reasoning trace, tool call, shell command, approval decision, and exit code for training command-line agents.
 
 ---
 
 ## Highlights
 
 - **Remote control from your phone via Telegram** — Start `neon-relay --telegram` on any remote Linux/macOS box and control it from Telegram on iPhone/Android (text + voice notes, live step updates, inline question & shell-approval buttons, optional 👍/👎 training tags) using outbound long-polling—no open ports, no webhooks, no ngrok.
-- **Zero dependencies, instant startup** — Pure Node.js 22+ ES modules (`node:test`, native `fetch`, `parseArgs`, `parseEnv`).
+- **Rich terminal Markdown & Truecolor styling** — Powered by `chalk` with automatic 24-bit/256-color/16-color detection, streaming Markdown headings/tables/lists/links, and syntax-colored code blocks & diffs (automatically raw Markdown when piped or with `NO_COLOR=1`).
 - **Step-by-step audit protocol (`neon.audit.v1`)** — Every local and Telegram session is automatically logged to append-only JSONL (`~/.neon/audit/`) with monotonic sequence numbers, latencies, token usage, reasoning traces, shell outputs, and Git/OS environment snapshots.
 - **Offline training dataset export** — Convert any audit file or directory into SFT/RL/RLHF datasets in two built-in formats (`trajectories` and `shell`) with zero API calls required.
 - **Dual-control terminal + Telegram & live usage stats** — Starting `--telegram` in an interactive terminal keeps the local `you ›` prompt active alongside Telegram on the same shared session and FIFO queue (and falls back cleanly to headless relay mode under `systemd`/non-TTY). The pinned status bar displays live cumulative token usage (`↑in ↓out`) plus optional USD cost estimates.
@@ -36,6 +36,7 @@ Neon Relay runs straight from Node.js 22+ with no build step and no `node_module
 ```sh
 git clone https://github.com/alexanderfrey/neon-relay.git
 cd neon-relay
+npm install
 cp .env.example .env
 chmod 600 .env
 # Add your GEMINI_API_KEY to .env (or export GEMINI_API_KEY=...)
@@ -318,7 +319,7 @@ neon-relay --export-audit ~/.neon/audit \
 | `tools.mjs` | Workspace-sandboxed `list_directory`, `read_file`, `search_files`, protected-path filtering, parallel batch scheduler |
 | `context.mjs` | Token accounting, 400k-token compression planning, transcript serialization, background compactor |
 | `gemini-stream.mjs` | UTF-8/SSE parser for Gemini streams and chunk-safe API key redaction |
-| `terminal.mjs` | Pinned ANSI status bar, live prompt redraw engine, collapsible command previews, progress spinners |
+| `terminal.mjs` | Chalk-powered Truecolor theme, streaming Markdown/code/table renderer, pinned status bar, live prompt redraw engine |
 | `queue.mjs` | Non-blocking FIFO turn queue with per-task `AbortController` cancellation |
 | `*.test.mjs` | Native `node:test` test suites covering every module |
 

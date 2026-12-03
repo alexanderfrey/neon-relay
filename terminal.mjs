@@ -1,3 +1,4 @@
+import { Chalk, supportsColor, supportsColorStderr } from 'chalk';
 import { performance } from 'node:perf_hooks';
 import { homedir } from 'node:os';
 import { sep } from 'node:path';
@@ -6,16 +7,32 @@ import { stripVTControlCharacters } from 'node:util';
 import { formatUsageStats } from './agent.mjs';
 import { contextBar } from './context.mjs';
 
+export function detectColorLevel(output) {
+  if (!output?.isTTY || process.env.TERM === 'dumb' || process.env.NO_COLOR) return 0;
+  if (output === process.stdout) return supportsColor ? supportsColor.level : 0;
+  if (output === process.stderr) return supportsColorStderr ? supportsColorStderr.level : 0;
+  if (typeof output.getColorDepth === 'function') {
+    const depth = output.getColorDepth();
+    if (depth >= 24) return 3;
+    if (depth >= 8) return 2;
+    if (depth >= 4) return 1;
+    return 0;
+  }
+  const colorterm = (process.env.COLORTERM || '').toLowerCase();
+  if (colorterm === 'truecolor' || colorterm === '24bit') return 3;
+  if (/256color/i.test(process.env.TERM || '')) return 2;
+  return 1;
+}
+
 export function terminal(output) {
-  const color = output.isTTY && process.env.TERM !== 'dumb' && !process.env.NO_COLOR;
-  const paint = (code, text) => color ? `\x1b[${code}m${text}\x1b[0m` : text;
+  const c = new Chalk({ level: detectColorLevel(output) });
   return {
-    strong: text => paint('1', text),
-    accent: text => paint('1;36', text),
-    muted: text => paint('2', text),
-    attention: text => paint('1;33', text),
-    success: text => paint('32', text),
-    error: text => paint('1;31', text),
+    strong: text => c.bold(text),
+    accent: text => c.bold.hex('#38BDF8')(text),
+    muted: text => c.dim(text),
+    attention: text => c.bold.hex('#F59E0B')(text),
+    success: text => c.hex('#22C55E')(text),
+    error: text => c.bold.hex('#EF4444')(text),
   };
 }
 
@@ -466,4 +483,311 @@ export function formatShellCommand(command, { maxLength = 96, expandId = null, g
     expandId: id,
     text: '  ' + style.muted(`▸ ${preview}${metaPart}`),
   };
+}
+
+const hashCommentLangs = new Set([
+  'py', 'python', 'sh', 'bash', 'zsh', 'shell', 'yaml', 'yml',
+  'toml', 'rb', 'ruby', 'r', 'perl', 'dockerfile', 'makefile', 'ini', 'conf',
+]);
+const dashCommentLangs = new Set(['sql', 'lua', 'haskell', 'hs']);
+const plainCodeLangs = new Set(['', 'text', 'txt', 'plain', 'plaintext']);
+
+const codeKeywords =
+  'const|let|var|function|return|async|await|import|export|from|default|if|else|for|while|do|switch|case|break|continue|try|catch|finally|throw|new|class|extends|static|typeof|instanceof|in|of|void|delete|' +
+  'type|interface|enum|implements|readonly|private|public|protected|as|is|' +
+  'def|elif|pass|with|lambda|yield|raise|except|None|True|False|and|or|not|' +
+  'fn|pub|mut|impl|struct|trait|match|use|mod|crate|where|ref|move|' +
+  'func|package|defer|go|chan|select|range|map|' +
+  'true|false|null|undefined|this|super|self|' +
+  'SELECT|FROM|WHERE|INSERT|INTO|UPDATE|DELETE|CREATE|TABLE|ALTER|DROP|JOIN|LEFT|RIGHT|INNER|ON|GROUP|BY|ORDER|LIMIT|VALUES|SET|AND|OR|NOT|AS|NULL';
+
+const slashCodeTokenRe = new RegExp(
+  `(\\/\\/.*$)|("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`)|\\b(${codeKeywords})\\b|\\b(0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?)\\b`,
+  'g',
+);
+const hashCodeTokenRe = new RegExp(
+  `(#.*$)|("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*')|\\b(${codeKeywords})\\b|\\b(0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?)\\b`,
+  'g',
+);
+const dashCodeTokenRe = new RegExp(
+  `(--.*$)|("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*')|\\b(${codeKeywords})\\b|\\b(0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?)\\b`,
+  'g',
+);
+
+function highlightCodeLine(line, lang, c) {
+  const normalizedLang = String(lang || '').toLowerCase();
+  if (normalizedLang === 'diff' || normalizedLang === 'patch') {
+    if (line.startsWith('@@')) return c.hex('#38BDF8')(line);
+    if (line.startsWith('+++') || line.startsWith('---')) return c.bold(line);
+    if (line.startsWith('+')) return c.hex('#4ADE80')(line);
+    if (line.startsWith('-')) return c.hex('#F87171')(line);
+    return line;
+  }
+  if (plainCodeLangs.has(normalizedLang)) {
+    return line;
+  }
+  const tokenRe = hashCommentLangs.has(normalizedLang)
+    ? hashCodeTokenRe
+    : dashCommentLangs.has(normalizedLang)
+      ? dashCodeTokenRe
+      : slashCodeTokenRe;
+  tokenRe.lastIndex = 0;
+  return line.replace(tokenRe, (match, comment, str, kw, num) => {
+    if (comment) return c.dim.italic(comment);
+    if (str) return c.hex('#4ADE80')(str);
+    if (kw) return c.hex('#C084FC')(kw);
+    if (num) return c.hex('#FB923C')(num);
+    return match;
+  });
+}
+
+function renderInlineMarkdown(text, c) {
+  const placeholders = [];
+  const stash = value => {
+    const token = `\x00MDPH${placeholders.length}\x00`;
+    placeholders.push(value);
+    return token;
+  };
+
+  // 1. Protect inline code spans first so inner symbols are never formatted.
+  let out = String(text).replace(/`([^`\n]+)`/g, (_m, code) =>
+    stash(c.hex('#22D3EE')(code)),
+  );
+
+  // 2. Markdown links [label](https://...)
+  out = out.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => {
+    if (label.trim() === url.trim()) {
+      return stash(c.underline.hex('#60A5FA')(url));
+    }
+    return stash(`${c.underline.hex('#60A5FA')(label)} ${c.dim(`(${url})`)}`);
+  });
+
+  // 3. Bold, strikethrough, and italic (avoiding underscore italics so snake_case stays intact)
+  out = out.replace(/\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*/g, (_m, inner) => c.bold(inner));
+  out = out.replace(/~~(?=\S)([^~\n]+?)(?<=\S)~~/g, (_m, inner) => c.strikethrough.dim(inner));
+  out = out.replace(/(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)/g, (_m, inner) => c.italic(inner));
+
+  // 4. Unescape common backslash-escaped markdown characters
+  out = out.replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, '$1');
+
+  // 5. Restore placeholders
+  for (let i = placeholders.length - 1; i >= 0; i--) {
+    out = out.replaceAll(`\x00MDPH${i}\x00`, placeholders[i]);
+  }
+  return out;
+}
+
+function parseTableRow(line) {
+  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map(cell => cell.trim());
+}
+
+function isTableDivider(line) {
+  return /^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$/.test(line);
+}
+
+function padCell(rendered, targetWidth) {
+  const w = displayWidth(rendered);
+  return w < targetWidth ? rendered + ' '.repeat(targetWidth - w) : rendered;
+}
+
+function renderTable(lines, c) {
+  const parsedRows = lines.map(parseTableRow);
+  const colCount = Math.max(...parsedRows.map(r => r.length));
+  const header = parsedRows[0];
+  const body = parsedRows.slice(2);
+
+  const renderedHeader = Array.from({ length: colCount }, (_, i) =>
+    c.bold.hex('#38BDF8')(renderInlineMarkdown(header[i] ?? '', c)),
+  );
+  const renderedBody = body.map(row =>
+    Array.from({ length: colCount }, (_, i) => renderInlineMarkdown(row[i] ?? '', c)),
+  );
+
+  const colWidths = Array.from({ length: colCount }, (_, i) => {
+    let maxW = displayWidth(renderedHeader[i]);
+    for (const row of renderedBody) {
+      maxW = Math.max(maxW, displayWidth(row[i]));
+    }
+    return Math.max(1, maxW);
+  });
+
+  const sepStr = ` ${c.dim('│')} `;
+  const out = [];
+  out.push('  ' + renderedHeader.map((cell, i) => padCell(cell, colWidths[i])).join(sepStr));
+  out.push('  ' + c.dim(colWidths.map(w => '─'.repeat(w)).join('─┼─')));
+  for (const row of renderedBody) {
+    out.push('  ' + row.map((cell, i) => padCell(cell, colWidths[i])).join(sepStr));
+  }
+  return out.join('\n') + '\n';
+}
+
+export function createMarkdownTerminalRenderer({ write, width = 80, color = true, colorLevel = null, output = null } = {}) {
+  const resolvedLevel = color === false
+    ? 0
+    : colorLevel !== null
+      ? colorLevel
+      : output
+        ? detectColorLevel(output)
+        : Math.max(1, supportsColor ? supportsColor.level : 2);
+
+  if (resolvedLevel <= 0) {
+    return {
+      write(chunk) { if (chunk) write(chunk); },
+      finish() {},
+    };
+  }
+
+  const c = new Chalk({ level: resolvedLevel });
+  let buffer = '';
+  let inCodeBlock = false;
+  let codeIndent = '';
+  let codeLang = '';
+  let tableBuffer = [];
+
+  function ruleWidth(indentLen = 0) {
+    return Math.max(16, Math.min(60, (width || 80) - indentLen - 4));
+  }
+
+  function renderNormalLine(line) {
+    // Horizontal rule
+    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+      return c.dim('─'.repeat(ruleWidth(0)));
+    }
+
+    // Headings (# .. ######)
+    const heading = line.match(/^(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?\s*$/);
+    if (heading) {
+      const level = heading[1].length;
+      const content = renderInlineMarkdown(heading[2], c);
+      if (level === 1) return c.bold.underline.hex('#38BDF8')(content);
+      if (level === 2) return c.bold.hex('#38BDF8')(content);
+      return c.bold.hex('#A78BFA')(content);
+    }
+
+    // Blockquote (> ...)
+    const quote = line.match(/^(\s*)>[ \t]?(.*)$/);
+    if (quote) {
+      const content = renderInlineMarkdown(quote[2], c);
+      return `${quote[1]}${c.dim('│')} ${c.italic(content)}`;
+    }
+
+    // Task list (- [x] / - [ ])
+    const task = line.match(/^(\s*)[-*+][ \t]+\[([ xX])\][ \t]+(.*)$/);
+    if (task) {
+      const checked = task[2].toLowerCase() === 'x';
+      const mark = checked ? c.hex('#22C55E')('✓') : c.dim('☐');
+      return `${task[1]}${mark} ${renderInlineMarkdown(task[3], c)}`;
+    }
+
+    // Unordered list (- / * / +)
+    const bullet = line.match(/^(\s*)[-*+][ \t]+(.*)$/);
+    if (bullet) {
+      const symbol = bullet[1].length >= 2 ? c.dim('◦') : c.hex('#38BDF8')('•');
+      return `${bullet[1]}${symbol} ${renderInlineMarkdown(bullet[2], c)}`;
+    }
+
+    // Ordered list (1. ...)
+    const ordered = line.match(/^(\s*)(\d+\.)[ \t]+(.*)$/);
+    if (ordered) {
+      return `${ordered[1]}${c.hex('#38BDF8')(ordered[2])} ${renderInlineMarkdown(ordered[3], c)}`;
+    }
+
+    return renderInlineMarkdown(line, c);
+  }
+
+  function flushTable() {
+    if (!tableBuffer.length) return;
+    const rows = tableBuffer;
+    tableBuffer = [];
+    if (rows.length >= 2 && isTableDivider(rows[1])) {
+      write(renderTable(rows, c));
+    } else {
+      for (const row of rows) {
+        write(renderNormalLine(row) + '\n');
+      }
+    }
+  }
+
+  function processLine(rawLine, trailingNewline) {
+    const line = rawLine.replace(/\r$/, '');
+    const fence = line.match(/^(\s*)```([a-zA-Z0-9_+-]*)\s*$/);
+
+    if (inCodeBlock) {
+      if (fence && !fence[2]) {
+        const bar = '─'.repeat(ruleWidth(codeIndent.length));
+        write(`${codeIndent}${c.dim('╰' + bar)}${trailingNewline ? '\n' : ''}`);
+        inCodeBlock = false;
+        codeIndent = '';
+        codeLang = '';
+        return;
+      }
+      const highlighted = highlightCodeLine(line, codeLang, c);
+      write(`${codeIndent}${c.dim('│')} ${highlighted}${trailingNewline ? '\n' : ''}`);
+      return;
+    }
+
+    if (fence) {
+      flushTable();
+      inCodeBlock = true;
+      codeIndent = fence[1] || '';
+      codeLang = fence[2] || '';
+      const total = ruleWidth(codeIndent.length);
+      const header = codeLang
+        ? `${c.dim('╭─ ')}${c.bold.hex('#A78BFA')(codeLang)}${c.dim(' ' + '─'.repeat(Math.max(2, total - codeLang.length - 3)))}`
+        : c.dim('╭' + '─'.repeat(total));
+      write(`${codeIndent}${header}${trailingNewline ? '\n' : ''}`);
+      return;
+    }
+
+    if (/^\s*\|.*\|\s*$/.test(line)) {
+      tableBuffer.push(line);
+      return;
+    }
+
+    flushTable();
+    write(renderNormalLine(line) + (trailingNewline ? '\n' : ''));
+  }
+
+  return {
+    write(chunk) {
+      if (!chunk) return;
+      buffer += chunk;
+      let nl;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        processLine(line, true);
+      }
+    },
+    finish() {
+      if (buffer) {
+        const tail = buffer;
+        buffer = '';
+        processLine(tail, false);
+      }
+      flushTable();
+      if (inCodeBlock) {
+        const bar = '─'.repeat(ruleWidth(codeIndent.length));
+        write(`${codeIndent}${c.dim('╰' + bar)}\n`);
+        inCodeBlock = false;
+        codeIndent = '';
+        codeLang = '';
+      }
+    },
+  };
+}
+
+export function renderMarkdown(text, { width = 80, color = true, colorLevel = null, output = null } = {}) {
+  let out = '';
+  const renderer = createMarkdownTerminalRenderer({
+    write: chunk => { out += chunk; },
+    width,
+    color,
+    colorLevel,
+    output,
+  });
+  renderer.write(String(text ?? ''));
+  renderer.finish();
+  return out;
 }

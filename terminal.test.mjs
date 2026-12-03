@@ -286,3 +286,93 @@ test('statusLine and createStatusBar show cumulative token usage and optional US
   footer.update(ctx, 'Ready · tg', { usage: snap });
   assert.ok(read().includes('↑100k ↓10k · $0.240'));
 });
+
+test('renderMarkdown formats headings, inline styles, lists, quotes, syntax-colored code/diffs, and tables with Chalk', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const { createMarkdownTerminalRenderer, renderMarkdown } = await import('./terminal.mjs');
+
+  const sample = [
+    '# Title',
+    '## Overview',
+    '### Details',
+    '',
+    'Updated **`ask_user`** with *italic* text, ~~old~~, snake_case_var, and [Docs](https://example.com).',
+    '',
+    '- First item',
+    '  - Nested item',
+    '- [x] Completed task',
+    '- [ ] Pending task',
+    '1. Step one',
+    '> Quoted note with **emphasis**',
+    '---',
+    '',
+    '```js',
+    '// comment with const 123',
+    'const msg = "hello"; // trailing',
+    'return 42;',
+    '```',
+    '',
+    '```diff',
+    '@@ -1,2 +1,2 @@',
+    '-old line',
+    '+new line',
+    '```',
+    '',
+    '| Flag | Default |',
+    '| --- | --- |',
+    '| `--telegram` | off |',
+    '| **--confirm** | off |',
+    '',
+  ].join('\n');
+
+  // Truecolor (Chalk level 3) emits 24-bit RGB escape sequences
+  const truecolor = renderMarkdown(sample, { width: 80, colorLevel: 3 });
+  assert.match(truecolor, /\x1b\[38;2;\d+;\d+;\d+m/);
+  // Plain stripped text preserves clean readable structure
+  const stripped = stripVTControlCharacters(truecolor);
+  assert.ok(stripped.includes('Title'));
+  assert.ok(stripped.includes('Overview'));
+  assert.ok(stripped.includes('Details'));
+  assert.ok(stripped.includes('Updated ask_user with italic text, old, snake_case_var, and Docs (https://example.com).'));
+  assert.ok(stripped.includes('• First item'));
+  assert.ok(stripped.includes('  ◦ Nested item'));
+  assert.ok(stripped.includes('✓ Completed task'));
+  assert.ok(stripped.includes('☐ Pending task'));
+  assert.ok(stripped.includes('1. Step one'));
+  assert.ok(stripped.includes('│ Quoted note with emphasis'));
+  assert.ok(stripped.includes('╭─ js '));
+  assert.ok(stripped.includes('│ // comment with const 123'));
+  assert.ok(stripped.includes('│ const msg = "hello"; // trailing'));
+  assert.ok(stripped.includes('╭─ diff '));
+  assert.ok(stripped.includes('│ +new line'));
+  assert.ok(stripped.includes('│ -old line'));
+  assert.ok(stripped.includes('╰────'));
+
+  // 16-color fallback (Chalk level 1) omits 24-bit sequences while keeping ANSI styling
+  const basic = renderMarkdown(sample, { width: 80, colorLevel: 1 });
+  assert.doesNotMatch(basic, /\x1b\[38;2;/);
+  assert.match(basic, /\x1b\[/);
+
+  // Verify table columns align cleanly after stripping ANSI escape codes
+  const plainLines = stripped.split('\n');
+  const headerLine = plainLines.find(l => l.includes('Flag') && l.includes('Default'));
+  const dividerLine = plainLines.find(l => l.includes('─┼─'));
+  const row1 = plainLines.find(l => l.includes('--telegram'));
+  const row2 = plainLines.find(l => l.includes('--confirm'));
+  assert.ok(headerLine && dividerLine && row1 && row2);
+  assert.equal(headerLine.indexOf('│'), row1.indexOf('│'));
+  assert.equal(row1.indexOf('│'), row2.indexOf('│'));
+  assert.equal(headerLine.indexOf('│'), dividerLine.indexOf('┼'));
+
+  // Streaming in tiny 3-char chunks produces identical output to single-shot rendering
+  let streamed = '';
+  const streamRenderer = createMarkdownTerminalRenderer({ write: c => { streamed += c; }, width: 80, colorLevel: 3 });
+  for (let i = 0; i < sample.length; i += 3) {
+    streamRenderer.write(sample.slice(i, i + 3));
+  }
+  streamRenderer.finish();
+  assert.equal(streamed, truecolor);
+
+  // color: false passes raw markdown through untouched (for piped/redirected stdout & NO_COLOR)
+  assert.equal(renderMarkdown(sample, { color: false }), sample);
+});
