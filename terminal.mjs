@@ -380,15 +380,16 @@ export function helpText(output) {
     ['/queue [clear]', 'Show or clear queued instructions'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
     ['/audit [cmd]', 'Inspect, pause/resume, tag, or export the session audit log'],
+    ['/compact [focus]', 'Summarize conversation history to free context space'],
     ['/cancel', 'Cancel the active turn and clear queued instructions'],
     ['/voice [seconds]', 'Record a message (default 10s; Enter to stop)'],
     ['/reset', 'Cancel active work and clear the conversation'],
     ['/exit', 'End the session'],
     ['/help', 'Show commands'],
   ];
-  return style.accent('Neon') + '\n  neon.mjs [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--confirm] ["prompt"]\n' +
-    '  neon.mjs --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
-    '  neon.mjs --export-audit PATH [--export-format trajectories|shell] [--export-out FILE]\n\n' +
+  return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--confirm] ["prompt"]\n' +
+    '  neon --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
+    '  neon --export-audit PATH [--export-format trajectories|shell] [--export-out FILE]\n\n' +
     'Type or paste a message, then press Enter. The prompt stays active while instructions run; follow-ups queue in order.\n' +
     commands.map(([key, description]) => output.columns && output.columns < 52
       ? '  ' + style.accent(key) + '\n    ' + description

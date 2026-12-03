@@ -5,8 +5,24 @@
   "type": "module",
   "license": "MIT",
   "bin": {
+    "neon": "./neon.mjs",
     "neon-relay": "./neon.mjs"
   },
+  "files": [
+    "neon.mjs",
+    "agent.mjs",
+    "audit.mjs",
+    "context.mjs",
+    "gemini-stream.mjs",
+    "openai-stream.mjs",
+    "queue.mjs",
+    "telegram.mjs",
+    "terminal.mjs",
+    "tools.mjs",
+    ".env.example",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },

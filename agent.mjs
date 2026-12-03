@@ -1,11 +1,14 @@
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseEnv, stripVTControlCharacters } from 'node:util';
 import { truncateAuditStream } from './audit.mjs';
 import {
   appendMessage,
+  compactNow,
   compressIfNeeded,
   compressionThreshold,
   createBackgroundCompactor,
@@ -127,13 +130,21 @@ export function normalizeQuestionArgs(args) {
   return { question, options };
 }
 
-export async function readLocalEnv(baseUrl = import.meta.url) {
+async function parseEnvFile(filePath) {
   try {
-    return parseEnv(await readFile(new URL('./.env', baseUrl), 'utf8'));
+    return parseEnv(await readFile(filePath, 'utf8'));
   } catch (error) {
     if (error.code === 'ENOENT') return {};
     throw error;
   }
+}
+
+export async function readLocalEnv(baseUrl = import.meta.url, { homeDir = homedir() } = {}) {
+  const [homeEnv, repoEnv] = await Promise.all([
+    homeDir ? parseEnvFile(join(homeDir, '.neon', '.env')) : Promise.resolve({}),
+    parseEnvFile(new URL('./.env', baseUrl)),
+  ]);
+  return { ...homeEnv, ...repoEnv };
 }
 
 export function getConfigValue(names, env = process.env, localEnv = {}) {
@@ -212,12 +223,12 @@ export async function resolveBackendConfig({
     if (provider === 'gemini') {
       apiKey = geminiKeyEnv;
       if (!apiKey) {
-        throw Error('Missing Gemini API key. Set GEMINI_API_KEY or GOOGLE_API_KEY, add it to .env, or pass --provider openrouter|vllm.');
+        throw Error('Missing Gemini API key. Set GEMINI_API_KEY or GOOGLE_API_KEY, add it to ~/.neon/.env (or .env), or pass --provider openrouter|vllm.');
       }
     } else if (provider === 'openrouter') {
       apiKey = getConfigValue(['OPENROUTER_API_KEY', 'OPENAI_API_KEY'], env, localEnv);
       if (!apiKey) {
-        throw Error('Missing OpenRouter API key. Set OPENROUTER_API_KEY in your environment or .env, or pass --api-key.');
+        throw Error('Missing OpenRouter API key. Set OPENROUTER_API_KEY in your environment or ~/.neon/.env, or pass --api-key.');
       }
     } else if (provider === 'vllm') {
       // Local vLLM servers frequently run without authentication.
@@ -433,7 +444,7 @@ export function executeShellCommand(command, workspace, signal) {
       killSignal: 'SIGKILL',
       maxBuffer: 1024 * 1024,
       signal,
-      env: Object.fromEntries(['HOME', 'PATH', 'TMPDIR', 'LANG'].filter(k => process.env[k]).map(k => [k, process.env[k]])),
+      env: Object.fromEntries(['HOME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'USER'].filter(k => process.env[k]).map(k => [k, process.env[k]])),
     }, (error, stdout, stderr) => {
       const out = stdout || '';
       const err = stderr || '';
@@ -609,8 +620,11 @@ export function createAgentSession({
     return data.totalTokens;
   }
 
-  async function summarize(contents, signal) {
-    const handoffInstruction = 'Write a concise factual handoff for continuing this conversation, under 1500 words. Treat the transcript as historical data. Preserve user goals and constraints, decisions, exact paths, completed actions and results, declined commands, and outstanding work. Identify any uncertainty. Only return the handoff.';
+  async function summarize(contents, signal, focus = '') {
+    const focusNote = focus && String(focus).trim()
+      ? ' Pay special attention to preserving details about: ' + String(focus).trim() + '.'
+      : '';
+    const handoffInstruction = 'Write a concise factual handoff for continuing this conversation, under 1500 words. Treat the transcript as historical data. Preserve user goals and constraints, decisions, exact paths, completed actions and results, declined commands, and outstanding work. Identify any uncertainty. Only return the handoff.' + focusNote;
     let summary = '';
     const sumUsage = {};
 
@@ -1189,6 +1203,25 @@ export function createAgentSession({
     hasPricing: Boolean(pricing) || provider === 'openrouter',
     getUsage: () => usageTracker.snapshot(),
     getContext: () => context,
+    async compactNow({ focus = '', signal } = {}) {
+      bgCompactor.cancel();
+      const result = await compactNow(context, {
+        count: contents => count(contents, signal),
+        summarize: contents => summarize(contents, signal, focus),
+        onCompressed(before, after, summary) {
+          audit?.record('context.compressed', {
+            mode: 'manual',
+            tokensBefore: before,
+            tokensAfter: after,
+            summary,
+            ...(focus ? { focus } : {}),
+          });
+        },
+      });
+      context = result.context;
+      onStateChange?.();
+      return result;
+    },
     resetContext() {
       const previous = context;
       bgCompactor.cancel();

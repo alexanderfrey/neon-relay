@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createAgentSession, declarations, resolveBackendConfig } from './agent.mjs';
+import { createAgentSession, declarations, readLocalEnv, resolveBackendConfig } from './agent.mjs';
 import { createAuditLogger, parseAuditJsonl } from './audit.mjs';
 import {
   discoverOpenAiModel,
@@ -321,4 +322,28 @@ test('createAgentSession works with unauthenticated local vLLM, handles stream_o
   const modelResp = events.find(e => e.type === 'model.response');
   assert.equal(modelResp.data.thoughts, 'Inspecting prompt.');
   assert.equal(modelResp.data.text, 'Hello from local vLLM!');
+});
+
+test('readLocalEnv loads ~/.neon/.env globally and lets repo-local .env override it', async t => {
+  const tmp = await mkdtemp(join(tmpdir(), 'neon-env-home-'));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+
+  const fakeHome = join(tmp, 'home');
+  const fakeRepo = join(tmp, 'repo');
+  await mkdir(join(fakeHome, '.neon'), { recursive: true });
+  await mkdir(fakeRepo, { recursive: true });
+
+  await writeFile(join(fakeHome, '.neon', '.env'), 'GEMINI_API_KEY=from_home\nOPENROUTER_API_KEY=or_home\n');
+  const fakeModuleUrl = pathToFileURL(join(fakeRepo, 'neon.mjs')).href;
+
+  // Works globally from ~/.neon/.env even when no repo .env exists
+  const globalOnly = await readLocalEnv(fakeModuleUrl, { homeDir: fakeHome });
+  assert.equal(globalOnly.GEMINI_API_KEY, 'from_home');
+  assert.equal(globalOnly.OPENROUTER_API_KEY, 'or_home');
+
+  // Repo-local .env overrides matching keys while preserving other ~/.neon/.env keys
+  await writeFile(join(fakeRepo, '.env'), 'GEMINI_API_KEY=from_repo\n');
+  const merged = await readLocalEnv(fakeModuleUrl, { homeDir: fakeHome });
+  assert.equal(merged.GEMINI_API_KEY, 'from_repo');
+  assert.equal(merged.OPENROUTER_API_KEY, 'or_home');
 });

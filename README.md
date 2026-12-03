@@ -55,35 +55,54 @@ anthropic/claude-sonnet-4 · ctx 14,200 / 128k · ↑24.8k ↓3.1k · $0.084 · 
 - *(Optional)* A Telegram bot token from `@BotFather` for [remote mobile control](#remote-control-via-telegram-iphone--mobile)
 - *(Optional)* `ffmpeg` on `PATH` for local macOS `/voice` recording *(not needed for Telegram voice notes)*
 
-### Install
+### Install (macOS & Linux)
+
+**Option 1 — One-line global install (run `neon` from any directory):**
+
+```sh
+# On macOS (if you don't have Node 22+ yet): brew install node
+npm install -g github:alexanderfrey/neon-relay
+```
+
+**Option 2 — Clone & link for local development:**
 
 ```sh
 git clone https://github.com/alexanderfrey/neon-relay.git
 cd neon-relay
 npm install
-cp .env.example .env
-chmod 600 .env
-# Add your GEMINI_API_KEY or OPENROUTER_API_KEY to .env
-```
-
-*(Optional)* Link globally as `neon-relay`:
-
-```sh
 npm link
 ```
 
-### Run
+Both options install the `neon` (and `neon-relay`) command globally so you can launch it from **any project directory** just by typing `neon`.
+
+### Configure Keys (Global `~/.neon/.env`)
+
+Put your API keys in `~/.neon/.env` once so `neon` works from any directory (shell env vars and a repo-local `.env` also work and take precedence):
 
 ```sh
-# 1. Interactive terminal session (default: Gemini)
-neon-relay -C ~/Projects/my-project
+mkdir -p ~/.neon && chmod 700 ~/.neon
+cat <<'EOF' > ~/.neon/.env
+GEMINI_API_KEY=your_gemini_api_key
+# OPENROUTER_API_KEY=sk-or-v1-...
+# TELEGRAM_BOT_TOKEN=1234567890:AA...
+# TELEGRAM_ALLOWED_USERS=123456789
+EOF
+chmod 600 ~/.neon/.env
+```
+
+### Run From Any Directory
+
+```sh
+# 1. Start in your current project directory (default: Gemini)
+cd ~/Projects/my-project
+neon
 
 # 2. Hybrid terminal + Telegram session (control from desk AND phone!)
-neon-relay --telegram -C ~/Projects/my-project
+neon --telegram
 
 # 3. Single-shot or piped CLI (raw Markdown when piped/redirected)
-neon-relay -C ~/Projects/my-project "Inspect the repo and explain how tests are structured."
-git diff | neon-relay --confirm "Review this diff for potential bugs."
+neon "Inspect the repo and explain how tests are structured."
+git diff | neon --confirm "Review this diff for potential bugs."
 ```
 
 ---
@@ -297,6 +316,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/expand [id\|list]` | ✓ | — | Show full text of collapsed multiline or long shell commands |
 | `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |
 | `/voice [seconds]` | ✓ | — | Record audio from default macOS mic (1–60s, default 10s; Enter/Space to send) |
+| `/compact [focus]` | ✓ | ✓ | Summarize conversation history on demand to free context space |
 | `/cancel` | ✓ | ✓ | Cancel the active turn and clear queued instructions |
 | `/reset` | ✓ | ✓ | Cancel active work, clear conversation history, and start a new trajectory segment |
 | `/exit` | ✓ | — | Flush audit log, stop Telegram polling, and exit cleanly |

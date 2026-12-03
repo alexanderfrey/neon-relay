@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { appendMessage, compressIfNeeded, contextBar, createBackgroundCompactor, emptyContext, transcriptParts } from './context.mjs';
+import { compactNow, appendMessage, compressIfNeeded, contextBar, createBackgroundCompactor, emptyContext, transcriptParts } from './context.mjs';
 
 const user = text => ({ role: 'user', parts: [{ text }] });
 const model = text => ({ role: 'model', parts: [{ text }] });
@@ -124,4 +124,48 @@ test('background compactor runs asynchronously, updates on completion, and suppo
   setTimeout(() => turnAbort.abort(Error('cancelled')), 10);
   await assert.rejects(abortable.awaitPending(turnAbort.signal), /cancelled/);
   assert.equal(abortable.running, false);
+});
+
+test('compactNow summarizes conversation on demand, guards empty/already-compact/unreduced histories', async () => {
+  const emptyRes = await compactNow(emptyContext(), {
+    count: async () => 0,
+    summarize: async () => 'unused',
+  });
+  assert.equal(emptyRes.compacted, false);
+  assert.equal(emptyRes.reason, 'empty');
+
+  let ctx = emptyContext();
+  ctx = appendMessage(ctx, { role: 'user', parts: [{ text: 'First question' }] });
+  ctx = appendMessage(ctx, { role: 'model', parts: [{ text: 'Detailed answer '.repeat(200) }] }, { promptTokenCount: 1000, candidatesTokenCount: 500 });
+
+  // Not reduced -> preserves original context
+  const unreduced = await compactNow(ctx, {
+    count: async () => 2000,
+    summarize: async () => 'Too long summary',
+  });
+  assert.equal(unreduced.compacted, false);
+  assert.equal(unreduced.reason, 'not_reduced');
+  assert.equal(unreduced.context.contents.length, 2);
+
+  // Reduced -> replaces with summary handoff
+  let recorded = null;
+  const reduced = await compactNow(ctx, {
+    count: async () => 200,
+    summarize: async () => 'Concise handoff summary.',
+    onCompressed: (before, after, summary) => { recorded = { before, after, summary }; },
+  });
+  assert.equal(reduced.compacted, true);
+  assert.equal(reduced.before, 1500);
+  assert.equal(reduced.after, 200);
+  assert.equal(reduced.context.hasSummary, true);
+  assert.equal(reduced.context.tokens, 200);
+  assert.deepEqual(recorded, { before: 1500, after: 200, summary: 'Concise handoff summary.' });
+
+  // Calling again when already compacted skips redundant work
+  const again = await compactNow(reduced.context, {
+    count: async () => 50,
+    summarize: async () => { throw Error('should not run'); },
+  });
+  assert.equal(again.compacted, false);
+  assert.equal(again.reason, 'already_compact');
 });

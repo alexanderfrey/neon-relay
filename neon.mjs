@@ -282,7 +282,7 @@ async function runTool(
         const child = execFile('/bin/sh', ['-c', command], {
           cwd: workspace, encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL',
           maxBuffer: 1024 * 1024, signal,
-          env: Object.fromEntries(['HOME', 'PATH', 'TMPDIR', 'LANG'].filter(k => process.env[k]).map(k => [k, process.env[k]])),
+          env: Object.fromEntries(['HOME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'USER'].filter(k => process.env[k]).map(k => [k, process.env[k]])),
         }, (error, stdout, stderr) => {
           const out = stdout || '';
           const err = stderr || '';
@@ -1547,6 +1547,37 @@ async function main() {
           continue;
         }
         log(ui.error('Error') + '  Use /audit [status|on|off|tag <label> [note]|export [trajectories|shell] [path]].');
+        continue;
+      }
+      const compactCmd = line.match(/^\/compact(?:\s+([\s\S]+))?$/i);
+      if (compactCmd) {
+        if (turnQueue.snapshot().busy) {
+          log(ui.attention('Busy') + '  Wait for the active task to finish (or /cancel it) before running /compact.');
+          continue;
+        }
+        const focus = (compactCmd[1] || '').trim();
+        const progress = beginProgress('Summarizing earlier messages', session.getContext());
+        try {
+          const res = await session.compactNow({ focus });
+          progress.stop();
+          statusContext = session.getContext();
+          statusUsage = session.getUsage();
+          refreshFooter(statusContext, idlePhase(), statusUsage);
+          if (res.compacted) {
+            const savedPct = res.before > 0 ? Math.max(0, Math.round((1 - res.after / res.before) * 100)) : 0;
+            log(ui.success('✓') + ` Context compacted · ${res.before.toLocaleString('en-US')} → ${res.after.toLocaleString('en-US')} tokens (-${savedPct}%)`);
+          } else if (res.reason === 'empty') {
+            log('  ' + ui.muted('Conversation is empty — nothing to compact.'));
+          } else if (res.reason === 'already_compact') {
+            log('  ' + ui.muted(`Conversation is already compacted (${res.before.toLocaleString('en-US')} tokens).`));
+          } else {
+            log('  ' + ui.muted(`Summary was not smaller than current history (${res.before.toLocaleString('en-US')} → ${res.after.toLocaleString('en-US')} tokens); kept original history.`));
+          }
+        } catch (error) {
+          progress.stop();
+          refreshFooter(session.getContext(), idlePhase(), session.getUsage());
+          log(ui.error('Error') + '  ' + display(redact(error.message)));
+        }
         continue;
       }
       if (line === '/reset') {

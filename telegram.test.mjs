@@ -1202,3 +1202,95 @@ test('relay collapses finished tool steps into <blockquote expandable> and forma
   assert.ok(finalStatus.text.includes('<blockquote expandable>'));
   assert.ok(finalStatus.text.includes('<code>echo hi</code>'));
 });
+
+test('relay supports /compact [focus] on demand and logs manual compaction to audit', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-compact-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const auditPath = join(dir, 'audit.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'tg-compact-1' });
+  let capturedSummarySystem = null;
+  let fetchCount = 0;
+
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    audit,
+    fetchImpl: async (url, opts) => {
+      fetchCount++;
+      const body = JSON.parse(opts.body);
+      if (url.endsWith(':countTokens')) {
+        return new Response(JSON.stringify({ totalTokens: 180 }), { status: 200 });
+      }
+      if (fetchCount === 1) {
+        return makeSseResponse([{
+          candidates: [{
+            content: { role: 'model', parts: [{ text: 'Long explanation of architecture and bug fixes.' }] },
+            finishReason: 'STOP',
+          }],
+          usageMetadata: { promptTokenCount: 4000, candidatesTokenCount: 1000 },
+        }]);
+      }
+      capturedSummarySystem = body.systemInstruction?.parts?.[0]?.text || '';
+      return makeSseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: 'Handoff focusing on auth flow.' }] },
+          finishReason: 'STOP',
+        }],
+        usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 60 },
+      }]);
+    },
+  });
+
+  const api = createFakeTelegramApi();
+  const relay = createTelegramRelay({
+    api,
+    session,
+    audit,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // 1. /compact on empty conversation reports empty
+  await relay.handleUpdate({
+    update_id: 120,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/compact' },
+  });
+  assert.match(api.sent.at(-1).text, /Conversation is empty/);
+
+  // 2. Run a turn to populate history
+  await relay.handleUpdate({
+    update_id: 121,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'Explain the auth flow' },
+  });
+  await relay.turnQueue.waitForIdle();
+  assert.equal(session.getContext().tokens, 5000);
+
+  // 3. Run /compact with focus hint
+  await relay.handleUpdate({
+    update_id: 122,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/compact auth tokens' },
+  });
+  assert.match(capturedSummarySystem, /auth tokens/);
+  assert.ok(api.sent.at(-1).text.includes('Context compacted · 5,000 → 180 tokens (-96%)'));
+  assert.equal(session.getContext().tokens, 180);
+  assert.equal(session.getContext().hasSummary, true);
+
+  // 4. Running /compact again immediately reports already compacted
+  await relay.handleUpdate({
+    update_id: 123,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/compact' },
+  });
+  assert.match(api.sent.at(-1).text, /already compacted/);
+
+  await audit.close({ exitReason: 'normal' });
+  const events = parseAuditJsonl(await readFile(auditPath, 'utf8'));
+  const comp = events.find(e => e.type === 'context.compressed');
+  assert.ok(comp);
+  assert.equal(comp.data.mode, 'manual');
+  assert.equal(comp.data.focus, 'auth tokens');
+  assert.equal(comp.data.tokensBefore, 5000);
+  assert.equal(comp.data.tokensAfter, 180);
+});

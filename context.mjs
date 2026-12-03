@@ -82,6 +82,33 @@ export async function compressIfNeeded(context, { count, summarize, onCompressed
   return { contents, tokens, upperBound: tokens, estimated: false, hasSummary: true };
 }
 
+export async function compactNow(context, { count, summarize, onCompressed }) {
+  if (!context?.contents?.length) {
+    return { compacted: false, reason: 'empty', before: 0, after: 0, context };
+  }
+  if (context.hasSummary && context.contents.length <= 2) {
+    return { compacted: false, reason: 'already_compact', before: context.tokens, after: context.tokens, context };
+  }
+  let current = context;
+  if (current.estimated) {
+    const tokens = await count(current.contents);
+    current = { ...current, tokens, upperBound: tokens, estimated: false };
+  }
+  const summary = (await summarize(current.contents)).trim();
+  if (!summary) throw Error('Model returned an empty summary.');
+  const contents = [
+    { role: 'user', parts: [{ text: memoryRequest }] },
+    { role: 'model', parts: [{ text: summary }] },
+  ];
+  const after = await count(contents);
+  if (after >= current.tokens) {
+    return { compacted: false, reason: 'not_reduced', before: current.tokens, after, context: current };
+  }
+  const next = { contents, tokens: after, upperBound: after, estimated: false, hasSummary: true };
+  onCompressed?.(current.tokens, after, summary);
+  return { compacted: true, reason: 'compacted', before: current.tokens, after, context: next };
+}
+
 // Present tool exchanges as historical data. Keep audio in its native format.
 export function transcriptParts(contents) {
   const transcript = [];

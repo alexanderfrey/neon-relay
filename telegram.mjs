@@ -19,6 +19,7 @@ export const telegramBotCommands = [
   { command: 'feedback', description: 'Toggle 👍/👎 training buttons on replies' },
   { command: 'queue', description: 'Show or clear queued tasks' },
   { command: 'audit', description: 'Audit log status, pause/resume, tag or export' },
+  { command: 'compact', description: 'Summarize history to free context space' },
   { command: 'cancel', description: 'Cancel active task and clear queue' },
   { command: 'reset', description: 'Clear conversation history' },
   { command: 'help', description: 'Show commands and usage' },
@@ -639,6 +640,7 @@ export function createTelegramRelay({
       '<code>/feedback</code> [on|off] — toggle 👍/👎 training buttons on replies',
       '<code>/queue</code> [clear] — show or clear queued tasks',
       '<code>/audit</code> [status|on|off|tag|note|export] — manage audit log',
+      '<code>/compact</code> [focus] — summarize history to free context space',
       '<code>/cancel</code> — cancel active task and clear queue',
       '<code>/reset</code> — clear conversation history',
       '<code>/help</code> — show this message',
@@ -1038,6 +1040,34 @@ export function createTelegramRelay({
       await turnQueue.waitForIdle();
       session.resetContext();
       await api.sendMessage(chatId, '✓ Conversation cleared.');
+      return true;
+    }
+
+    const compactCmd = normalized.match(/^\/compact(?:\s+([\s\S]+))?$/i);
+    if (compactCmd) {
+      if (turnQueue.snapshot().busy) {
+        await api.sendMessage(chatId, 'Wait for the active task to finish (or /cancel it) before running /compact.');
+        return true;
+      }
+      const focus = (compactCmd[1] || '').trim();
+      await api.sendChatAction(chatId, 'typing');
+      try {
+        const res = await session.compactNow({ focus });
+        if (res.compacted) {
+          const savedPct = res.before > 0 ? Math.max(0, Math.round((1 - res.after / res.before) * 100)) : 0;
+          const msg = `✓ Context compacted · ${res.before.toLocaleString('en-US')} → ${res.after.toLocaleString('en-US')} tokens (-${savedPct}%)`;
+          log(`[telegram] ${msg}`);
+          await api.sendMessage(chatId, msg);
+        } else if (res.reason === 'empty') {
+          await api.sendMessage(chatId, 'Conversation is empty — nothing to compact.');
+        } else if (res.reason === 'already_compact') {
+          await api.sendMessage(chatId, `Conversation is already compacted (${res.before.toLocaleString('en-US')} tokens).`);
+        } else {
+          await api.sendMessage(chatId, `Summary was not smaller than current history (${res.before.toLocaleString('en-US')} → ${res.after.toLocaleString('en-US')} tokens); kept original history.`);
+        }
+      } catch (error) {
+        await api.sendMessage(chatId, `❌ Compaction failed: ${display(redact(error.message))}`);
+      }
       return true;
     }
 
