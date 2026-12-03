@@ -220,3 +220,63 @@ test('formatShellCommand keeps short single-line commands inline and collapses m
   assert.ok(collapsedLong.text.length <= 78);
   assert.match(collapsedLong.text, /chars collapsed · \/expand 2\)$/);
 });
+
+test('statusLine and createStatusBar show cumulative token usage and optional USD cost', async t => {
+  const { createUsageTracker, formatUsageDetail, formatUsageStats, parseUsagePricing } = await import('./agent.mjs');
+
+  const pricing = parseUsagePricing({
+    NEON_INPUT_COST_PER_M: '2',
+    NEON_OUTPUT_COST_PER_M: '10',
+    NEON_CACHED_INPUT_COST_PER_M: '0.5',
+  });
+  assert.deepEqual(pricing, { inputPerMillion: 2, outputPerMillion: 10, cachedInputPerMillion: 0.5 });
+  assert.equal(parseUsagePricing({}), null);
+
+  const tracker = createUsageTracker(pricing);
+  // 100k input (40k cached, 60k uncached) -> 60k*2 + 40k*0.5 = $0.14
+  // 5k output + 5k thoughts = 10k billable output -> 10k*10 = $0.10 => total $0.24
+  const snap = tracker.record({
+    promptTokenCount: 100_000,
+    cachedContentTokenCount: 40_000,
+    candidatesTokenCount: 5_000,
+    thoughtsTokenCount: 5_000,
+  });
+  assert.equal(snap.requests, 1);
+  assert.equal(snap.inputTokens, 100_000);
+  assert.equal(snap.outputTokens, 5_000);
+  assert.equal(snap.thoughtTokens, 5_000);
+  assert.ok(Math.abs(snap.costUsd - 0.24) < 1e-9);
+  assert.equal(formatUsageStats(snap), '↑100k ↓10k · $0.240');
+  assert.equal(formatUsageStats(snap, { compact: true }), '$0.240');
+  assert.equal(formatUsageDetail(snap), '↑100k in · ↓10k out (5k thoughts) · 40k cached · 110k total · 1 call · ~$0.240');
+
+  const noCostTracker = createUsageTracker(null);
+  const tokOnly = noCostTracker.record({ promptTokenCount: 12_400, candidatesTokenCount: 3_100 });
+  assert.equal(tokOnly.costUsd, null);
+  assert.equal(formatUsageStats(tokOnly), '↑12.4k ↓3.1k');
+
+  const ctx = { tokens: 12_400, estimated: false };
+  const wideWithCost = statusLine(ctx, { model: 'gemini-4-neon', effort: 'default', usage: snap, phase: 'Ready · auto · tg', width: 140 });
+  assert.ok(wideWithCost.length <= 140);
+  assert.ok(wideWithCost.includes('↑100k ↓10k · $0.240'));
+  assert.match(wideWithCost, /Ready · auto · tg/);
+
+  const midWithTokens = statusLine(ctx, { model: 'gemini-4-neon', effort: 'default', usage: tokOnly, phase: 'Ready', width: 95 });
+  assert.ok(midWithTokens.length <= 95);
+  assert.match(midWithTokens, /↑12.4k ↓3.1k/);
+
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+  const output = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 100 });
+  const footer = createStatusBar(output, ctx, { model: 'gemini-4-neon', effort: 'default', usage: tokOnly });
+  t.after(() => footer.close());
+  const read = () => output.read()?.toString() || '';
+  assert.match(read(), /↑12.4k ↓3.1k/);
+
+  footer.update(ctx, 'Ready · tg', { usage: snap });
+  assert.ok(read().includes('↑100k ↓10k · $0.240'));
+});

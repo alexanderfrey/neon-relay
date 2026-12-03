@@ -975,3 +975,99 @@ test('relay provides /effort and /auto button pickers, registers bot commands, a
   assert.match(finalStatusEdit.text, /Task #1 cancelled/);
   assert.equal(finalStatusEdit.extra?.reply_markup, undefined);
 });
+
+test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats between terminal and Telegram', async t => {
+  const { createTurnQueue } = await import('./queue.mjs');
+  const { CancelledError, isCancelled } = await import('./agent.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-hybrid-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const seenRequests = [];
+  const stateChanges = [];
+  const phases = [];
+  let callNum = 0;
+
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    pricing: { inputPerMillion: 1, outputPerMillion: 4, cachedInputPerMillion: 0.25 },
+    onStateChange: () => stateChanges.push(session.getUsage().totalTokens),
+    fetchImpl: async (_url, opts) => {
+      callNum++;
+      seenRequests.push(JSON.parse(opts.body));
+      return makeSseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: `Reply #${callNum}` }] },
+          finishReason: 'STOP',
+        }],
+        usageMetadata: {
+          promptTokenCount: 1000 * callNum,
+          candidatesTokenCount: 250 * callNum,
+          thoughtsTokenCount: 50 * callNum,
+        },
+      }]);
+    },
+  });
+
+  const api = createFakeTelegramApi();
+  let relay;
+  const localReplies = [];
+  const sharedQueue = createTurnQueue({
+    isCancelled,
+    createCancelError: () => new CancelledError(),
+    async run(item, signal) {
+      if (item.chatId !== undefined) {
+        await relay.runTask(item, signal);
+        return;
+      }
+      const res = await session.turn(item.parts, signal, { taskId: item.id, label: item.label, inputSource: 'interactive' });
+      localReplies.push(res.replyText);
+    },
+  });
+
+  relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    externalQueue: sharedQueue,
+    onPhase: (phase, _ctx, usage) => phases.push({ phase, tokens: usage?.totalTokens || 0 }),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // 1. Send a local terminal turn, then immediately a Telegram turn on the same shared queue
+  sharedQueue.enqueue({ label: 'Hello from terminal', parts: [{ text: 'Hello from terminal' }], inputSource: 'interactive' });
+  await relay.handleUpdate({
+    update_id: 100,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'Follow up from Telegram' },
+  });
+  await sharedQueue.waitForIdle();
+
+  assert.deepEqual(localReplies, ['Reply #1']);
+  assert.equal(api.sent.at(-1).text, 'Reply #2');
+  // Second turn (Telegram) received full conversation history from first turn (terminal)
+  assert.equal(seenRequests.length, 2);
+  assert.equal(seenRequests[1].contents.length, 3);
+  assert.equal(seenRequests[1].contents[0].parts[0].text, 'Hello from terminal');
+  assert.equal(seenRequests[1].contents[2].parts[0].text, 'Follow up from Telegram');
+
+  // Cumulative usage across both turns: 3000 input, 750 output + 150 thoughts = 900 out => 3900 total
+  const usage = session.getUsage();
+  assert.equal(usage.requests, 2);
+  assert.equal(usage.inputTokens, 3000);
+  assert.equal(usage.outputTokens, 750);
+  assert.equal(usage.thoughtTokens, 150);
+  assert.ok(usage.costUsd > 0);
+  assert.ok(stateChanges.length >= 2);
+  assert.ok(phases.some(p => p.phase === 'Telegram'));
+
+  // /status in Telegram reports cumulative usage and estimated cost
+  await relay.handleUpdate({
+    update_id: 101,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/status' },
+  });
+  assert.ok(api.sent.at(-1).text.includes('Usage: ↑3k in · ↓900 out (150 thoughts) · 3.9k total · 2 calls · ~$0.0066'));
+
+  await relay.shutdown();
+});

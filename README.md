@@ -17,7 +17,7 @@ Neon Relay runs straight from Node.js 22+ with no build step and no `node_module
 - **Zero dependencies, instant startup** — Pure Node.js 22+ ES modules (`node:test`, native `fetch`, `parseArgs`, `parseEnv`).
 - **Step-by-step audit protocol (`neon.audit.v1`)** — Every local and Telegram session is automatically logged to append-only JSONL (`~/.neon/audit/`) with monotonic sequence numbers, latencies, token usage, reasoning traces, shell outputs, and Git/OS environment snapshots.
 - **Offline training dataset export** — Convert any audit file or directory into SFT/RL/RLHF datasets in two built-in formats (`trajectories` and `shell`) with zero API calls required.
-- **Non-blocking terminal UX** — Pinned status bar, live prompt that stays active while tasks run, FIFO follow-up queue, collapsible long shell commands (`/expand`), bracketed paste, and macOS `/voice` input.
+- **Dual-control terminal + Telegram & live usage stats** — Starting `--telegram` in an interactive terminal keeps the local `you ›` prompt active alongside Telegram on the same shared session and FIFO queue (and falls back cleanly to headless relay mode under `systemd`/non-TTY). The pinned status bar displays live cumulative token usage (`↑in ↓out`) plus optional USD cost estimates.
 - **Smart tool execution & 400k compaction** — Parallel read-only tool batching (`list_directory`, `read_file`, `search_files`), sequential `shell` execution with optional approval (`--confirm`), and automatic inline/background history summarization at 400,000 tokens.
 
 ---
@@ -168,7 +168,7 @@ journalctl --user -u neon-relay -f
 | `--effort <level>` | `NEON_EFFORT` | `default` | Thinking effort: `default`, `minimal`, `low`, `medium`, `high` |
 | `-y, --yes` | `NEON_AUTO_APPROVE=1` | enabled | Auto-approve shell commands without prompting |
 | `--confirm` | `NEON_AUTO_APPROVE=0` | — | Prompt before running each shell command (`y`/`N`/`a`/`v` in CLI, buttons in Telegram); declines in non-interactive runs |
-| `--telegram` | — | off | Run as a remote Telegram bot relay (outbound long-polling, no open ports) |
+| `--telegram` | — | off | Enable Telegram remote control (hybrid terminal + Telegram in a TTY, headless relay when non-TTY) |
 | `--telegram-token <tok>` | `TELEGRAM_BOT_TOKEN` | — | Bot token from `@BotFather` |
 | `--telegram-user <id>` | `TELEGRAM_ALLOWED_USERS` | — | Allowlisted numeric Telegram user ID(s) (repeatable or comma-separated) |
 | `--no-feedback-buttons` | `TELEGRAM_FEEDBACK_BUTTONS=0` | on | Hide 👍/👎 training feedback buttons on Telegram replies (also toggleable via `/feedback`) |
@@ -178,6 +178,8 @@ journalctl --user -u neon-relay -f
 | `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories` or `shell` |
 | `--export-out <file>` | — | `stdout` | Output file for `--export-audit` |
 | `-h, --help` | — | — | Show CLI usage and slash commands |
+| — | `NEON_INPUT_COST_PER_M` / `NEON_OUTPUT_COST_PER_M` | — | Optional USD per 1M input/output tokens to display estimated session cost in status bar and `/status` |
+| — | `NEON_CACHED_INPUT_COST_PER_M` | input rate | Optional USD per 1M cached input tokens |
 | — | `NO_COLOR=1` | — | Disable ANSI colors for monochrome output |
 
 ---
@@ -188,7 +190,7 @@ Slash commands take effect immediately even while a background task is running:
 
 | Command | CLI | Telegram | Description |
 | --- | :-: | :-: | --- |
-| `/status` | — | ✓ | Show model, workspace, context tokens, queue, and audit counters |
+| `/status` | ✓ | ✓ | Show model, workspace, context tokens, cumulative token usage/cost, queue, and audit counters |
 | `/effort [level]` | ✓ | ✓ | Show or change thinking effort (`default`, `minimal`, `low`, `medium`, `high`) |
 | `/auto [on\|off]` | ✓ | ✓ | Toggle shell command auto-approval |
 | `/feedback [on\|off]` | — | ✓ | Toggle 👍/👎 training feedback buttons on completed replies |

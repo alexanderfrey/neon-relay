@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CancelledError, display, effortLevels, isCancelled, truncateLabel } from './agent.mjs';
+import { CancelledError, display, effortLevels, formatUsageDetail, isCancelled, truncateLabel } from './agent.mjs';
 import { defaultExportPath, exportAuditFile } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 
@@ -429,6 +429,8 @@ export function createTelegramRelay({
   maxVoiceBytes = defaultMaxVoiceBytes,
   maxAttachmentBytes = defaultMaxAttachmentBytes,
   initialFeedbackButtons = true,
+  externalQueue = null,
+  onPhase = null,
 } = {}) {
   const pendingApprovals = new Map();
   const pendingQuestions = new Map();
@@ -547,13 +549,23 @@ export function createTelegramRelay({
     });
   }
 
-  const turnQueue = createTurnQueue({
-    isCancelled,
-    createCancelError: () => new CancelledError(),
-    onQueued(item, position) {
-      api.sendMessage(item.chatId, `◌ Queued as task #${item.id} (#${position} in queue): ${truncateLabel(display(item.label), 80)}`).catch(() => {});
-    },
-    async run(item, signal) {
+  function onTaskQueued(item, position) {
+    api.sendMessage(item.chatId, `◌ Queued as task #${item.id} (#${position} in queue): ${truncateLabel(display(item.label), 80)}`).catch(() => {});
+  }
+
+  function onTaskCancelled(error, item) {
+    log(`[telegram] Task #${item.id} cancelled.`);
+    const reason = error?.message && error.message !== 'Cancelled.' ? ` · ${display(redact(error.message))}` : '';
+    api.sendMessage(item.chatId, `⛔ Task #${item.id} cancelled${reason}`).catch(() => {});
+  }
+
+  function onTaskError(error, item) {
+    const msg = display(redact(error.message));
+    log(`[telegram] Task #${item.id} error: ${msg}`);
+    api.sendMessage(item.chatId, `❌ Error (task #${item.id}): ${msg}`).catch(() => {});
+  }
+
+  async function runTask(item, signal) {
       const { chatId } = item;
       log(`[telegram] Task #${item.id} started (${item.inputSource}): ${truncateLabel(display(item.label), 80)}`);
 
@@ -608,15 +620,25 @@ export function createTelegramRelay({
           signal,
           { taskId: item.id, label: item.label, inputSource: item.inputSource },
           {
-            onRoundStart({ round }) {
+            onRoundStart({ round, context: pending }) {
               statusHeader = round > 1 ? `⏳ Task #${item.id} · Round ${round}…` : `⏳ Task #${item.id} · Thinking…`;
+              onPhase?.(round > 1 ? `Telegram · r${round}` : 'Telegram', pending, session.getUsage?.());
               flushStatus(false).catch(() => {});
+            },
+            onUsage(liveContext, _showedReply, liveUsage) {
+              onPhase?.(null, liveContext, liveUsage);
             },
             onRetry(msg) {
               statusHeader = `⏳ Task #${item.id} · ${msg}`;
+              onPhase?.('Telegram · retry', null, session.getUsage?.());
               flushStatus(false).catch(() => {});
             },
             onToolEvent(event) {
+              if (event.tool === 'shell' && event.phase === 'approval_requested') {
+                onPhase?.('Telegram · approval', null, session.getUsage?.());
+              } else if (event.tool === 'ask_user' && event.phase === 'question_requested') {
+                onPhase?.('Telegram · question', null, session.getUsage?.());
+              }
               const line = formatToolStepLine(event);
               if (!line) return;
               if (event.tool === 'shell' && (event.phase === 'done' || event.phase === 'declined' || event.phase === 'cancelled')) {
@@ -695,17 +717,15 @@ export function createTelegramRelay({
         if (typingTimer) clearInterval(typingTimer);
         if (pendingEditTimer) clearTimeout(pendingEditTimer);
       }
-    },
-    onCancel(error, item) {
-      log(`[telegram] Task #${item.id} cancelled.`);
-      const reason = error?.message && error.message !== 'Cancelled.' ? ` · ${display(redact(error.message))}` : '';
-      api.sendMessage(item.chatId, `⛔ Task #${item.id} cancelled${reason}`).catch(() => {});
-    },
-    onError(error, item) {
-      const msg = display(redact(error.message));
-      log(`[telegram] Task #${item.id} error: ${msg}`);
-      api.sendMessage(item.chatId, `❌ Error (task #${item.id}): ${msg}`).catch(() => {});
-    },
+  }
+
+  const turnQueue = externalQueue || createTurnQueue({
+    isCancelled,
+    createCancelError: () => new CancelledError(),
+    onQueued: onTaskQueued,
+    run: runTask,
+    onCancel: onTaskCancelled,
+    onError: onTaskError,
   });
 
   async function handleSlashCommand(chatId, text) {
@@ -726,6 +746,7 @@ export function createTelegramRelay({
         `Workspace: ${display(session.workspace)}`,
         `Auto-approve: ${session.getAutoApprove() ? 'on' : 'off'} · Feedback buttons: ${feedbackButtons ? 'on' : 'off'}`,
         `Context: ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / 400,000 tokens`,
+        ...(session.getUsage ? [`Usage: ${formatUsageDetail(session.getUsage())}`] : []),
         q.active
           ? `Active: Task #${q.active.id} (${truncateLabel(display(q.active.label), 60)})`
           : 'Active: idle',
@@ -1225,13 +1246,19 @@ export function createTelegramRelay({
     pendingApprovals.clear();
     for (const pending of pendingQuestions.values()) pending.cancel();
     pendingQuestions.clear();
-    turnQueue.cancelActive({ clearQueue: true });
-    await turnQueue.waitForIdle();
-    session.bgCompactor.cancel();
+    if (!externalQueue) {
+      turnQueue.cancelActive({ clearQueue: true });
+      await turnQueue.waitForIdle();
+      session.bgCompactor.cancel();
+    }
   }
 
   return {
     handleUpdate,
+    runTask,
+    onTaskQueued,
+    onTaskCancelled,
+    onTaskError,
     turnQueue,
     shutdown,
     pendingApprovals,
@@ -1250,21 +1277,27 @@ export async function runTelegramPolling({
   allowedUsers = new Set(),
   workspace = '',
   auditPath = null,
+  me: initialMe = null,
+  quietBanner = false,
 } = {}) {
-  const me = await api.getMe(signal);
+  const me = initialMe || await api.getMe(signal);
   const botTag = me?.username ? `@${me.username}` : (me?.first_name || 'bot');
-  log(`◆ Neon Relay (Telegram)  ${botTag}`);
+  if (!quietBanner) {
+    log(`◆ Neon Relay (Telegram)  ${botTag}`);
+  }
   if (typeof api.setMyCommands === 'function') {
     await api.setMyCommands(telegramBotCommands, signal).catch(err => {
       log(`[telegram] Command menu registration skipped: ${display(redact(err.message))}`);
     });
   }
-  if (workspace) log(`  workspace · ${display(workspace)}`);
-  if (auditPath) log(`  audit · ${display(auditPath)}`);
-  if (allowedUsers.size === 0) {
-    log('  ⚠ Setup mode: TELEGRAM_ALLOWED_USERS is empty. Message your bot to get your user ID; commands are blocked until allowlisted.');
-  } else {
-    log(`  allowed users · ${[...allowedUsers].join(', ')}`);
+  if (!quietBanner) {
+    if (workspace) log(`  workspace · ${display(workspace)}`);
+    if (auditPath) log(`  audit · ${display(auditPath)}`);
+    if (allowedUsers.size === 0) {
+      log('  ⚠ Setup mode: TELEGRAM_ALLOWED_USERS is empty. Message your bot to get your user ID; commands are blocked until allowlisted.');
+    } else {
+      log(`  allowed users · ${[...allowedUsers].join(', ')}`);
+    }
   }
 
   let offset = 0;

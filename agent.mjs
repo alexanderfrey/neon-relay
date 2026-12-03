@@ -145,6 +145,143 @@ export function createRedactor(secrets = []) {
   };
 }
 
+export function parseUsagePricing(env = process.env, localEnv = {}) {
+  const parseRate = names => {
+    const raw = getConfigValue(names, env, localEnv);
+    if (!raw) return null;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0) return null;
+    return value;
+  };
+  const inputPerMillion = parseRate(['NEON_INPUT_COST_PER_M']);
+  const outputPerMillion = parseRate(['NEON_OUTPUT_COST_PER_M']);
+  const cachedInputPerMillion = parseRate(['NEON_CACHED_INPUT_COST_PER_M']);
+  if (inputPerMillion === null && outputPerMillion === null && cachedInputPerMillion === null) {
+    return null;
+  }
+  return {
+    inputPerMillion: inputPerMillion ?? 0,
+    outputPerMillion: outputPerMillion ?? 0,
+    cachedInputPerMillion: cachedInputPerMillion ?? (inputPerMillion ?? 0),
+  };
+}
+
+export function createUsageTracker(pricing = null) {
+  const totals = {
+    requests: 0,
+    inputTokens: 0,
+    cachedTokens: 0,
+    outputTokens: 0,
+    thoughtTokens: 0,
+    totalTokens: 0,
+  };
+
+  function computeCost(stats) {
+    if (!pricing) return null;
+    const cached = Math.min(stats.cachedTokens, stats.inputTokens);
+    const uncachedInput = Math.max(0, stats.inputTokens - cached);
+    const billableOutput = stats.outputTokens + stats.thoughtTokens;
+    return (
+      (uncachedInput * pricing.inputPerMillion +
+        cached * pricing.cachedInputPerMillion +
+        billableOutput * pricing.outputPerMillion) / 1_000_000
+    );
+  }
+
+  function extractDelta(usage) {
+    if (!usage || typeof usage !== 'object') return null;
+    const input = Number.isSafeInteger(usage.promptTokenCount) && usage.promptTokenCount > 0 ? usage.promptTokenCount : 0;
+    const cached = Number.isSafeInteger(usage.cachedContentTokenCount) && usage.cachedContentTokenCount > 0 ? usage.cachedContentTokenCount : 0;
+    const output = Number.isSafeInteger(usage.candidatesTokenCount) && usage.candidatesTokenCount > 0 ? usage.candidatesTokenCount : 0;
+    const thoughts = Number.isSafeInteger(usage.thoughtsTokenCount) && usage.thoughtsTokenCount > 0 ? usage.thoughtsTokenCount : 0;
+    const reportedTotal = Number.isSafeInteger(usage.totalTokenCount) && usage.totalTokenCount > 0 ? usage.totalTokenCount : 0;
+    const total = reportedTotal || (input + output + thoughts);
+    if (!input && !cached && !output && !thoughts && !total) return null;
+    return { input, cached, output, thoughts, total };
+  }
+
+  function snapshot(inflightUsage = null) {
+    const delta = extractDelta(inflightUsage);
+    const stats = delta
+      ? {
+          requests: totals.requests + 1,
+          inputTokens: totals.inputTokens + delta.input,
+          cachedTokens: totals.cachedTokens + delta.cached,
+          outputTokens: totals.outputTokens + delta.output,
+          thoughtTokens: totals.thoughtTokens + delta.thoughts,
+          totalTokens: totals.totalTokens + delta.total,
+        }
+      : { ...totals };
+    return {
+      ...stats,
+      costUsd: computeCost(stats),
+    };
+  }
+
+  function record(usage) {
+    const delta = extractDelta(usage);
+    if (!delta) return snapshot();
+    totals.requests++;
+    totals.inputTokens += delta.input;
+    totals.cachedTokens += delta.cached;
+    totals.outputTokens += delta.output;
+    totals.thoughtTokens += delta.thoughts;
+    totals.totalTokens += delta.total;
+    return snapshot();
+  }
+
+  return { record, snapshot };
+}
+
+export function formatCompactTokens(value) {
+  const n = Math.max(0, Math.round(Number(value) || 0));
+  if (n < 1000) return String(n);
+  if (n < 100_000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+  if (n < 1_000_000) return Math.round(n / 1000) + 'k';
+  return (n / 1_000_000).toFixed(2).replace(/\.?0+$/, '') + 'M';
+}
+
+export function formatUsd(amount) {
+  const value = Number(amount);
+  if (!Number.isFinite(value) || value < 0) return '';
+  if (value === 0) return '$0.00';
+  if (value < 0.01) return '$' + value.toFixed(4);
+  if (value < 1) return '$' + value.toFixed(3);
+  return '$' + value.toFixed(2);
+}
+
+export function formatUsageStats(usage, { compact = false } = {}) {
+  if (!usage || typeof usage !== 'object') return '';
+  const inTok = usage.inputTokens || 0;
+  const outTok = (usage.outputTokens || 0) + (usage.thoughtTokens || 0);
+  const totalTok = usage.totalTokens || (inTok + outTok);
+  if (!inTok && !outTok && !totalTok) return '';
+  const hasCost = typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd);
+  const tokensPart = (inTok || outTok)
+    ? `↑${formatCompactTokens(inTok)} ↓${formatCompactTokens(outTok)}`
+    : `${formatCompactTokens(totalTok)} tok`;
+  if (compact) {
+    return hasCost ? formatUsd(usage.costUsd) : tokensPart;
+  }
+  return hasCost ? `${tokensPart} · ${formatUsd(usage.costUsd)}` : tokensPart;
+}
+
+export function formatUsageDetail(usage) {
+  if (!usage || (!usage.requests && !usage.totalTokens)) return '0 tokens (no API calls yet)';
+  const outTotal = (usage.outputTokens || 0) + (usage.thoughtTokens || 0);
+  const parts = [
+    `↑${formatCompactTokens(usage.inputTokens)} in`,
+    `↓${formatCompactTokens(outTotal)} out` + (usage.thoughtTokens ? ` (${formatCompactTokens(usage.thoughtTokens)} thoughts)` : ''),
+    ...(usage.cachedTokens ? [`${formatCompactTokens(usage.cachedTokens)} cached`] : []),
+    `${formatCompactTokens(usage.totalTokens)} total`,
+    `${usage.requests} ${usage.requests === 1 ? 'call' : 'calls'}`,
+  ];
+  if (typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd)) {
+    parts.push(`~${formatUsd(usage.costUsd)}`);
+  }
+  return parts.join(' · ');
+}
+
 export function executeShellCommand(command, workspace, signal) {
   const execStart = performance.now();
   return new Promise(resolveResult => {
@@ -204,6 +341,8 @@ export function createAgentSession({
   modelName = model,
   enableBackgroundCompaction = false,
   runToolImpl = null,
+  pricing = null,
+  onStateChange = null,
 } = {}) {
   const apiEndpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName;
   const settings = {
@@ -211,6 +350,7 @@ export function createAgentSession({
     systemInstruction: { parts: [{ text: systemInstruction }] },
   };
 
+  const usageTracker = createUsageTracker(pricing);
   let context = emptyContext();
   let effort = initialEffort;
   let autoApprove = Boolean(initialAutoApprove);
@@ -266,7 +406,10 @@ export function createAgentSession({
       generationConfig: { maxOutputTokens: 8192 },
     }, signal);
     let summary = '';
-    await readGeminiStream(response, text => { summary += text; });
+    const sumUsage = {};
+    await readGeminiStream(response, text => { summary += text; }, update => Object.assign(sumUsage, update));
+    usageTracker.record(sumUsage);
+    onStateChange?.();
     return redact(summary);
   }
 
@@ -371,7 +514,10 @@ export function createAgentSession({
         if (decision === 'approved_always') {
           const previous = autoApprove;
           autoApprove = true;
-          if (!previous) audit?.record('session.setting', { key: 'autoApprove', previous, value: true }, { turnId: auditMeta?.turnId });
+          if (!previous) {
+            audit?.record('session.setting', { key: 'autoApprove', previous, value: true }, { turnId: auditMeta?.turnId });
+            onStateChange?.();
+          }
           audit?.record('tool.approval', { tool: 'shell', callId, command, decision: 'approved_always', revealed, durationMs: approvalMs }, callMeta);
           hooks?.onToolEvent?.({ phase: 'start', tool: 'shell', command, step, autoApproved: true });
         } else if (decision === 'approved') {
@@ -613,10 +759,11 @@ export function createAgentSession({
           content = await readGeminiStream(response, text => reply.append(display(text)), update => {
             Object.assign(usage, update);
             const tokens = reportedTokens(usage);
+            const liveUsage = usageTracker.snapshot(usage);
             if (tokens !== null) {
               liveContext = { tokens, estimated: false };
-              hooks?.onUsage?.(liveContext, showedReply);
             }
+            hooks?.onUsage?.(liveContext, showedReply, liveUsage);
           });
         } catch (error) {
           audit?.record('model.error', {
@@ -627,6 +774,7 @@ export function createAgentSession({
           }, roundMeta);
           throw error;
         } finally {
+          usageTracker.record(usage);
           reply.finish();
           hooks?.onStreamEnd?.({ turnId, round: rounds });
         }
@@ -649,8 +797,10 @@ export function createAgentSession({
         }, roundMeta);
 
         pending = appendMessage(pending, content, usage);
+        onStateChange?.();
         if (!calls.length) {
           context = pending;
+          onStateChange?.();
           const durationMs = Math.round(performance.now() - turnStart);
           audit?.record('turn.end', {
             status: 'completed',
@@ -665,9 +815,11 @@ export function createAgentSession({
             bgCompactor.start(context, {
               onUpdate(next, notice) {
                 context = next;
+                onStateChange?.();
                 hooks?.onBackgroundCompactUpdate?.(next, notice);
               },
               onSettled() {
+                onStateChange?.();
                 hooks?.onBackgroundCompactSettled?.();
               },
             });
@@ -681,6 +833,7 @@ export function createAgentSession({
             shellCommands: shellCommandsCount,
             durationMs,
             context,
+            usage: usageTracker.snapshot(),
           };
         }
 
@@ -691,8 +844,9 @@ export function createAgentSession({
           (call, index, { emit, parallel }) => {
             const step = (index + 1) + '/' + calls.length;
             const auditMeta = { turnId, round: rounds, callIndex: index, totalCalls: calls.length, parallel };
-            if (runToolImpl) {
-              return runToolImpl(call, {
+            const customRunTool = hooks?.runTool || runToolImpl;
+            if (customRunTool) {
+              return customRunTool(call, {
                 index,
                 step,
                 emit,
@@ -704,7 +858,10 @@ export function createAgentSession({
                 enableAutoApprove: () => {
                   const previous = autoApprove;
                   autoApprove = true;
-                  if (!previous) audit?.record('session.setting', { key: 'autoApprove', previous, value: true }, baseTurnMeta);
+                  if (!previous) {
+                    audit?.record('session.setting', { key: 'autoApprove', previous, value: true }, baseTurnMeta);
+                    onStateChange?.();
+                  }
                 },
               });
             }
@@ -759,12 +916,15 @@ export function createAgentSession({
     settings,
     bgCompactor,
     turn,
+    hasPricing: Boolean(pricing),
+    getUsage: () => usageTracker.snapshot(),
     getContext: () => context,
     resetContext() {
       const previous = context;
       bgCompactor.cancel();
       audit?.record('session.reset', { previousTokens: previous.tokens, hadSummary: previous.hasSummary });
       context = emptyContext();
+      onStateChange?.();
       return context;
     },
     getEffort: () => effort,
@@ -772,14 +932,20 @@ export function createAgentSession({
       const parsed = parseEffort(next);
       const previous = effort;
       effort = parsed;
-      if (previous !== effort) audit?.record('session.setting', { key: 'effort', previous, value: effort });
+      if (previous !== effort) {
+        audit?.record('session.setting', { key: 'effort', previous, value: effort });
+        onStateChange?.();
+      }
       return effort;
     },
     getAutoApprove: () => autoApprove,
     setAutoApprove(next) {
       const previous = autoApprove;
       autoApprove = Boolean(next);
-      if (previous !== autoApprove) audit?.record('session.setting', { key: 'autoApprove', previous, value: autoApprove });
+      if (previous !== autoApprove) {
+        audit?.record('session.setting', { key: 'autoApprove', previous, value: autoApprove });
+        onStateChange?.();
+      }
       return autoApprove;
     },
   };

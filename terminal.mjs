@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { sep } from 'node:path';
 import { Writable } from 'node:stream';
 import { stripVTControlCharacters } from 'node:util';
+import { formatUsageStats } from './agent.mjs';
 import { contextBar } from './context.mjs';
 
 export function terminal(output) {
@@ -20,14 +21,36 @@ export function terminal(output) {
 
 export const ui = terminal(process.stderr);
 
-export function statusLine(context, { phase = '', model = '', effort = '', width = 80 } = {}) {
+export function statusLine(context, { phase = '', model = '', effort = '', usage = null, width = 80 } = {}) {
   if (width <= 0) return '';
   const info = [model, effort ? 'effort: ' + effort : ''].filter(Boolean);
+  const usageFull = formatUsageStats(usage);
+  const usageCompact = formatUsageStats(usage, { compact: true });
   const full = contextBar(context, width);
   const compact = contextBar(context, 40);
   const minimal = contextBar(context, 0);
   const candidates = [];
   const join = (parts, separator) => parts.filter(Boolean).join(separator);
+
+  if (usageFull) {
+    if (info.length || phase) {
+      candidates.push(join([...info, full, usageFull, phase], '  ·  '));
+      candidates.push(join([...info, full, usageFull, phase], ' · '));
+      candidates.push(join([...info, compact, usageFull, phase], ' · '));
+      candidates.push(join([...info, minimal, usageFull, phase], ' · '));
+      if (usageCompact && usageCompact !== usageFull) {
+        candidates.push(join([...info, compact, usageCompact, phase], ' · '));
+        candidates.push(join([...info, minimal, usageCompact, phase], ' · '));
+      }
+      candidates.push(join([model, minimal, usageFull, phase], ' · '));
+      candidates.push(join([minimal, usageFull, phase], ' · '));
+    }
+    if (info.length && phase) {
+      candidates.push(join([...info, minimal, usageCompact || usageFull], ' · '));
+    }
+    candidates.push(join([compact, usageFull], ' · '));
+    candidates.push(join([minimal, usageCompact || usageFull], ' · '));
+  }
 
   if (info.length || phase) {
     candidates.push(join([...info, full, phase], '  ·  '));
@@ -55,6 +78,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   let phase = 'Ready';
   let model = options.model || '';
   let effort = options.effort || '';
+  let usage = options.usage || null;
   let rows = 0;
   let rendered;
   let closed = false;
@@ -62,7 +86,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   function draw(force = false) {
     if (!rows) return;
     const width = Math.max(0, output.columns - 1);
-    const line = statusLine(context, { phase, model, effort, width });
+    const line = statusLine(context, { phase, model, effort, usage, width });
     if (force || line !== rendered) {
       output.write(`\x1b7\x1b[${rows};1H\x1b[2K` + style.muted(line) + '\x1b8');
       rendered = line;
@@ -141,6 +165,7 @@ export function createStatusBar(output, initialContext, options = {}) {
       phase = nextPhase;
       if (nextMeta.model !== undefined) model = nextMeta.model;
       if (nextMeta.effort !== undefined) effort = nextMeta.effort;
+      if (nextMeta.usage !== undefined) usage = nextMeta.usage;
       draw();
     },
   };
@@ -306,20 +331,24 @@ function compactPath(fullPath, maxWidth) {
   return path;
 }
 
-export function welcome(model, workspace, autoApprove = false, effort = '', auditPath = '') {
+export function welcome(model, workspace, autoApprove = false, effort = '', auditPath = '', telegramInfo = '') {
   const width = Math.max(1, (process.stderr.columns || 80) - 3);
   const path = compactPath(workspace, width);
+  const telegramLine = telegramInfo
+    ? '\n  ' + ui.muted('telegram · ' + telegramInfo)
+    : '';
   const auditLine = auditPath
     ? '\n  ' + ui.muted('audit · ' + compactPath(auditPath, Math.max(1, width - 8)))
     : '';
   return '\n' + ui.accent('◆ Neon') + '  ' + ui.muted(model + (effort ? ' · effort: ' + effort : '')) +
     (autoApprove ? '  ' + ui.attention('auto-approve') : '') +
-    '\n  ' + path + auditLine + '\n  ' + ui.muted('Enter to send (prompt stays active) · Ctrl-C to cancel · /help for commands');
+    '\n  ' + path + telegramLine + auditLine + '\n  ' + ui.muted('Enter to send (prompt stays active) · Ctrl-C to cancel · /help for commands');
 }
 
 export function helpText(output) {
   const style = terminal(output);
   const commands = [
+    ['/status', 'Show session, context, token usage/cost, queue & audit status'],
     ['/effort [level]', 'Set thinking effort (default, minimal, low, medium, high)'],
     ['/auto [on|off]', 'Toggle auto-approval for shell commands'],
     ['/queue [clear]', 'Show or clear queued instructions'],

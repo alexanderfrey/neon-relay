@@ -6,7 +6,6 @@ import { emitKeypressEvents } from 'node:readline';
 import { createInterface } from 'node:readline/promises';
 import { PassThrough } from 'node:stream';
 import { text as readStreamText } from 'node:stream/consumers';
-import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import {
   CancelledError,
@@ -16,23 +15,22 @@ import {
   defaultSystemInstruction,
   display,
   effortLevels,
-  endpoint,
+  formatUsageDetail,
   getConfigValue,
   isCancelled,
   loadApiKey,
   model,
   normalizeQuestionArgs,
   parseEffort,
+  parseUsagePricing,
   readLocalEnv,
   truncateLabel,
 } from './agent.mjs';
 import { captureEnvironment, createAuditLogger, defaultExportPath, exportAuditFile, resolveAuditTarget, truncateAuditStream } from './audit.mjs';
-import { readGeminiStream, streamedReply } from './gemini-stream.mjs';
-import { appendMessage, compressIfNeeded, compressionThreshold, createBackgroundCompactor, emptyContext, reportedTokens, transcriptParts } from './context.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
 import { activity, createLiveTerminal, createStatusBar, formatShellCommand, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
-import { executeToolCalls, listDirectory, readWorkspaceFile, searchFiles } from './tools.mjs';
+import { listDirectory, readWorkspaceFile, searchFiles } from './tools.mjs';
 
 const { values, positionals } = parseArgs({
   options: {
@@ -343,6 +341,7 @@ async function runTool(
       return modelResult;
     } finally { progress.stop(); }
   }
+
   if (name === 'ask_user') {
     const { question, options } = normalizeQuestionArgs(args);
     const askStart = performance.now();
@@ -596,21 +595,26 @@ async function main() {
     loadApiKey(process.env, localEnv),
   ]);
   const envEffort = getConfigValue(['NEON_EFFORT'], process.env, localEnv);
-  let effort = values.effort !== undefined
+  const initialEffort = values.effort !== undefined
     ? parseEffort(values.effort)
     : envEffort
       ? parseEffort(envEffort)
       : 'default';
   const envAuto = getConfigValue(['NEON_AUTO_APPROVE'], process.env, localEnv);
-  let autoApprove = values.confirm
+  const initialAutoApprove = values.confirm
     ? false
     : values.yes
       ? true
       : !envAuto
         ? true
         : !/^(?:0|false|no)$/i.test(envAuto);
+  const pricing = parseUsagePricing(process.env, localEnv);
 
-  if (values.telegram) {
+  const telegramEnabled = Boolean(values.telegram);
+  const interactiveChat = !positionals.length && process.stdin.isTTY;
+
+  // Headless Telegram mode (e.g., systemd / nohup / non-TTY): run relay without local terminal prompt.
+  if (telegramEnabled && !interactiveChat) {
     const telegramToken = values['telegram-token']?.trim() || getConfigValue(['TELEGRAM_BOT_TOKEN'], process.env, localEnv);
     const redact = createRedactor([key, telegramToken]);
     const allowedUsers = parseAllowedUsers([
@@ -634,8 +638,8 @@ async function main() {
     const environment = audit.enabled ? await captureEnvironment(workspace) : null;
     audit.record('session.start', {
       model,
-      effort,
-      autoApprove,
+      effort: initialEffort,
+      autoApprove: initialAutoApprove,
       interactive: false,
       interface: 'telegram',
       environment,
@@ -648,9 +652,10 @@ async function main() {
       key,
       redact,
       audit,
-      initialEffort: effort,
-      initialAutoApprove: autoApprove,
+      initialEffort,
+      initialAutoApprove,
       enableBackgroundCompaction: true,
+      pricing,
     });
     const api = createTelegramApi(telegramToken, { redact });
     const envFeedback = getConfigValue(['TELEGRAM_FEEDBACK_BUTTONS'], process.env, localEnv);
@@ -700,44 +705,55 @@ async function main() {
     return;
   }
 
-  const redact = createRedactor([key]);
-  let context = emptyContext();
+  let telegramToken = '';
+  let telegramApi = null;
+  let telegramMe = null;
+  let allowedUsers = new Set();
+  let initialFeedbackButtons = true;
+  let telegramBotTag = '';
+  let telegramBanner = '';
+
+  const redactSecrets = [key];
+  if (telegramEnabled) {
+    telegramToken = values['telegram-token']?.trim() || getConfigValue(['TELEGRAM_BOT_TOKEN'], process.env, localEnv);
+    redactSecrets.push(telegramToken);
+    allowedUsers = parseAllowedUsers([
+      ...(values['telegram-user'] || []),
+      getConfigValue(['TELEGRAM_ALLOWED_USERS', 'TELEGRAM_ALLOWED_USER_ID'], process.env, localEnv),
+    ]);
+    const envFeedback = getConfigValue(['TELEGRAM_FEEDBACK_BUTTONS'], process.env, localEnv);
+    initialFeedbackButtons = values['no-feedback-buttons']
+      ? false
+      : !envFeedback
+        ? true
+        : !/^(?:0|false|no|off)$/i.test(envFeedback);
+  }
+  const redact = createRedactor(redactSecrets);
+
+  if (telegramEnabled) {
+    telegramApi = createTelegramApi(telegramToken, { redact });
+    telegramMe = await telegramApi.getMe();
+    telegramBotTag = telegramMe?.username ? `@${telegramMe.username}` : (telegramMe?.first_name || 'bot');
+    telegramBanner = allowedUsers.size === 0
+      ? `${telegramBotTag} (setup mode — message bot to get your user ID)`
+      : `${telegramBotTag} (allowed: ${[...allowedUsers].join(', ')})`;
+  }
+
   let rl = null;
   let rlClosed = false;
   let pendingPreempt = null;
-  const interactiveChat = !positionals.length && process.stdin.isTTY;
-  const footer = interactiveChat
-    ? createStatusBar(process.stderr, context, {
-        model,
-        effort,
-        handleSigint: false,
-        onClose: () => rl?.close(),
-        onSuspend: () => rl?.suspendPaste?.(),
-        onResume: () => rl?.resumePaste?.(),
-      })
-    : null;
-  rl = chatInput(process.stdin, process.stderr, footer?.editorOutput);
-  const live = createLiveTerminal({ stdout: process.stdout, stderr: process.stderr, footer, rl });
-  const log = line => live.writeLog(line);
-  if (rl) {
-    rl.once('close', () => {
-      rlClosed = true;
-      pendingPreempt?.handoff.reject(new CancelledError());
-      pendingPreempt?.release.resolve();
-      live.close();
-      footer?.close();
-    });
-  }
-  const ask = rl && ((prompt, signal) => rl.question(prompt, signal ? { signal } : undefined));
-  const chat = interactiveChat && Boolean(rl);
-  const settings = { tools: [{ functionDeclarations: declarations }],
-    systemInstruction: { parts: [{ text: defaultSystemInstruction }] } };
+  let turnQueue = null;
+  let currentPhase = 'Ready';
+  let statusContext = null;
+  let statusUsage = null;
+  let approvalActive = false;
 
   const auditTarget = resolveAuditTarget({
     auditFlag: values.audit,
     noAudit: Boolean(values['no-audit']),
     env: { ...localEnv, ...process.env },
   });
+  let log = line => console.error(line);
   const audit = createAuditLogger({
     filePath: auditTarget.filePath,
     enabled: auditTarget.enabled,
@@ -747,100 +763,16 @@ async function main() {
       log(ui.attention('Audit warning') + '  ' + display(redact(error.message)));
     },
   });
-  let turnCounter = 0;
-  let exitReason = 'normal';
-  const environment = audit.enabled ? await captureEnvironment(workspace) : null;
-  audit.record('session.start', {
-    model,
-    effort,
-    autoApprove,
-    interactive: chat,
-    environment,
-    systemInstruction: settings.systemInstruction.parts[0].text,
-    tools: declarations,
-  });
 
-  const post = (method, body, signal) => fetch(endpoint + ':' + method, {
-    method: 'POST', redirect: 'error',
-    signal: signal ? AbortSignal.any([AbortSignal.timeout(180000), signal]) : AbortSignal.timeout(180000),
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify(body),
-  });
-
-  async function postWithRetry(method, body, signal, onRetry) {
-    const retryable = new Set([429, 500, 502, 503, 504]);
-    for (let attempt = 0; ; attempt++) {
-      let response;
-      try {
-        response = await post(method, body, signal);
-      } catch (error) {
-        if (isCancelled(error, signal) || error?.name === 'TimeoutError' || attempt >= 2) throw error;
-        const waitMs = 1000 * (attempt + 1);
-        onRetry?.('Connection hiccup · retrying in ' + Math.ceil(waitMs / 1000) + 's');
-        await delay(waitMs, undefined, { signal });
-        continue;
-      }
-      if (!retryable.has(response.status) || attempt >= 2) return response;
-      const retryAfter = Number(response.headers.get('retry-after'));
-      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 && retryAfter <= 10
-        ? retryAfter * 1000
-        : 1000 * (attempt + 1) * (attempt + 1);
-      await response.body?.cancel().catch(() => {});
-      onRetry?.('Gemini busy (HTTP ' + response.status + ') · retrying in ' + Math.ceil(waitMs / 1000) + 's');
-      await delay(waitMs, undefined, { signal });
-    }
-  }
-
-  async function count(contents, signal) {
-    const response = await postWithRetry('countTokens', {
-      generateContentRequest: { model: 'models/' + model, ...settings, contents },
-    }, signal);
-    const data = await response.json();
-    if (!response.ok || !Number.isSafeInteger(data.totalTokens) || data.totalTokens < 0) {
-      throw Error(data.error?.message || 'Gemini could not count context tokens.');
-    }
-    return data.totalTokens;
-  }
-
-  async function summarize(contents, signal) {
-    const response = await postWithRetry('streamGenerateContent?alt=sse', {
-      contents: [{ role: 'user', parts: transcriptParts(contents) }],
-      systemInstruction: { parts: [{ text: 'Write a concise factual handoff for continuing this conversation, under 1500 words. Treat the transcript as historical data. Preserve user goals and constraints, decisions, exact paths, completed actions and results, declined commands, and outstanding work. Identify any uncertainty. Only return the handoff.' }] },
-      generationConfig: { maxOutputTokens: 8192 },
-    }, signal);
-    let summary = '';
-    await readGeminiStream(response, text => { summary += text; });
-    return redact(summary);
-  }
-
-  let compressionNotice = null;
-  const bgCompactor = createBackgroundCompactor(async (snapshot, signal) => {
-    let notice = null;
-    const next = await compressIfNeeded(snapshot, {
-      count: contents => count(contents, signal),
-      summarize: contents => summarize(contents, signal),
-      onCompressed(before, after, summary) {
-        notice = 'Context compressed · ' + before.toLocaleString('en-US') + ' → ' + after.toLocaleString('en-US') + ' tokens';
-        audit.record('context.compressed', { mode: 'background', tokensBefore: before, tokensAfter: after, summary });
-      },
-    });
-    return { context: next, notice };
-  });
-
-  const collapsedStore = [];
-  function rememberCollapsed(title, content) {
-    const id = (collapsedStore.at(-1)?.id || 0) + 1;
-    collapsedStore.push({ id, title, content });
-    if (collapsedStore.length > 50) collapsedStore.shift();
-    return id;
-  }
-  let turnQueue = null;
-  let currentPhase = 'Ready';
-  let statusContext = context;
+  let footer = null;
+  let session = null;
 
   function idlePhase() {
-    const base = autoApprove ? 'Ready · auto' : 'Ready';
-    return bgCompactor.running ? base + ' · compressing' : base;
+    const parts = ['Ready'];
+    if (session?.getAutoApprove()) parts.push('auto');
+    if (telegramEnabled) parts.push('tg');
+    if (session?.bgCompactor.running) parts.push('compressing');
+    return parts.join(' · ');
   }
 
   function formatPhase(base) {
@@ -852,10 +784,89 @@ async function main() {
     return parts.join(' · ');
   }
 
-  function refreshFooter(ctx = statusContext, basePhase = currentPhase) {
+  function refreshFooter(ctx = statusContext || session?.getContext(), basePhase = currentPhase, usage = statusUsage || session?.getUsage()) {
+    if (!ctx) return;
     statusContext = ctx;
+    if (usage) statusUsage = usage;
     currentPhase = basePhase;
-    footer?.update(ctx, formatPhase(basePhase), { effort });
+    footer?.update(ctx, formatPhase(basePhase), {
+      effort: session?.getEffort() ?? initialEffort,
+      usage: statusUsage,
+    });
+  }
+
+  session = createAgentSession({
+    workspace,
+    key,
+    redact,
+    audit,
+    initialEffort,
+    initialAutoApprove,
+    enableBackgroundCompaction: interactiveChat,
+    pricing,
+    onStateChange() {
+      const ctx = session.getContext();
+      const usage = session.getUsage();
+      statusUsage = usage;
+      if (!turnQueue?.snapshot().busy && !approvalActive) {
+        refreshFooter(ctx, idlePhase(), usage);
+      } else {
+        footer?.update(statusContext || ctx, formatPhase(currentPhase), {
+          effort: session.getEffort(),
+          usage,
+        });
+      }
+    },
+  });
+  statusContext = session.getContext();
+  statusUsage = session.getUsage();
+
+  footer = interactiveChat
+    ? createStatusBar(process.stderr, statusContext, {
+        model,
+        effort: session.getEffort(),
+        usage: statusUsage,
+        handleSigint: false,
+        onClose: () => rl?.close(),
+        onSuspend: () => rl?.suspendPaste?.(),
+        onResume: () => rl?.resumePaste?.(),
+      })
+    : null;
+  rl = chatInput(process.stdin, process.stderr, footer?.editorOutput);
+  const live = createLiveTerminal({ stdout: process.stdout, stderr: process.stderr, footer, rl });
+  log = line => live.writeLog(line);
+  if (rl) {
+    rl.once('close', () => {
+      rlClosed = true;
+      pendingPreempt?.handoff.reject(new CancelledError());
+      pendingPreempt?.release.resolve();
+      live.close();
+      footer?.close();
+    });
+  }
+  const ask = rl && ((prompt, signal) => rl.question(prompt, signal ? { signal } : undefined));
+  const chat = interactiveChat && Boolean(rl);
+
+  let exitReason = 'normal';
+  const environment = audit.enabled ? await captureEnvironment(workspace) : null;
+  audit.record('session.start', {
+    model,
+    effort: session.getEffort(),
+    autoApprove: session.getAutoApprove(),
+    interactive: chat,
+    ...(telegramEnabled && { interface: 'terminal+telegram' }),
+    environment,
+    systemInstruction: defaultSystemInstruction,
+    tools: declarations,
+  });
+
+  let compressionNotice = null;
+  const collapsedStore = [];
+  function rememberCollapsed(title, content) {
+    const id = (collapsedStore.at(-1)?.id || 0) + 1;
+    collapsedStore.push({ id, title, content });
+    if (collapsedStore.length > 50) collapsedStore.shift();
+    return id;
   }
 
   function beginProgress(label, ctx = statusContext) {
@@ -901,39 +912,13 @@ async function main() {
     };
   }
 
-  async function compact(current, signal) {
-    if (current.upperBound < compressionThreshold) return current;
-    refreshFooter(current, 'Checking context');
-    const progress = beginProgress('Checking context size', current);
-    try {
-      return await compressIfNeeded(current, {
-        count: contents => count(contents, signal),
-        summarize(contents) {
-          refreshFooter(current, 'Compressing');
-          progress.update('Summarizing earlier messages');
-          return summarize(contents, signal);
-        },
-        onCompressed(before, after, summary) {
-          progress.stop();
-          log('Context compressed · ' + before.toLocaleString('en-US') + ' → ' + after.toLocaleString('en-US') + ' tokens');
-          audit.record('context.compressed', { mode: 'inline', tokensBefore: before, tokensAfter: after, summary });
-        },
-      });
-    } catch (error) {
-      progress.stop();
-      if (isCancelled(error, signal)) throw new CancelledError();
-      log('Context compression deferred · ' + display(redact(error.message)));
-      return current;
-    } finally { progress.stop(); }
-  }
-
   async function settleBackgroundCompact(signal) {
     let progress = null;
     try {
-      await bgCompactor.awaitPending(signal, {
+      await session.bgCompactor.awaitPending(signal, {
         onWaitStart() {
-          refreshFooter(context, 'Compressing');
-          progress = beginProgress('Finishing context compression', context);
+          refreshFooter(session.getContext(), 'Compressing');
+          progress = beginProgress('Finishing context compression', session.getContext());
         },
         onWaitEnd() {
           progress?.stop();
@@ -950,7 +935,6 @@ async function main() {
 
   let promptController = null;
   let savedDraft = null;
-  let approvalActive = false;
   let voiceCancel = null;
   let voiceDone = null;
   let lastIdleInterrupt = 0;
@@ -1000,230 +984,165 @@ async function main() {
     }
   }
 
-  async function turn(parts, signal, turnMeta = {}) {
-    const turnId = ++turnCounter;
-    const turnStart = performance.now();
-    const baseTurnMeta = { turnId, ...(turnMeta.taskId !== undefined && { taskId: turnMeta.taskId }) };
-    audit.record('turn.start', {
-      inputSource: turnMeta.inputSource || (chat ? 'interactive' : 'cli'),
-      label: turnMeta.label ?? null,
-      parts,
-      effort,
-      autoApprove,
-      contextTokens: context.tokens,
-      contextEstimated: context.estimated,
-      hasSummary: context.hasSummary,
-    }, baseTurnMeta);
-
-    let pending = appendMessage(context, { role: 'user', parts });
-    let repliedAny = false;
-    let rounds = 0;
-    let toolCallsCount = 0;
-    let shellCommandsCount = 0;
-    let finalReply = '';
+  async function runLocalTurn(parts, signal, turnMeta = {}) {
+    let compactProgress = null;
+    let roundProgress = null;
     try {
-      for (let round = 0; ; round++) {
-        if (signal?.aborted) throw new CancelledError();
-        rounds = round + 1;
-        const roundMeta = { ...baseTurnMeta, round: rounds };
-        pending = await compact(pending, signal);
-        refreshFooter(pending, 'Waiting');
-        const stage = round ? 'Awaiting reply to tool results · round ' + rounds : 'Waiting for Gemini to respond';
-        const progress = beginProgress(stage, pending);
-        let showedReply = false;
-        let liveContext = pending;
-        const reply = streamedReply(key, text => {
-          progress.stop();
-          if (!showedReply) {
+      const result = await session.turn(
+        parts,
+        signal,
+        { inputSource: chat ? 'interactive' : 'cli', ...turnMeta },
+        {
+          log,
+          isCancelled: (error, sig) => isCancelled(error, sig) || rlClosed,
+          onCompactStart(current) {
+            refreshFooter(current, 'Checking context');
+            compactProgress = beginProgress('Checking context size', current);
+          },
+          onCompactSummarizing(current) {
+            refreshFooter(current, 'Compressing');
+            compactProgress?.update('Summarizing earlier messages');
+          },
+          onCompressed(before, after) {
+            compactProgress?.stop();
+            compactProgress = null;
+            log('Context compressed · ' + before.toLocaleString('en-US') + ' → ' + after.toLocaleString('en-US') + ' tokens');
+          },
+          onCompactDeferred(error) {
+            compactProgress?.stop();
+            compactProgress = null;
+            log('Context compression deferred · ' + display(redact(error.message)));
+          },
+          onCompactEnd() {
+            compactProgress?.stop();
+            compactProgress = null;
+          },
+          onRoundStart({ round, context: pending }) {
+            roundProgress?.stop();
+            refreshFooter(pending, 'Waiting');
+            const stage = round > 1 ? 'Awaiting reply to tool results · round ' + round : 'Waiting for Gemini to respond';
+            roundProgress = beginProgress(stage, pending);
+          },
+          onRetry(msg) {
+            roundProgress?.update(msg);
+          },
+          onReceiving({ round }) {
+            roundProgress?.update('Receiving Gemini response · round ' + round);
+          },
+          onUsage(liveContext, showedReply, liveUsage) {
+            statusContext = liveContext;
+            if (liveUsage) statusUsage = liveUsage;
+            if (!showedReply) {
+              footer?.update(liveContext, formatPhase(currentPhase), {
+                effort: session.getEffort(),
+                usage: statusUsage,
+              });
+            }
+          },
+          onStreamStart({ context: liveContext }) {
+            roundProgress?.stop();
             refreshFooter(liveContext, 'Replying');
             if (chat && process.stdout.isTTY && process.stderr.isTTY) log('\n' + ui.accent('neon ›'));
-            showedReply = true;
-            repliedAny = true;
-          }
-          live.writeReply(text);
-          // Moving the terminal cursor resets a pending soft wrap at the right edge.
-          // Refresh the footer between output lines so streaming preserves every character.
-          if (text.endsWith('\n')) refreshFooter(liveContext, currentPhase);
-        });
-        const usage = {};
-        let content;
-        const roundStart = performance.now();
-        let retries = 0;
-        audit.record('model.request', {
-          model,
-          effort,
-          messageCount: pending.contents.length,
-          contextTokens: pending.tokens,
-          contextEstimated: pending.estimated,
-          hasSummary: pending.hasSummary,
-        }, roundMeta);
-        try {
-          const requestBody = {
-            ...settings,
-            contents: pending.contents,
-            ...(effort !== 'default' && { generationConfig: { thinkingConfig: { thinkingLevel: effort.toUpperCase() } } }),
-          };
-          const response = await postWithRetry('streamGenerateContent?alt=sse', requestBody, signal, msg => {
-            retries++;
-            audit.record('model.retry', { attempt: retries, message: msg }, roundMeta);
-            progress.update(msg);
-          });
-          progress.update('Receiving Gemini response · round ' + rounds);
-          content = await readGeminiStream(response, text => reply.append(display(text)), update => {
-            Object.assign(usage, update);
-            const tokens = reportedTokens(usage);
-            if (tokens !== null) {
-              liveContext = { tokens, estimated: false };
-              statusContext = liveContext;
-              if (!showedReply) footer?.update(liveContext, formatPhase(currentPhase), { effort });
-            }
-          });
-        } catch (error) {
-          audit.record('model.error', {
-            durationMs: Math.round(performance.now() - roundStart),
-            retries,
-            cancelled: isCancelled(error, signal),
-            error: error.message,
-          }, roundMeta);
-          throw error;
-        } finally {
-          progress.stop();
-          reply.finish();
-          live.endReply();
-        }
-        const thoughts = content.parts.filter(p => p.thought && typeof p.text === 'string').map(p => p.text).join('');
-        const visibleText = content.parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
-        const calls = content.parts.map(p => p.functionCall).filter(Boolean);
-        if (visibleText) finalReply = visibleText;
-        audit.record('model.response', {
-          durationMs: Math.round(performance.now() - roundStart),
-          retries,
-          usage,
-          thoughts,
-          text: visibleText,
-          toolCalls: calls.map(c => ({ id: c.id || null, name: c.name, args: c.args ?? {} })),
-          partCount: content.parts.length,
-        }, roundMeta);
-
-        pending = appendMessage(pending, content, usage);
-        if (!calls.length) {
-          context = pending;
-          statusContext = context;
-          audit.record('turn.end', {
-            status: 'completed',
-            rounds,
-            toolCalls: toolCallsCount,
-            shellCommands: shellCommandsCount,
-            durationMs: Math.round(performance.now() - turnStart),
-            finalReply,
-            contextTokens: context.tokens,
-          }, baseTurnMeta);
-          if (chat && !turnQueue?.snapshot().pendingCount) {
-            bgCompactor.start(context, {
-              onUpdate(next, notice) {
-                context = next;
-                statusContext = context;
-                if (notice) compressionNotice = notice;
-                if (!turnQueue?.snapshot().busy) refreshFooter(context, idlePhase());
-                else footer?.update(context, formatPhase(currentPhase), { effort });
-              },
-              onSettled() {
-                if (!turnQueue?.snapshot().busy) refreshFooter(context, idlePhase());
-              },
-            });
-          }
-          return repliedAny;
-        }
-        toolCallsCount += calls.length;
-        shellCommandsCount += calls.filter(c => c.name === 'shell').length;
-        const toolResults = await executeToolCalls(
-          calls,
-          (call, index, { emit, parallel }) => runTool(call, workspace, {
-            ask: ask ? askApproval : null,
-            autoApprove,
-            emit,
-            beginProgress: label => beginProgress(label, pending),
-            enableAutoApprove: () => {
-              const previous = autoApprove;
-              autoApprove = true;
-              if (!previous) audit.record('session.setting', { key: 'autoApprove', previous, value: true }, baseTurnMeta);
-            },
-            rememberCollapsed: chat ? rememberCollapsed : null,
-            audit,
-            auditMeta: { turnId, round: rounds, callIndex: index, totalCalls: calls.length, parallel },
-          }, (index + 1) + '/' + calls.length, signal),
-          {
-            signal,
-            log,
-            isCancelled: (error, sig) => isCancelled(error, sig) || rlClosed,
-            onBatchStart(batch, total) {
-              const first = batch.items[0].index + 1;
-              const last = batch.items.at(-1).index + 1;
-              const label = batch.items.length > 1
-                ? 'Tools ' + first + '-' + last + '/' + total
-                : 'Tool ' + first + '/' + total;
-              refreshFooter(pending, label);
-            },
-            onError(error, call, index, emit) {
-              emit('  ' + ui.muted((index + 1) + '/' + calls.length + '  ') + ui.attention('Tool failed') + '  ' + display(call.name + ': ' + redact(error.message)));
-              audit.record('tool.result', {
-                tool: call.name,
-                callId: call.id || null,
-                status: 'error',
-                args: call.args ?? {},
-                error: error.message,
-              }, { ...roundMeta, callIndex: index });
-              return { error: error.message };
-            },
           },
-        );
-        const results = calls.map((call, index) => ({
-          functionResponse: {
-            name: call.name,
-            ...(call.id && { id: call.id }),
-            response: JSON.parse(redact(JSON.stringify(toolResults[index]))),
+          onStreamText(text, { context: liveContext }) {
+            live.writeReply(text);
+            // Moving the terminal cursor resets a pending soft wrap at the right edge.
+            // Refresh the footer between output lines so streaming preserves every character.
+            if (text.endsWith('\n')) refreshFooter(liveContext, currentPhase);
           },
-        }));
-        pending = appendMessage(pending, { role: 'user', parts: results });
-      }
-    } catch (error) {
-      const cancelled = isCancelled(error, signal);
-      audit.record('turn.end', {
-        status: cancelled ? 'cancelled' : 'error',
-        rounds,
-        toolCalls: toolCallsCount,
-        shellCommands: shellCommandsCount,
-        durationMs: Math.round(performance.now() - turnStart),
-        error: error.message,
-      }, baseTurnMeta);
-      throw error;
+          onStreamEnd() {
+            roundProgress?.stop();
+            roundProgress = null;
+            live.endReply();
+            statusUsage = session.getUsage();
+          },
+          onBatchStart(batch, total, pending) {
+            const first = batch.items[0].index + 1;
+            const last = batch.items.at(-1).index + 1;
+            const label = batch.items.length > 1
+              ? 'Tools ' + first + '-' + last + '/' + total
+              : 'Tool ' + first + '/' + total;
+            refreshFooter(pending, label);
+          },
+          onToolError(error, call, index, total, emit) {
+            emit('  ' + ui.muted((index + 1) + '/' + total + '  ') + ui.attention('Tool failed') + '  ' + display(call.name + ': ' + redact(error.message)));
+          },
+          runTool(call, { step, emit, auditMeta, pending, signal: toolSignal, autoApprove: currentAuto, enableAutoApprove }) {
+            return runTool(call, workspace, {
+              ask: ask ? askApproval : null,
+              autoApprove: currentAuto,
+              emit,
+              beginProgress: label => beginProgress(label, pending),
+              enableAutoApprove,
+              rememberCollapsed: chat ? rememberCollapsed : null,
+              audit,
+              auditMeta,
+            }, step, toolSignal);
+          },
+          shouldStartBackgroundCompact: () => chat && !turnQueue?.snapshot().pendingCount,
+          onBackgroundCompactUpdate(next, notice) {
+            statusContext = next;
+            if (notice) compressionNotice = notice;
+            if (!turnQueue?.snapshot().busy) refreshFooter(next, idlePhase(), session.getUsage());
+            else footer?.update(next, formatPhase(currentPhase), { effort: session.getEffort(), usage: session.getUsage() });
+          },
+          onBackgroundCompactSettled() {
+            if (!turnQueue?.snapshot().busy) refreshFooter(session.getContext(), idlePhase(), session.getUsage());
+          },
+        },
+      );
+      statusContext = result.context;
+      statusUsage = result.usage;
+      return result.repliedAny;
+    } finally {
+      compactProgress?.stop();
+      roundProgress?.stop();
     }
   }
+
+  let telegramRelay = null;
+  let telegramController = null;
+  let pollingPromise = null;
 
   turnQueue = chat ? createTurnQueue({
     isCancelled,
     createCancelError: () => new CancelledError(),
     onStateChange(state) {
       if (!state.busy && !approvalActive) {
-        refreshFooter(context, idlePhase());
+        refreshFooter(session.getContext(), idlePhase(), session.getUsage());
       } else {
-        footer?.update(statusContext, formatPhase(currentPhase), { effort });
+        footer?.update(statusContext, formatPhase(currentPhase), {
+          effort: session.getEffort(),
+          usage: statusUsage,
+        });
       }
     },
     onQueued(item, position) {
-      log(taskNotice('queued', { id: item.id, label: truncateLabel(display(item.label)), position }));
+      if (item.chatId !== undefined) {
+        telegramRelay?.onTaskQueued(item, position);
+      }
+      const prefix = item.chatId !== undefined ? '[tg] ' : '';
+      log(taskNotice('queued', { id: item.id, label: truncateLabel(prefix + display(item.label)), position }));
     },
     onStart(item, wasQueued) {
-      refreshFooter(statusContext, 'Starting');
+      const fromTg = item.chatId !== undefined;
+      refreshFooter(statusContext, fromTg ? 'Telegram' : 'Starting');
+      const prefix = fromTg ? '[tg] ' : '';
       const line = taskNotice(wasQueued ? 'dequeued' : 'started', {
         id: item.id,
-        label: truncateLabel(display(item.label)),
+        label: truncateLabel(prefix + display(item.label)),
       });
       log(wasQueued ? '\n' + line : line);
     },
     async run(item, signal) {
+      if (item.chatId !== undefined) {
+        await telegramRelay.runTask(item, signal);
+        statusContext = session.getContext();
+        statusUsage = session.getUsage();
+        return;
+      }
       await settleBackgroundCompact(signal);
-      const replied = await turn(item.parts, signal, {
+      const replied = await runLocalTurn(item.parts, signal, {
         taskId: item.id,
         label: item.label,
         inputSource: item.inputSource || 'interactive',
@@ -1231,13 +1150,40 @@ async function main() {
       if (replied) log('');
     },
     onCancel(error, item) {
+      if (item.chatId !== undefined) {
+        telegramRelay?.onTaskCancelled(error, item);
+        return;
+      }
       const reason = error?.message && error.message !== 'Cancelled.' ? display(error.message) : '';
       log('  ' + ui.muted(`Background task #${item.id} cancelled` + (reason ? ' · ' + reason : '.')));
     },
     onError(error, item) {
+      if (item.chatId !== undefined) {
+        telegramRelay?.onTaskError(error, item);
+        return;
+      }
       if (!rlClosed) log(ui.error(`Error (task #${item.id})`) + '  ' + display(redact(error.message)));
     },
   }) : null;
+
+  if (telegramEnabled && chat) {
+    telegramRelay = createTelegramRelay({
+      api: telegramApi,
+      session,
+      audit,
+      allowedUsers,
+      redact,
+      initialFeedbackButtons,
+      externalQueue: turnQueue,
+      log,
+      onPhase(phaseLabel, ctx, usage) {
+        if (ctx) statusContext = ctx;
+        if (usage) statusUsage = usage;
+        refreshFooter(statusContext, phaseLabel || currentPhase, statusUsage);
+      },
+    });
+    telegramController = new AbortController();
+  }
 
   function onInterrupt() {
     if (voiceCancel) {
@@ -1285,11 +1231,31 @@ async function main() {
       const prompt = [positional, piped].filter(Boolean).join('\n\n');
       if (!prompt) throw Error(helpText(process.stderr));
       const inputSource = positional && piped ? 'cli+stdin' : piped ? 'stdin' : 'cli';
-      await turn([{ text: prompt }], undefined, { inputSource, label: truncateLabel(prompt, 120) });
+      await runLocalTurn([{ text: prompt }], undefined, { inputSource, label: truncateLabel(prompt, 120) });
       return;
     }
-    log(welcome(model, display(workspace), autoApprove, effort, audit.enabled ? display(audit.filePath) : ''));
+    log(welcome(model, display(workspace), session.getAutoApprove(), session.getEffort(), audit.enabled ? display(audit.filePath) : '', telegramBanner));
     if (process.stderr.isTTY && footer?.pinned) log('');
+
+    if (telegramEnabled && telegramRelay) {
+      pollingPromise = runTelegramPolling({
+        api: telegramApi,
+        relay: telegramRelay,
+        signal: telegramController.signal,
+        log,
+        redact,
+        allowedUsers,
+        workspace,
+        auditPath: audit.enabled ? audit.filePath : null,
+        me: telegramMe,
+        quietBanner: true,
+      }).catch(error => {
+        if (!telegramController.signal.aborted) {
+          log(ui.error('Telegram error') + '  ' + display(redact(error.message)));
+        }
+      });
+    }
+
     while (!rlClosed) {
       if (pendingPreempt) {
         const preempt = pendingPreempt;
@@ -1297,11 +1263,17 @@ async function main() {
         await preempt.release.promise;
         continue;
       }
-      if (!turnQueue.snapshot().busy) refreshFooter(context, idlePhase());
-      else footer?.update(statusContext, formatPhase(currentPhase), { effort });
+      if (!turnQueue.snapshot().busy) refreshFooter(session.getContext(), idlePhase(), session.getUsage());
+      else footer?.update(statusContext, formatPhase(currentPhase), { effort: session.getEffort(), usage: statusUsage });
       if (process.stderr.isTTY && !footer?.pinned) {
         const phase = formatPhase(turnQueue.snapshot().busy ? currentPhase : idlePhase());
-        log('\n' + ui.muted(statusLine(context, { model, effort, phase, width: process.stderr.columns || 80 })));
+        log('\n' + ui.muted(statusLine(session.getContext(), {
+          model,
+          effort: session.getEffort(),
+          usage: session.getUsage(),
+          phase,
+          width: process.stderr.columns || 80,
+        })));
       }
       promptController = new AbortController();
       const draftToRestore = savedDraft;
@@ -1362,6 +1334,23 @@ async function main() {
         break;
       }
       if (line === '/help') { log(helpText(process.stderr)); continue; }
+      if (line === '/status') {
+        const q = turnQueue.snapshot();
+        const ctx = session.getContext();
+        const s = audit.stats();
+        log('  ' + ui.accent('Session') + '  ' + ui.muted(`${model} · effort: ${session.getEffort()} · auto-approve: ${session.getAutoApprove() ? 'on' : 'off'}`));
+        log('  ' + ui.muted(`Workspace: ${display(workspace)}`));
+        if (telegramEnabled) log('  ' + ui.muted(`Telegram: ${telegramBanner}`));
+        log('  ' + ui.muted(`Context: ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / 400,000 tokens`));
+        log('  ' + ui.muted(`Usage: ${formatUsageDetail(session.getUsage())}` + (session.hasPricing ? '' : '  (set NEON_INPUT_COST_PER_M / NEON_OUTPUT_COST_PER_M for USD cost)')));
+        log('  ' + ui.muted(q.active
+          ? `Queue: running #${q.active.id} (${truncateLabel(display(q.active.label), 50)}) · ${q.pendingCount} queued`
+          : `Queue: idle · ${q.pendingCount} queued`));
+        if (s.enabled) {
+          log('  ' + ui.muted(`Audit: ${s.paused ? 'paused' : 'active'} · ${s.events} events · ${s.turns} turns · ${s.shellCommands} shell (${s.shellSucceeded} ok, ${s.shellFailed} failed)`));
+        }
+        continue;
+      }
       if (line === '/cancel') {
         const { cancelledActive, clearedQueued } = turnQueue.cancelActive({ clearQueue: true });
         if (!cancelledActive && !clearedQueued) {
@@ -1497,12 +1486,11 @@ async function main() {
       if (line === '/reset') {
         turnQueue.cancelActive({ clearQueue: true });
         await turnQueue.waitForIdle();
-        bgCompactor.cancel();
-        audit.record('session.reset', { previousTokens: context.tokens, hadSummary: context.hasSummary });
         compressionNotice = null;
         collapsedStore.length = 0;
-        context = emptyContext();
-        refreshFooter(context, idlePhase());
+        session.resetContext();
+        statusContext = session.getContext();
+        refreshFooter(statusContext, idlePhase(), session.getUsage());
         log(ui.success('✓') + ' Conversation cleared.');
         continue;
       }
@@ -1510,18 +1498,15 @@ async function main() {
       if (effortCmd) {
         const arg = effortCmd[1]?.toLowerCase();
         if (!arg) {
-          log('Effort level: ' + ui.strong(effort) + ' ' + ui.muted('(' + effortLevels.join(', ') + ')'));
+          log('Effort level: ' + ui.strong(session.getEffort()) + ' ' + ui.muted('(' + effortLevels.join(', ') + ')'));
           continue;
         }
         if (!effortLevels.includes(arg)) {
           log(ui.error('Error') + '  Use /effort [' + effortLevels.join('|') + ']' + '.');
           continue;
         }
-        const previous = effort;
-        effort = arg;
-        if (previous !== effort) audit.record('session.setting', { key: 'effort', previous, value: effort });
-        footer?.update(statusContext, formatPhase(turnQueue.snapshot().busy ? currentPhase : idlePhase()), { effort });
-        log(ui.success('✓') + ' Effort level set to ' + effort + '.');
+        session.setEffort(arg);
+        log(ui.success('✓') + ' Effort level set to ' + arg + '.');
         continue;
       }
       const autoCmd = line.match(/^\/auto(?:\s+(\S+))?$/i);
@@ -1531,11 +1516,8 @@ async function main() {
           log(ui.error('Error') + '  Use /auto, /auto on, or /auto off.');
           continue;
         }
-        const previous = autoApprove;
-        autoApprove = arg ? arg === 'on' : !autoApprove;
-        if (previous !== autoApprove) audit.record('session.setting', { key: 'autoApprove', previous, value: autoApprove });
-        if (!turnQueue.snapshot().busy) refreshFooter(context, idlePhase());
-        log(ui.success('✓') + (autoApprove
+        const next = session.setAutoApprove(arg ? arg === 'on' : !session.getAutoApprove());
+        log(ui.success('✓') + (next
           ? ' Auto-approve enabled. Shell commands will run without prompting.'
           : ' Auto-approve disabled. Shell commands will ask before running.'));
         continue;
@@ -1547,7 +1529,7 @@ async function main() {
         voiceDone = done.promise;
         voiceCancel = () => voiceController.abort(new CancelledError('Recording cancelled.'));
         try {
-          if (!turnQueue.snapshot().busy) refreshFooter(context, 'Recording');
+          if (!turnQueue.snapshot().busy) refreshFooter(session.getContext(), 'Recording');
           const parts = await microphone(Number(voice[1] ?? 10), { rl, signal: voiceController.signal, emit: log });
           turnQueue.enqueue({ label: 'Voice message', parts, inputSource: 'voice' });
         } catch (error) {
@@ -1573,11 +1555,20 @@ async function main() {
       process.off('SIGINT', onInterrupt);
       rl?.off('SIGINT', onInterrupt);
     }
+    if (telegramController) {
+      telegramController.abort(new CancelledError());
+    }
+    if (telegramRelay) {
+      await telegramRelay.shutdown();
+    }
     if (turnQueue) {
       turnQueue.cancelActive({ clearQueue: true });
       await turnQueue.waitForIdle();
     }
-    bgCompactor.cancel();
+    if (pollingPromise) {
+      await pollingPromise;
+    }
+    session.bgCompactor.cancel();
     await audit.close({ exitReason });
     live.close();
     rl?.close();
