@@ -606,6 +606,30 @@ test('formatReviewCard renders compact bordered cards for LGTM and issues with a
   }, { output: out, width: 80, color: false, showApplyHint: true }));
   assert.match(issues, /╭─ ◆ Reviewer  ⚠ Issues found  codex · turns #2-#3 · 4\.2s/);
   assert.match(issues, /Run \/review apply/);
+
+  const autoApplied = stripVTControlCharacters(formatReviewCard({
+    verdict: 'suggestions',
+    turnIds: [4],
+    durationMs: 1200,
+    body: '- Consider caching',
+    autoApplied: true,
+    autoRound: 1,
+    maxAutoRounds: 3,
+  }, { output: out, width: 80, color: false, showApplyHint: true }));
+  assert.match(autoApplied, /↻ Sent to Neon \(auto-review round 1\/3\)/);
+  assert.equal(autoApplied.includes('Run /review apply'), false);
+
+  const capped = stripVTControlCharacters(formatReviewCard({
+    verdict: 'issues',
+    turnIds: [5],
+    durationMs: 1500,
+    body: '- Still failing',
+    autoApplied: false,
+    autoLimitReached: true,
+    autoRound: 3,
+    maxAutoRounds: 3,
+  }, { output: out, width: 80, color: false, showApplyHint: true }));
+  assert.match(capped, /Auto-review limit reached \(3\/3\)\. Run \/review apply to continue\./);
 });
 
 test('createActivityPanel closes box borders cleanly, uses full terminal width, and redraws on resize', async () => {
@@ -717,4 +741,45 @@ test('renderMarkdown scales code block borders and horizontal rules to terminal 
   assert.equal(lines[0].length, 137);
   assert.equal(lines[2].length, 137);
   assert.equal(lines[3].length, 136);
+});
+
+test('status bar renders a coloured reviewer icon when activated and highlights it while actively reviewing', async t => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+
+  const output = Object.assign(new PassThrough(), {
+    isTTY: true,
+    rows: 24,
+    columns: 100,
+    getColorDepth: () => 24,
+  });
+  const footer = createStatusBar(output, { tokens: 500 }, {
+    model: 'gemini-4-neon',
+    effort: 'default',
+    reviewer: '◈ codex',
+    reviewerActive: false,
+  });
+  t.after(() => footer.close());
+  const read = () => output.read()?.toString() || '';
+
+  const initial = read();
+  assert.match(stripVTControlCharacters(initial), /◈ codex/);
+  // Vivid purple truecolor ANSI escape (#C084FC -> 192;132;252) on the icon
+  assert.match(initial, /\x1b\[38;2;192;132;252m◈/);
+
+  // Actively reviewing -> bold purple badge
+  footer.update({ tokens: 500 }, 'Ready · auto', { reviewer: '◈ reviewing…', reviewerActive: true });
+  const active = read();
+  assert.match(stripVTControlCharacters(active), /◈ reviewing…/);
+  assert.match(active, /\x1b\[1m\x1b\[38;2;192;132;252m◈ reviewing…/);
+
+  // Disabled -> badge disappears cleanly
+  footer.update({ tokens: 500 }, 'Ready · auto', { reviewer: '', reviewerActive: false });
+  const off = read();
+  assert.equal(stripVTControlCharacters(off).includes('◈'), false);
 });

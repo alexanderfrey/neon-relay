@@ -56,6 +56,9 @@ const { values, positionals } = parseArgs({
     reviewer: { type: 'string' },
     'reviewer-model': { type: 'string' },
     'review-mode': { type: 'string' },
+    'review-auto-apply': { type: 'boolean' },
+    'no-review-auto-apply': { type: 'boolean' },
+    'review-max-rounds': { type: 'string' },
     'codex-bin': { type: 'string' },
     help: { type: 'boolean', short: 'h' },
   },
@@ -639,6 +642,8 @@ async function main() {
     reviewerFlag: values.reviewer,
     reviewerModelFlag: values['reviewer-model'],
     reviewModeFlag: values['review-mode'],
+    autoApplyFlag: values['no-review-auto-apply'] ? false : values['review-auto-apply'] ? true : undefined,
+    maxAutoRoundsFlag: values['review-max-rounds'],
     codexBinFlag: values['codex-bin'],
     env: process.env,
     localEnv,
@@ -646,7 +651,8 @@ async function main() {
   function formatReviewerSummary(cfg) {
     if (!cfg?.enabled) return '';
     const modeDesc = cfg.mode === 'changes' ? 'auto on file changes' : cfg.mode === 'always' ? 'auto every turn' : 'manual /review';
-    return `${cfg.backend} (${modeDesc})${cfg.model ? ` · ${cfg.model}` : ''}`;
+    const autoDesc = cfg.autoApply ? `auto-apply ≤${cfg.maxAutoRounds}` : 'manual apply';
+    return `${cfg.backend} (${modeDesc} · ${autoDesc})${cfg.model ? ` · ${cfg.model}` : ''}`;
   }
   const reviewerBanner = formatReviewerSummary(reviewerConfig);
 
@@ -725,13 +731,24 @@ async function main() {
         const tag = turnIds.length ? `turn #${turnIds.at(-1)}` : 'session';
         console.error(`[reviewer] Codex examining ${tag} (${trigger})…`);
       },
-      onReviewComplete(review) {
-        console.error(`[reviewer] Codex verdict: ${review.verdict.toUpperCase()} (${(review.durationMs / 1000).toFixed(1)}s)`);
+      async onReviewComplete(review) {
+        const autoTag = review.autoApplied ? ` · auto-handoff ${review.autoRound}/${review.maxAutoRounds}` : '';
+        console.error(`[reviewer] Codex verdict: ${review.verdict.toUpperCase()} (${(review.durationMs / 1000).toFixed(1)}s)${autoTag}`);
         if (review.chatId) {
-          relay?.sendReviewResult(review.chatId, review).catch(err => {
+          await relay?.sendReviewResult(review.chatId, review).catch(err => {
             console.error(`[reviewer] Telegram send error: ${display(redact(err.message))}`);
           });
         }
+      },
+      canAutoApply(review) {
+        return Boolean(review.chatId && relay?.isIdle());
+      },
+      onAutoApply(review, prompt) {
+        return Boolean(relay?.enqueueAutoApply({
+          chatId: review.chatId,
+          label: `Address Codex review (round ${review.autoRound}/${review.maxAutoRounds})`,
+          prompt,
+        }));
       },
       onReviewError(error, { cancelled }) {
         if (!cancelled) console.error(`[reviewer] Error: ${display(redact(error.message))}`);
@@ -831,6 +848,8 @@ async function main() {
   let voiceDone = null;
   let compactCancel = null;
   let singleShotCancel = null;
+  let singleShotSignal = null;
+  let pendingAutoFix = null;
   let lastIdleInterrupt = 0;
 
   function onEscape() {
@@ -852,6 +871,12 @@ async function main() {
     if (approvalActive || turnQueue?.snapshot().busy) {
       lastIdleInterrupt = 0;
       turnQueue.cancelActive({ clearQueue: false });
+      reviewer?.cancel();
+      return;
+    }
+    if (reviewer?.running) {
+      lastIdleInterrupt = 0;
+      reviewer.cancel();
     }
   }
 
@@ -875,11 +900,22 @@ async function main() {
   let session = null;
   let reviewer = null;
 
+  function reviewerStatusMeta() {
+    const enabled = reviewer ? reviewer.enabled : reviewerConfig.enabled;
+    const running = Boolean(reviewer?.running);
+    if (!enabled && !running) {
+      return { reviewer: '', reviewerActive: false };
+    }
+    return {
+      reviewer: running ? '◈ reviewing…' : '◈ codex',
+      reviewerActive: running,
+    };
+  }
+
   function idlePhase() {
     const parts = ['Ready'];
     if (session?.getAutoApprove()) parts.push('auto');
     if (telegramEnabled) parts.push('tg');
-    if (reviewer?.running) parts.push('reviewing');
     if (session?.bgCompactor.running) parts.push('compressing');
     return parts.join(' · ');
   }
@@ -901,6 +937,7 @@ async function main() {
     footer?.update(ctx, formatPhase(basePhase), {
       effort: session?.getEffort() ?? initialEffort,
       usage: statusUsage,
+      ...reviewerStatusMeta(),
     });
   }
 
@@ -939,6 +976,7 @@ async function main() {
         model: activeModel,
         effort: session.getEffort(),
         usage: statusUsage,
+        ...reviewerStatusMeta(),
         contextLimit,
         handleSigint: false,
         onClose: () => rl?.close(),
@@ -1270,7 +1308,7 @@ async function main() {
       statusContext = result.context;
       statusUsage = result.usage;
       if (result.turnSummary) {
-        reviewer?.recordTurn(result.turnSummary, { inputSource: chat ? 'interactive' : 'cli' });
+        reviewer?.recordTurn(result.turnSummary, { inputSource: turnMeta.inputSource || (chat ? 'interactive' : 'cli') });
       }
       return result.repliedAny;
     } catch (error) {
@@ -1296,6 +1334,12 @@ async function main() {
     onStateChange() {
       if (!turnQueue?.snapshot().busy && !approvalActive) {
         refreshFooter(session.getContext(), idlePhase(), session.getUsage());
+      } else {
+        footer?.update(statusContext || session.getContext(), formatPhase(currentPhase), {
+          effort: session.getEffort(),
+          usage: statusUsage || session.getUsage(),
+          ...reviewerStatusMeta(),
+        });
       }
     },
     onReviewStart({ turnIds, trigger, focus }) {
@@ -1310,7 +1354,7 @@ async function main() {
         log(notice);
       }
     },
-    onReviewComplete(review) {
+    async onReviewComplete(review) {
       const card = formatReviewCard(review, {
         output: process.stderr,
         width: process.stderr.columns || 80,
@@ -1323,10 +1367,31 @@ async function main() {
         log('\n' + card + '\n');
       }
       if (review.chatId && telegramRelay) {
-        telegramRelay.sendReviewResult(review.chatId, review).catch(err => {
+        await telegramRelay.sendReviewResult(review.chatId, review).catch(err => {
           log(ui.attention('Reviewer Telegram error') + '  ' + display(redact(err.message)));
         });
       }
+    },
+    canAutoApply() {
+      if (chat) {
+        return !rlClosed && Boolean(turnQueue) && !turnQueue.snapshot().busy && turnQueue.snapshot().pendingCount === 0;
+      }
+      return Boolean(singleShotSignal) && !singleShotSignal.aborted && !pendingAutoFix;
+    },
+    onAutoApply(review, prompt) {
+      if (chat) {
+        if (rlClosed || !turnQueue || turnQueue.snapshot().busy || turnQueue.snapshot().pendingCount > 0) return false;
+        turnQueue.enqueue({
+          ...(review.chatId !== null && review.chatId !== undefined ? { chatId: review.chatId } : {}),
+          label: `Address Codex review (round ${review.autoRound}/${review.maxAutoRounds})`,
+          parts: [{ text: prompt }],
+          inputSource: 'reviewer',
+        });
+        return true;
+      }
+      if (!singleShotSignal || singleShotSignal.aborted) return false;
+      pendingAutoFix = { review, prompt };
+      return true;
     },
     onReviewError(error, { cancelled }) {
       if (live.canLiveRender && !turnQueue?.snapshot().busy && live.hasLiveBlock) {
@@ -1448,9 +1513,10 @@ async function main() {
       promptController.abort('clear');
       return;
     }
-    if (turnQueue.snapshot().busy) {
+    if (turnQueue.snapshot().busy || reviewer?.running) {
       lastIdleInterrupt = 0;
       const { clearedQueued } = turnQueue.cancelActive({ clearQueue: true });
+      reviewer?.cancel();
       if (clearedQueued) {
         log('  ' + ui.muted(`Cleared ${clearedQueued} queued ${clearedQueued === 1 ? 'instruction' : 'instructions'}.`));
       }
@@ -1478,7 +1544,12 @@ async function main() {
       if (!prompt) throw Error(helpText(process.stderr));
       const inputSource = positional && piped ? 'cli+stdin' : piped ? 'stdin' : 'cli';
       const singleShotController = new AbortController();
-      singleShotCancel = () => singleShotController.abort(new CancelledError());
+      singleShotSignal = singleShotController.signal;
+      pendingAutoFix = null;
+      singleShotCancel = () => {
+        singleShotController.abort(new CancelledError());
+        reviewer?.cancel();
+      };
       const onSingleSigint = () => singleShotCancel?.();
       const rawEnabled = Boolean(process.stdin.isTTY && rl);
       if (rawEnabled) {
@@ -1488,7 +1559,20 @@ async function main() {
       }
       try {
         await runLocalTurn([{ text: prompt }], singleShotController.signal, { inputSource, label: truncateLabel(prompt, 120) });
-        if (reviewer.running) await reviewer.waitForIdle();
+        while (!singleShotController.signal.aborted) {
+          if (reviewer.running) await reviewer.waitForIdle();
+          if (!pendingAutoFix || singleShotController.signal.aborted) break;
+          const nextFix = pendingAutoFix;
+          pendingAutoFix = null;
+          await runLocalTurn(
+            [{ text: nextFix.prompt }],
+            singleShotController.signal,
+            {
+              inputSource: 'reviewer',
+              label: `Address Codex review (round ${nextFix.review.autoRound}/${nextFix.review.maxAutoRounds})`,
+            },
+          );
+        }
       } catch (error) {
         if (isCancelled(error, singleShotController.signal)) {
           exitReason = 'cancelled';
@@ -1498,6 +1582,8 @@ async function main() {
         throw error;
       } finally {
         singleShotCancel = null;
+        singleShotSignal = null;
+        pendingAutoFix = null;
         if (rawEnabled) {
           process.off('SIGINT', onSingleSigint);
           rl.off('SIGINT', onSingleSigint);
@@ -1617,7 +1703,8 @@ async function main() {
         log('  ' + ui.muted(`Workspace: ${display(workspace)}`));
         if (telegramEnabled) log('  ' + ui.muted(`Telegram: ${telegramBanner}`));
         const rs = reviewer.status();
-        log('  ' + ui.muted(`Reviewer: ${rs.enabled ? `${rs.backend} (${rs.mode}${rs.model ? `, ${rs.model}` : ''})${rs.running ? ' · reviewing' : ''}` : 'off (use /review or /review on)'}`));
+        const autoTag = rs.autoApply ? `auto-apply ≤${rs.maxAutoRounds}` : 'manual apply';
+        log('  ' + ui.muted(`Reviewer: ${rs.enabled ? `${rs.backend} (${rs.mode} · ${autoTag}${rs.model ? `, ${rs.model}` : ''})${rs.running ? ' · reviewing' : ''}` : 'off (use /review or /review on)'}`));
         log('  ' + ui.muted(`Context: ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / ${contextLimit.toLocaleString('en-US')} tokens`));
         log('  ' + ui.muted(`Usage: ${formatUsageDetail(session.getUsage())}` + (session.hasPricing ? '' : '  (set NEON_INPUT_COST_PER_M / NEON_OUTPUT_COST_PER_M for USD cost)')));
         log('  ' + ui.muted(q.active
@@ -1658,10 +1745,12 @@ async function main() {
       }
       if (line === '/cancel') {
         const { cancelledActive, clearedQueued } = turnQueue.cancelActive({ clearQueue: true });
-        if (!cancelledActive && !clearedQueued) {
+        const cancelledReview = Boolean(reviewer?.cancel());
+        if (!cancelledActive && !clearedQueued && !cancelledReview) {
           log('  ' + ui.muted('Nothing is running.'));
-        } else if (clearedQueued) {
-          log('  ' + ui.muted(`Cleared ${clearedQueued} queued ${clearedQueued === 1 ? 'instruction' : 'instructions'}.`));
+        } else {
+          if (cancelledReview && !cancelledActive) log('  ' + ui.muted('Cancelled active review.'));
+          if (clearedQueued) log('  ' + ui.muted(`Cleared ${clearedQueued} queued ${clearedQueued === 1 ? 'instruction' : 'instructions'}.`));
         }
         continue;
       }
@@ -1729,19 +1818,51 @@ async function main() {
       const reviewCmd = line.match(/^\/review(?:\s+([\s\S]+))?$/i);
       if (reviewCmd) {
         const rest = (reviewCmd[1] || '').trim();
-        const [subRaw] = rest ? rest.split(/\s+/) : [];
+        const [subRaw, argRaw] = rest ? rest.split(/\s+/) : [];
         const sub = (subRaw || '').toLowerCase();
+        const arg = (argRaw || '').toLowerCase();
         if (sub === 'status') {
           const rs = reviewer.status();
-          const stateLabel = rs.enabled ? ui.success(`${rs.backend} (${rs.mode})`) : ui.muted('off');
+          const autoDesc = rs.autoApply ? `auto-apply ≤${rs.maxAutoRounds}` : 'manual apply';
+          const stateLabel = rs.enabled ? ui.success(`${rs.backend} (${rs.mode} · ${autoDesc})`) : ui.muted('off');
           log('  ' + ui.accent('Reviewer') + '  ' + stateLabel + (rs.model ? '  ' + ui.muted(`model: ${rs.model}`) : ''));
           log('  ' + ui.muted(`${rs.running ? 'reviewing…' : 'idle'} · ${rs.reviewCount} ${rs.reviewCount === 1 ? 'review' : 'reviews'} · ${rs.pendingTurns} unreviewed ${rs.pendingTurns === 1 ? 'turn' : 'turns'}${rs.threadId ? ` · thread ${rs.threadId.slice(0, 8)}` : ''}${rs.lastReview ? ` · last: ${rs.lastReview.verdict.toUpperCase()}` : ''}`));
+          continue;
+        }
+        if (sub === 'auto' || sub === 'auto-apply') {
+          if (!arg) {
+            const rs = reviewer.status();
+            log('  ' + ui.muted(`Reviewer auto-handoff: ${rs.autoApply ? `on (max ${rs.maxAutoRounds} rounds)` : 'off'}. Use /review auto on|off.`));
+            continue;
+          }
+          try {
+            const next = reviewer.setAutoApply(arg);
+            log(ui.success('✓') + (next.autoApply
+              ? ` Codex reviewer auto-handoff enabled (max ${next.maxAutoRounds} rounds).`
+              : ' Codex reviewer auto-handoff disabled (use /review apply manually).'));
+          } catch (error) {
+            log(ui.error('Error') + '  ' + error.message);
+          }
+          continue;
+        }
+        if (sub === 'rounds' || sub === 'max-rounds') {
+          if (!argRaw) {
+            const rs = reviewer.status();
+            log('  ' + ui.muted(`Max auto-review rounds: ${rs.maxAutoRounds}. Use /review rounds <1-10>.`));
+            continue;
+          }
+          try {
+            const next = reviewer.setMaxAutoRounds(argRaw);
+            log(ui.success('✓') + ` Max auto-review rounds set to ${next.maxAutoRounds}.`);
+          } catch (error) {
+            log(ui.error('Error') + '  ' + error.message);
+          }
           continue;
         }
         if (sub === 'on' || sub === 'off' || sub === 'changes' || sub === 'always' || sub === 'manual') {
           const next = reviewer.setMode(sub);
           log(ui.success('✓') + (next.enabled
-            ? ` Codex reviewer enabled (mode: ${next.mode}).`
+            ? ` Codex reviewer enabled (mode: ${next.mode} · ${next.autoApply ? `auto-apply ≤${next.maxAutoRounds}` : 'manual apply'}).`
             : ' Codex reviewer disabled (you can still run /review manually anytime).'));
           continue;
         }
@@ -1934,6 +2055,7 @@ async function main() {
         try {
           if (!turnQueue.snapshot().busy) refreshFooter(session.getContext(), 'Recording');
           const parts = await microphone(Number(voice[1] ?? 10), { rl, signal: voiceController.signal, emit: log });
+          reviewer?.notifyUserActivity();
           turnQueue.enqueue({ label: 'Voice message', parts, inputSource: 'voice' });
         } catch (error) {
           if (isCancelled(error, voiceController.signal)) {
@@ -1948,6 +2070,7 @@ async function main() {
         }
         continue;
       }
+      reviewer?.notifyUserActivity();
       turnQueue.enqueue({ label: line, parts: [{ text: line }], inputSource: 'interactive' });
     }
   } catch (error) {

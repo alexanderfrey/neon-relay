@@ -318,7 +318,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/feedback [on\|off]` | — | ✓ | Toggle 👍/👎 training feedback buttons on completed Telegram replies |
 | `/queue [clear]` | ✓ | ✓ | Inspect or clear queued follow-up instructions |
 | `/expand [id\|list]` | ✓ | — | Show full text of collapsed multiline or long shell commands |
-| `/review [cmd]` | ✓ | ✓ | Run Codex reviewer (`[focus]`, `apply`, `on`/`off`, `changes`/`always`/`manual`, `status`, `reset`) |
+| `/review [cmd]` | ✓ | ✓ | Run Codex reviewer (`[focus]`, `apply`, `auto [on\|off]`, `rounds <n>`, `on`/`off`, `changes`/`always`/`manual`, `status`, `reset`) |
 | `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |
 | `/voice [seconds]` | ✓ | — | Record audio from default macOS mic (1–60s, default 10s; Enter/Space to send) |
 | `/compact [focus]` | ✓ | ✓ | Summarize conversation history on demand to free context space |
@@ -352,6 +352,8 @@ Slash commands execute immediately—even while a background task is running:
 | `--no-audit` | `NEON_AUDIT=0` | — | Disable session audit logging |
 | `--reviewer <codex\|off>` | `NEON_REVIEWER` | `off` | Attach a persistent read-only Codex CLI reviewer (uses active Codex subscription) |
 | `--review-mode <mode>` | `NEON_REVIEW_MODE` | `changes` | Auto-review trigger: `changes` (turns with file edits), `always`, or `manual` |
+| `--no-review-auto-apply` | `NEON_REVIEW_AUTO_APPLY` | `on` | Automatically hand off Codex `issues`/`suggestions` to Neon so it can evaluate and fix valid feedback (`--review-auto-apply` / `--no-review-auto-apply`) |
+| `--review-max-rounds <n>` | `NEON_REVIEW_MAX_ROUNDS` | `3` | Max automatic Neon ↔ Codex review-and-fix rounds per user turn (`1`–`10`) |
 | `--reviewer-model <id>` | `NEON_REVIEWER_MODEL` | codex default | Optional model override passed to Codex CLI |
 | `--codex-bin <path>` | `NEON_CODEX_BIN` | `codex` | Optional path to the `codex` CLI binary |
 | `--export-audit <file\|dir>` | — | — | Export raw audit JSONL file(s) to training JSONL and exit (offline) |

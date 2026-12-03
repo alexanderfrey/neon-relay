@@ -650,7 +650,7 @@ export function createTelegramRelay({
       '<code>/auto</code> [on|off] — toggle shell auto-approval',
       '<code>/feedback</code> [on|off] — toggle 👍/👎 training buttons on replies',
       '<code>/queue</code> [clear] — show or clear queued tasks',
-      '<code>/review</code> [focus|apply|on|off|changes|always|manual|status|reset] — Codex code reviewer',
+      '<code>/review</code> [focus|apply|auto|rounds|on|off|changes|always|manual|status|reset] — Codex code reviewer',
       '<code>/audit</code> [status|on|off|tag|note|export] — manage audit log',
       '<code>/compact</code> [focus] — summarize history to free context space',
       '<code>/cancel</code> — cancel active task and clear queue',
@@ -680,11 +680,16 @@ export function createTelegramRelay({
       : 'session';
     const secs = typeof review.durationMs === 'number' ? ` · ${(review.durationMs / 1000).toFixed(1)}s` : '';
     const header = `**${icon} Reviewer (Codex): ${verdictLabel}** (${turnTag}${secs})`;
-    const body = review.body ? `${header}\n\n${review.body}` : header;
-    const canApply = review.verdict === 'issues' || review.verdict === 'suggestions';
+    const footerNote = review.autoApplied
+      ? `_↻ Sent to Neon (auto-review round ${review.autoRound}/${review.maxAutoRounds})_`
+      : review.autoLimitReached
+        ? `_Auto-review limit reached (${review.maxAutoRounds}/${review.maxAutoRounds}). Tap below to continue._`
+        : '';
+    const body = [header, review.body || '', footerNote].filter(Boolean).join('\n\n');
+    const showApplyButton = !review.autoApplied && (review.verdict === 'issues' || review.verdict === 'suggestions');
     const extra = {
       format: 'markdown',
-      ...(canApply
+      ...(showApplyButton
         ? {
             reply_markup: {
               inline_keyboard: [[
@@ -1038,7 +1043,8 @@ export function createTelegramRelay({
       ];
       if (reviewer) {
         const rs = reviewer.status();
-        lines.push(`<b>Reviewer:</b> ${rs.enabled ? `${escapeHtml(rs.backend)} (${escapeHtml(rs.mode)}${rs.model ? `, ${escapeHtml(rs.model)}` : ''})${rs.running ? ' · reviewing' : ''}` : 'off'}`);
+        const autoLabel = rs.autoApply ? `auto-apply ≤${rs.maxAutoRounds}` : 'manual apply';
+        lines.push(`<b>Reviewer:</b> ${rs.enabled ? `${escapeHtml(rs.backend)} (${escapeHtml(rs.mode)} · ${escapeHtml(autoLabel)}${rs.model ? `, ${escapeHtml(rs.model)}` : ''})${rs.running ? ' · reviewing' : ''}` : 'off'}`);
       }
       if (s?.enabled) {
         lines.push(`<b>Audit:</b> ${s.paused ? 'paused' : 'active'} · ${s.events} events · ${s.turns} turns · ${s.shellCommands} shell (${s.shellSucceeded} ok, ${s.shellFailed} failed) · ${s.annotations} tags`);
@@ -1075,11 +1081,13 @@ export function createTelegramRelay({
 
     if (normalized === '/cancel') {
       const { cancelledActive, clearedQueued } = turnQueue.cancelActive({ clearQueue: true });
-      if (!cancelledActive && !clearedQueued) {
+      const cancelledReview = Boolean(reviewer?.cancel());
+      if (!cancelledActive && !clearedQueued && !cancelledReview) {
         await api.sendMessage(chatId, 'Nothing is running.');
       } else {
         const parts = [];
         if (cancelledActive) parts.push('Cancelled active task');
+        if (cancelledReview) parts.push('cancelled active review');
         if (clearedQueued) parts.push(`cleared ${clearedQueued} queued ${clearedQueued === 1 ? 'task' : 'tasks'}`);
         await api.sendMessage(chatId, parts.join(' and ') + '.');
       }
@@ -1218,12 +1226,14 @@ export function createTelegramRelay({
         return true;
       }
       const rest = (reviewCmd[1] || '').trim();
-      const [subRaw] = rest ? rest.split(/\s+/) : [];
+      const [subRaw, argRaw] = rest ? rest.split(/\s+/) : [];
       const sub = (subRaw || '').toLowerCase();
+      const arg = (argRaw || '').toLowerCase();
       if (sub === 'status') {
         const rs = reviewer.status();
         const lines = [
           `<b>Reviewer:</b> ${rs.enabled ? `${escapeHtml(rs.backend)} (${escapeHtml(rs.mode)})` : 'off'}${rs.model ? ` · model: <code>${escapeHtml(rs.model)}</code>` : ''}`,
+          `<b>Auto-handoff:</b> ${rs.autoApply ? `on (max ${rs.maxAutoRounds} rounds)` : 'off (manual /review apply)'}`,
           `<b>State:</b> ${rs.running ? 'reviewing…' : 'idle'} · ${rs.reviewCount} ${rs.reviewCount === 1 ? 'review' : 'reviews'} · ${rs.pendingTurns} unreviewed ${rs.pendingTurns === 1 ? 'turn' : 'turns'}`,
           ...(rs.threadId ? [`<b>Codex thread:</b> <code>${escapeHtml(rs.threadId)}</code>`] : []),
           ...(rs.lastReview ? [`<b>Last verdict:</b> ${escapeHtml(rs.lastReview.verdict.toUpperCase())}`] : []),
@@ -1231,10 +1241,40 @@ export function createTelegramRelay({
         await api.sendMessage(chatId, lines.join('\n'), { format: 'html' });
         return true;
       }
+      if (sub === 'auto' || sub === 'auto-apply') {
+        if (!arg) {
+          const rs = reviewer.status();
+          await api.sendMessage(chatId, `Reviewer auto-handoff is ${rs.autoApply ? `on (max ${rs.maxAutoRounds} rounds)` : 'off'}. Use /review auto on|off.`);
+          return true;
+        }
+        try {
+          const next = reviewer.setAutoApply(arg);
+          await api.sendMessage(chatId, next.autoApply
+            ? `✓ Codex reviewer auto-handoff enabled (max ${next.maxAutoRounds} rounds).`
+            : '✓ Codex reviewer auto-handoff disabled (use /review apply manually).');
+        } catch (error) {
+          await api.sendMessage(chatId, error.message);
+        }
+        return true;
+      }
+      if (sub === 'rounds' || sub === 'max-rounds') {
+        if (!argRaw) {
+          const rs = reviewer.status();
+          await api.sendMessage(chatId, `Max auto-review rounds: ${rs.maxAutoRounds}. Use /review rounds <1-10>.`);
+          return true;
+        }
+        try {
+          const next = reviewer.setMaxAutoRounds(argRaw);
+          await api.sendMessage(chatId, `✓ Max auto-review rounds set to ${next.maxAutoRounds}.`);
+        } catch (error) {
+          await api.sendMessage(chatId, error.message);
+        }
+        return true;
+      }
       if (sub === 'on' || sub === 'off' || sub === 'changes' || sub === 'always' || sub === 'manual') {
         const next = reviewer.setMode(sub);
         await api.sendMessage(chatId, next.enabled
-          ? `✓ Codex reviewer enabled (mode: ${next.mode}).`
+          ? `✓ Codex reviewer enabled (mode: ${next.mode} · ${next.autoApply ? `auto-apply ≤${next.maxAutoRounds}` : 'manual apply'}).`
           : '✓ Codex reviewer disabled (you can still run /review manually anytime).');
         return true;
       }
@@ -1540,6 +1580,7 @@ export function createTelegramRelay({
           { text: caption || 'Use my spoken message as my next request.' },
           { inlineData: { mimeType, data: audioBuf.toString('base64') } },
         ];
+        reviewer?.notifyUserActivity?.();
         turnQueue.enqueue({
           chatId,
           label: caption || 'Telegram voice message',
@@ -1572,6 +1613,7 @@ export function createTelegramRelay({
             { text: caption || 'Inspect this image and help me with it.' },
             { inlineData: { mimeType, data: imgBuf.toString('base64') } },
           ];
+          reviewer?.notifyUserActivity?.();
           turnQueue.enqueue({
             chatId,
             label: caption || 'Telegram photo',
@@ -1627,6 +1669,7 @@ export function createTelegramRelay({
           ].join('\n\n');
           parts = [{ text: prompt }];
         }
+        reviewer?.notifyUserActivity?.();
         turnQueue.enqueue({
           chatId,
           label: caption ? `${caption} (${fileName})` : `File: ${fileName}`,
@@ -1655,6 +1698,7 @@ export function createTelegramRelay({
       pendingQuestion.resolve(text, { source: 'text', selectedOption: null });
       return;
     }
+    reviewer?.notifyUserActivity?.();
     turnQueue.enqueue({
       chatId,
       label: text,
@@ -1687,10 +1731,28 @@ export function createTelegramRelay({
     }
   }
 
+  function isIdle() {
+    const q = turnQueue.snapshot();
+    return !q.busy && q.pendingCount === 0;
+  }
+
+  function enqueueAutoApply({ chatId, label, prompt }) {
+    if (!chatId || !prompt || !isIdle()) return false;
+    turnQueue.enqueue({
+      chatId,
+      label: label || 'Address Codex review',
+      parts: [{ text: prompt }],
+      inputSource: 'reviewer',
+    });
+    return true;
+  }
+
   return {
     handleUpdate,
     runTask,
     sendReviewResult,
+    isIdle,
+    enqueueAutoApply,
     onTaskQueued,
     onTaskCancelled,
     onTaskError,

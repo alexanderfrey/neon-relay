@@ -8,6 +8,8 @@ import {
   buildReviewPrompt,
   createSessionReviewer,
   parseCodexJsonl,
+  parseReviewAutoApply,
+  parseReviewMaxRounds,
   parseReviewMode,
   parseReviewVerdict,
   parseReviewerBackend,
@@ -21,6 +23,8 @@ test('resolveReviewerConfig parses CLI flags, env vars, defaults, and rejects in
     backend: 'off',
     enabled: false,
     mode: 'changes',
+    autoApply: true,
+    maxAutoRounds: 3,
     model: '',
     codexBin: 'codex',
   });
@@ -29,6 +33,8 @@ test('resolveReviewerConfig parses CLI flags, env vars, defaults, and rejects in
     env: {
       NEON_REVIEWER: 'codex',
       NEON_REVIEW_MODE: 'always',
+      NEON_REVIEW_AUTO_APPLY: '0',
+      NEON_REVIEW_MAX_ROUNDS: '5',
       NEON_REVIEWER_MODEL: 'o3',
       NEON_CODEX_BIN: '/usr/local/bin/codex',
     },
@@ -37,6 +43,8 @@ test('resolveReviewerConfig parses CLI flags, env vars, defaults, and rejects in
     backend: 'codex',
     enabled: true,
     mode: 'always',
+    autoApply: false,
+    maxAutoRounds: 5,
     model: 'o3',
     codexBin: '/usr/local/bin/codex',
   });
@@ -44,13 +52,20 @@ test('resolveReviewerConfig parses CLI flags, env vars, defaults, and rejects in
   const override = resolveReviewerConfig({
     reviewerFlag: 'off',
     reviewModeFlag: 'manual',
-    env: { NEON_REVIEWER: 'codex' },
+    autoApplyFlag: true,
+    maxAutoRoundsFlag: '2',
+    env: { NEON_REVIEWER: 'codex', NEON_REVIEW_AUTO_APPLY: '0' },
   });
   assert.equal(override.enabled, false);
   assert.equal(override.mode, 'manual');
+  assert.equal(override.autoApply, true);
+  assert.equal(override.maxAutoRounds, 2);
 
   assert.throws(() => parseReviewerBackend('unknown'), /Invalid reviewer backend/);
   assert.throws(() => parseReviewMode('weekly'), /Invalid review mode/);
+  assert.throws(() => parseReviewAutoApply('maybe'), /Invalid auto-apply value/);
+  assert.throws(() => parseReviewMaxRounds('0'), /Invalid max auto-review rounds/);
+  assert.throws(() => parseReviewMaxRounds('11'), /Invalid max auto-review rounds/);
 });
 
 test('parseCodexJsonl extracts thread_id, agent_message text, usage, and errors', () => {
@@ -363,4 +378,230 @@ test('Telegram relay supports /review commands, review delivery with Apply butto
   assert.equal(enqueued.length, 1);
   assert.match(enqueued[0].parts[0].text, /index\.mjs:10/);
   assert.equal(callbacks.at(-1).text, 'Sent reviewer feedback to Neon');
+});
+
+test('createSessionReviewer runs automatic Neon <-> Codex loop for issues/suggestions, stops on LGTM or no-edit decline, respects max rounds, and skips when superseded by user', async () => {
+  const responses = [
+    'VERDICT: ISSUES\n- `src/app.mjs:12` missing null check',
+    'VERDICT: SUGGESTIONS\n- `src/app.mjs:18` simplify helper',
+    'VERDICT: LGTM\nLooks good now.',
+  ];
+  let idx = 0;
+  const completed = [];
+  const applied = [];
+
+  const reviewer = createSessionReviewer({
+    workspace: '/repo',
+    backend: 'codex',
+    mode: 'changes',
+    autoApply: true,
+    maxAutoRounds: 3,
+    async runCodexImpl() {
+      const text = responses[idx++] || 'VERDICT: LGTM\nDone.';
+      return { threadId: 'thr_team', text, durationMs: 120 };
+    },
+    onReviewComplete(review) {
+      completed.push({
+        verdict: review.verdict,
+        autoApplied: review.autoApplied,
+        autoRound: review.autoRound,
+        autoLimitReached: review.autoLimitReached,
+      });
+    },
+    onAutoApply(review, prompt) {
+      applied.push({ reviewId: review.reviewId, round: review.autoRound, prompt });
+      return true;
+    },
+  });
+
+  // 1. User turn edits file -> Codex returns ISSUES -> auto-handoff round 1/3
+  reviewer.recordTurn({ turnId: 1, prompt: 'Add parser', filesChangedCount: 1 }, { inputSource: 'interactive' });
+  await reviewer.waitForIdle();
+  assert.equal(applied.length, 1);
+  assert.equal(applied[0].round, 1);
+  assert.match(applied[0].prompt, /auto-review round 1\/3/);
+  assert.match(applied[0].prompt, /Evaluate each point critically/);
+  assert.equal(completed[0].autoApplied, true);
+
+  // 2. Neon fixes issue (filesChangedCount: 1) -> Codex returns SUGGESTIONS -> auto-handoff round 2/3
+  reviewer.recordTurn({ turnId: 2, prompt: applied[0].prompt, filesChangedCount: 1 }, { inputSource: 'reviewer' });
+  await reviewer.waitForIdle();
+  assert.equal(applied.length, 2);
+  assert.equal(applied[1].round, 2);
+  assert.equal(completed[1].verdict, 'suggestions');
+  assert.equal(completed[1].autoApplied, true);
+
+  // 3. Neon applies suggestion -> Codex returns LGTM -> loop ends & round resets
+  reviewer.recordTurn({ turnId: 3, prompt: applied[1].prompt, filesChangedCount: 1 }, { inputSource: 'reviewer' });
+  await reviewer.waitForIdle();
+  assert.equal(applied.length, 2);
+  assert.equal(completed[2].verdict, 'lgtm');
+  assert.equal(completed[2].autoApplied, false);
+  assert.equal(reviewer.status().autoRound, 0);
+
+  // 4. If Neon evaluates feedback and declines (no file changes), loop stops cleanly even in always mode!
+  reviewer.setMode('always');
+  const codexCallsBefore = idx;
+  reviewer.recordTurn({ turnId: 4, prompt: 'Declining nitpick', filesChangedCount: 0, finalReply: 'Skipped nitpick.' }, { inputSource: 'reviewer' });
+  await reviewer.waitForIdle();
+  assert.equal(idx, codexCallsBefore);
+  assert.equal(reviewer.status().autoRound, 0);
+});
+
+test('createSessionReviewer enforces maxAutoRounds cap and skips auto-handoff when user moves on', async () => {
+  let reviewGate = null;
+  let codexCall = 0;
+  const applied = [];
+  const completed = [];
+
+  const reviewer = createSessionReviewer({
+    workspace: '/repo',
+    backend: 'codex',
+    mode: 'changes',
+    autoApply: true,
+    maxAutoRounds: 2,
+    async runCodexImpl() {
+      codexCall += 1;
+      if (reviewGate) {
+        const wait = reviewGate;
+        reviewGate = null;
+        await wait;
+      }
+      return {
+        threadId: 'thr_cap',
+        text: 'VERDICT: ISSUES\n- Issue #' + codexCall,
+        durationMs: 50,
+      };
+    },
+    onReviewComplete(review) { completed.push(review); },
+    onAutoApply(review, prompt) { applied.push({ round: review.autoRound, prompt }); return true; },
+  });
+
+  // Round 1 -> autoApplied
+  reviewer.recordTurn({ turnId: 1, prompt: 'Edit', filesChangedCount: 1 }, { inputSource: 'interactive' });
+  await reviewer.waitForIdle();
+  assert.equal(applied.length, 1);
+  assert.equal(completed.at(-1).autoApplied, true);
+
+  // Round 2 -> autoApplied
+  reviewer.recordTurn({ turnId: 2, prompt: 'Fix 1', filesChangedCount: 1 }, { inputSource: 'reviewer' });
+  await reviewer.waitForIdle();
+  assert.equal(applied.length, 2);
+  assert.equal(completed.at(-1).autoApplied, true);
+
+  // Round 3 -> maxAutoRounds (2) reached! Does NOT auto-apply, flags autoLimitReached
+  reviewer.recordTurn({ turnId: 3, prompt: 'Fix 2', filesChangedCount: 1 }, { inputSource: 'reviewer' });
+  await reviewer.waitForIdle();
+  assert.equal(applied.length, 2);
+  assert.equal(completed.at(-1).autoApplied, false);
+  assert.equal(completed.at(-1).autoLimitReached, true);
+
+  // Superseded test: if user sends a new prompt while Codex is reviewing, skip auto-handoff
+  const gate = Promise.withResolvers();
+  reviewGate = gate.promise;
+  reviewer.recordTurn({ turnId: 4, prompt: 'New user task', filesChangedCount: 1 }, { inputSource: 'interactive' });
+  await new Promise(r => setTimeout(r, 10));
+  reviewer.notifyUserActivity();
+  gate.resolve();
+  await reviewer.waitForIdle();
+  assert.equal(applied.length, 2);
+  assert.equal(completed.at(-1).autoApplied, false);
+
+  // Toggle autoApply off -> skips auto-handoff
+  reviewer.setAutoApply(false);
+  assert.equal(reviewer.status().autoApply, false);
+  reviewer.recordTurn({ turnId: 5, prompt: 'Another edit', filesChangedCount: 1 }, { inputSource: 'interactive' });
+  await reviewer.waitForIdle();
+  assert.equal(applied.length, 2);
+  assert.equal(completed.at(-1).autoApplied, false);
+});
+
+test('Telegram relay auto-handoff delivers review without redundant Apply button and supports /review auto and /review rounds', async () => {
+  const sent = [];
+  const enqueued = [];
+
+  const api = {
+    async sendMessage(chatId, text, extra = {}) {
+      sent.push({ chatId, text, extra });
+      return [{ message_id: sent.length }];
+    },
+    async editMessageReplyMarkup() {},
+    async answerCallbackQuery() {},
+    async sendChatAction() {},
+  };
+
+  const session = {
+    model: 'gemini-4-neon',
+    provider: 'gemini',
+    workspace: '/repo',
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => ({ tokens: 100, estimated: false }),
+    resetContext() {},
+  };
+
+  const externalQueue = {
+    snapshot: () => ({ busy: false, active: null, pending: [], pendingCount: 0 }),
+    enqueue(item) { enqueued.push(item); },
+    cancelActive: () => ({ cancelledActive: false, clearedQueued: 0 }),
+    waitForIdle: async () => {},
+  };
+
+  let relay = null;
+  const reviewer = createSessionReviewer({
+    workspace: '/repo',
+    backend: 'codex',
+    mode: 'changes',
+    autoApply: true,
+    maxAutoRounds: 3,
+    async runCodexImpl() {
+      return {
+        threadId: 'thr_tg_auto',
+        text: 'VERDICT: SUGGESTIONS\n- `app.mjs:5` guard empty array',
+        durationMs: 250,
+      };
+    },
+    async onReviewComplete(review) {
+      if (review.chatId) await relay.sendReviewResult(review.chatId, review);
+    },
+    canAutoApply(review) {
+      return Boolean(review.chatId && relay?.isIdle());
+    },
+    onAutoApply(review, prompt) {
+      return Boolean(relay?.enqueueAutoApply({
+        chatId: review.chatId,
+        label: 'Address Codex review (round ' + review.autoRound + '/' + review.maxAutoRounds + ')',
+        prompt,
+      }));
+    },
+  });
+
+  relay = createTelegramRelay({
+    api,
+    session,
+    reviewer,
+    allowedUsers: new Set(['123']),
+    externalQueue,
+    log: () => {},
+  });
+
+  reviewer.recordTurn({ turnId: 1, prompt: 'Update app', filesChangedCount: 1 }, { chatId: 77, inputSource: 'telegram' });
+  await reviewer.waitForIdle();
+
+  const reviewMsg = sent.find(m => m.text.includes('Reviewer (Codex): Suggestions'));
+  assert.ok(reviewMsg);
+  assert.match(reviewMsg.text, /Sent to Neon \(auto-review round 1\/3\)/);
+  assert.equal(reviewMsg.extra.reply_markup, undefined);
+
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].chatId, 77);
+  assert.equal(enqueued[0].inputSource, 'reviewer');
+  assert.match(enqueued[0].parts[0].text, /app\.mjs:5/);
+
+  await relay.handleUpdate({ message: { chat: { id: 77 }, from: { id: 123 }, text: '/review auto off' } });
+  assert.equal(reviewer.status().autoApply, false);
+  await relay.handleUpdate({ message: { chat: { id: 77 }, from: { id: 123 }, text: '/review rounds 2' } });
+  assert.equal(reviewer.status().maxAutoRounds, 2);
+  await relay.handleUpdate({ message: { chat: { id: 77 }, from: { id: 123 }, text: '/review auto on' } });
+  assert.equal(reviewer.status().autoApply, true);
 });

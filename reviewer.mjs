@@ -8,6 +8,7 @@ import { CancelledError, getConfigValue, isCancelled, truncateLabel } from './ag
 
 export const reviewerBackends = ['off', 'codex'];
 export const reviewModes = ['changes', 'always', 'manual'];
+export const defaultMaxAutoRounds = 3;
 
 export function parseReviewerBackend(value) {
   const normalized = String(value ?? '').trim().toLowerCase();
@@ -24,10 +25,28 @@ export function parseReviewMode(value) {
   return normalized;
 }
 
+export function parseReviewAutoApply(value) {
+  if (typeof value === 'boolean') return value;
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (/^(?:1|true|yes|on)$/.test(normalized)) return true;
+  if (/^(?:0|false|no|off)$/.test(normalized)) return false;
+  throw Error('Invalid auto-apply value. Use on or off.');
+}
+
+export function parseReviewMaxRounds(value) {
+  const n = Number(String(value ?? '').trim());
+  if (!Number.isInteger(n) || n < 1 || n > 10) {
+    throw Error('Invalid max auto-review rounds. Use an integer from 1 to 10.');
+  }
+  return n;
+}
+
 export function resolveReviewerConfig({
   reviewerFlag = undefined,
   reviewerModelFlag = undefined,
   reviewModeFlag = undefined,
+  autoApplyFlag = undefined,
+  maxAutoRoundsFlag = undefined,
   codexBinFlag = undefined,
   env = process.env,
   localEnv = {},
@@ -42,6 +61,20 @@ export function resolveReviewerConfig({
     : getConfigValue(['NEON_REVIEW_MODE'], env, localEnv);
   const mode = rawMode ? parseReviewMode(rawMode) : 'changes';
 
+  const rawAutoApply = autoApplyFlag !== undefined
+    ? autoApplyFlag
+    : getConfigValue(['NEON_REVIEW_AUTO_APPLY'], env, localEnv);
+  const autoApply = rawAutoApply !== undefined && rawAutoApply !== ''
+    ? parseReviewAutoApply(rawAutoApply)
+    : true;
+
+  const rawMaxRounds = maxAutoRoundsFlag !== undefined
+    ? maxAutoRoundsFlag
+    : getConfigValue(['NEON_REVIEW_MAX_ROUNDS'], env, localEnv);
+  const maxAutoRounds = rawMaxRounds !== undefined && rawMaxRounds !== ''
+    ? parseReviewMaxRounds(rawMaxRounds)
+    : defaultMaxAutoRounds;
+
   const model = (reviewerModelFlag?.trim() || getConfigValue(['NEON_REVIEWER_MODEL'], env, localEnv) || '');
   const codexBin = (codexBinFlag?.trim() || getConfigValue(['NEON_CODEX_BIN'], env, localEnv) || 'codex');
 
@@ -49,6 +82,8 @@ export function resolveReviewerConfig({
     backend,
     enabled: backend !== 'off',
     mode,
+    autoApply,
+    maxAutoRounds,
     model,
     codexBin,
   };
@@ -388,6 +423,8 @@ export function createSessionReviewer({
   primaryModel = '',
   backend = 'off',
   mode = 'changes',
+  autoApply = true,
+  maxAutoRounds = defaultMaxAutoRounds,
   model = '',
   codexBin = 'codex',
   audit = null,
@@ -397,12 +434,18 @@ export function createSessionReviewer({
   onReviewStart = null,
   onReviewComplete = null,
   onReviewError = null,
+  canAutoApply = null,
+  onAutoApply = null,
 } = {}) {
   let activeBackend = parseReviewerBackend(backend);
   let activeMode = parseReviewMode(mode);
+  let activeAutoApply = parseReviewAutoApply(autoApply);
+  let activeMaxAutoRounds = parseReviewMaxRounds(maxAutoRounds);
   let activeModel = String(model || '');
   let threadId = null;
   let reviewCounter = 0;
+  let autoRound = 0;
+  let userEpoch = 0;
   let running = false;
   let activeController = null;
   let lastReview = null;
@@ -410,8 +453,16 @@ export function createSessionReviewer({
   let recentTurns = [];
   let chain = Promise.resolve();
 
+  function notifyUserActivity() {
+    userEpoch += 1;
+    autoRound = 0;
+  }
+
   function recordTurn(turnSummary, meta = {}) {
     if (!turnSummary || typeof turnSummary !== 'object') return;
+    const fromReviewer = meta.inputSource === 'reviewer';
+    if (!fromReviewer) autoRound = 0;
+
     const entry = {
       ...turnSummary,
       ...(meta.chatId !== undefined ? { chatId: meta.chatId } : {}),
@@ -423,8 +474,19 @@ export function createSessionReviewer({
     if (recentTurns.length > 10) recentTurns = recentTurns.slice(-10);
 
     if (activeBackend === 'off' || activeMode === 'manual') return;
-    const shouldTrigger = activeMode === 'always' || (activeMode === 'changes' && Number(turnSummary.filesChangedCount) > 0);
-    if (!shouldTrigger) return;
+
+    const hasFileChanges = Number(turnSummary.filesChangedCount) > 0;
+    if (fromReviewer) {
+      // Only re-review a reviewer-triggered turn when Neon actually edited files.
+      // If Neon evaluated Codex feedback and made no changes, stop the loop cleanly.
+      if (!hasFileChanges) {
+        autoRound = 0;
+        return;
+      }
+    } else {
+      const shouldTrigger = activeMode === 'always' || (activeMode === 'changes' && hasFileChanges);
+      if (!shouldTrigger) return;
+    }
 
     scheduleReview({
       trigger: 'auto',
@@ -449,6 +511,7 @@ export function createSessionReviewer({
     if (trigger === 'auto' && !effectiveTurns.length) return null;
 
     const reviewId = ++reviewCounter;
+    const reviewEpoch = userEpoch;
     const turnIds = effectiveTurns.map(t => t.turnId).filter(id => id !== undefined && id !== null);
     const effectiveChatId = chatId ?? effectiveTurns.at(-1)?.chatId ?? null;
     const wasResumed = Boolean(threadId);
@@ -481,6 +544,9 @@ export function createSessionReviewer({
       resumed: wasResumed,
       chatId: effectiveChatId,
     });
+
+    let review = null;
+    let autoPrompt = null;
 
     try {
       const prompt = buildReviewPrompt({
@@ -533,7 +599,7 @@ export function createSessionReviewer({
       const parsed = parseReviewVerdict(safeRaw);
       const durationMs = res.durationMs ?? Math.round(performance.now() - reviewStart);
 
-      const review = {
+      review = {
         reviewId,
         ts: new Date().toISOString(),
         backend: 'codex',
@@ -549,7 +615,38 @@ export function createSessionReviewer({
         usage: res.usage || null,
         durationMs,
         chatId: effectiveChatId,
+        autoApplied: false,
+        autoRound: 0,
+        maxAutoRounds: activeMaxAutoRounds,
+        autoLimitReached: false,
       };
+
+      if (parsed.verdict === 'lgtm') {
+        autoRound = 0;
+      } else if (
+        (parsed.verdict === 'issues' || parsed.verdict === 'suggestions') &&
+        parsed.body &&
+        activeBackend !== 'off' &&
+        activeAutoApply &&
+        typeof onAutoApply === 'function' &&
+        userEpoch === reviewEpoch &&
+        !controller.signal.aborted
+      ) {
+        if (autoRound >= activeMaxAutoRounds) {
+          review.autoLimitReached = true;
+          review.autoRound = autoRound;
+        } else if (!canAutoApply || canAutoApply(review) !== false) {
+          autoRound += 1;
+          review.autoApplied = true;
+          review.autoRound = autoRound;
+          autoPrompt = buildApplyPrompt(review, {
+            auto: true,
+            round: autoRound,
+            maxRounds: activeMaxAutoRounds,
+          });
+        }
+      }
+
       lastReview = review;
 
       audit?.record('review.result', {
@@ -565,10 +662,10 @@ export function createSessionReviewer({
         text: review.rawText,
         usage: review.usage,
         durationMs,
+        autoApplied: review.autoApplied,
+        autoRound: review.autoRound || null,
+        autoLimitReached: review.autoLimitReached,
       }, meta);
-
-      onReviewComplete?.(review);
-      return review;
     } catch (error) {
       // Put unreviewed turns back if the review failed or was cancelled.
       if (turnsToSend.length) {
@@ -596,6 +693,31 @@ export function createSessionReviewer({
         onStateChange?.();
       }
     }
+
+    // Deliver the review card/message first, then hand off to Neon if auto-apply triggered.
+    try {
+      await onReviewComplete?.(review);
+    } catch {}
+
+    if (review.autoApplied && autoPrompt) {
+      if (userEpoch !== reviewEpoch || controller.signal.aborted) {
+        autoRound = Math.max(0, autoRound - 1);
+        review.autoApplied = false;
+      } else {
+        try {
+          const accepted = await onAutoApply(review, autoPrompt);
+          if (accepted === false) {
+            autoRound = Math.max(0, autoRound - 1);
+            review.autoApplied = false;
+          }
+        } catch {
+          autoRound = Math.max(0, autoRound - 1);
+          review.autoApplied = false;
+        }
+      }
+    }
+
+    return review;
   }
 
   function setMode(next) {
@@ -615,26 +737,61 @@ export function createSessionReviewer({
     if (prevBackend !== activeBackend || prevMode !== activeMode) {
       audit?.record('session.setting', {
         key: 'reviewer',
-        previous: { backend: prevBackend, mode: prevMode },
-        value: { backend: activeBackend, mode: activeMode },
+        previous: { backend: prevBackend, mode: prevMode, autoApply: activeAutoApply, maxAutoRounds: activeMaxAutoRounds },
+        value: { backend: activeBackend, mode: activeMode, autoApply: activeAutoApply, maxAutoRounds: activeMaxAutoRounds },
       });
       onStateChange?.();
     }
     return status();
   }
 
-  function buildApplyPrompt(review = lastReview) {
+  function setAutoApply(next) {
+    const parsed = parseReviewAutoApply(next);
+    const prev = activeAutoApply;
+    activeAutoApply = parsed;
+    if (prev !== activeAutoApply) {
+      audit?.record('session.setting', {
+        key: 'reviewer.autoApply',
+        previous: prev,
+        value: activeAutoApply,
+      });
+      onStateChange?.();
+    }
+    return status();
+  }
+
+  function setMaxAutoRounds(next) {
+    const parsed = parseReviewMaxRounds(next);
+    const prev = activeMaxAutoRounds;
+    activeMaxAutoRounds = parsed;
+    if (prev !== activeMaxAutoRounds) {
+      audit?.record('session.setting', {
+        key: 'reviewer.maxAutoRounds',
+        previous: prev,
+        value: activeMaxAutoRounds,
+      });
+      onStateChange?.();
+    }
+    return status();
+  }
+
+  function buildApplyPrompt(review = lastReview, { auto = false, round = null, maxRounds = activeMaxAutoRounds } = {}) {
     if (!review || !review.body) return null;
+    const roundTag = auto && round ? `, auto-review round ${round}/${maxRounds}` : '';
     return [
-      `An independent code reviewer (Codex) reviewed our recent changes (verdict: ${review.verdict.toUpperCase()}) and provided the following feedback:`,
+      `An independent code reviewer (Codex) reviewed our recent changes (verdict: ${review.verdict.toUpperCase()}${roundTag}) and provided the following feedback:`,
       '',
       review.body,
       '',
-      'Inspect the cited code, fix any valid issues or edge cases, and verify the changes.',
+      'Evaluate each point critically by inspecting the cited code yourself:',
+      '- If feedback is valid and worthwhile (real bugs, regressions, edge cases, safety issues, or clear improvements), make the necessary changes and run relevant verification.',
+      '- If a point is inaccurate, already handled, out of scope, or not worth changing, do not make unnecessary edits—briefly explain why you skipped it.',
+      '- Keep your reply concise, summarizing what you fixed and anything you declined.',
     ].join('\n');
   }
 
   function cancel() {
+    userEpoch += 1;
     if (activeController) {
       activeController.abort(new CancelledError('Review cancelled.'));
       return true;
@@ -645,6 +802,7 @@ export function createSessionReviewer({
   function reset() {
     cancel();
     threadId = null;
+    autoRound = 0;
     pendingTurns = [];
     recentTurns = [];
     lastReview = null;
@@ -660,6 +818,9 @@ export function createSessionReviewer({
       enabled: activeBackend !== 'off',
       backend: activeBackend,
       mode: activeMode,
+      autoApply: activeAutoApply,
+      autoRound,
+      maxAutoRounds: activeMaxAutoRounds,
       model: activeModel || null,
       codexBin,
       running,
@@ -672,8 +833,14 @@ export function createSessionReviewer({
 
   return {
     recordTurn,
-    reviewNow: (opts = {}) => scheduleReview({ ...opts, trigger: 'manual' }),
+    notifyUserActivity,
+    reviewNow: (opts = {}) => {
+      autoRound = 0;
+      return scheduleReview({ ...opts, trigger: 'manual' });
+    },
     setMode,
+    setAutoApply,
+    setMaxAutoRounds,
     buildApplyPrompt,
     cancel,
     reset,

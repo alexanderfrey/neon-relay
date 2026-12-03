@@ -132,7 +132,15 @@ export function createStatusBar(output, initialContext, options = {}) {
         const before = line.slice(0, idx);
         const match = line.slice(idx, idx + reviewer.length);
         const after = line.slice(idx + reviewer.length);
-        const styledRev = reviewerActive ? style.reviewer(match) : style.reviewerSoft(match);
+        let styledRev;
+        if (reviewerActive) {
+          styledRev = style.reviewer(match);
+        } else {
+          const spaceIdx = match.indexOf(' ');
+          styledRev = spaceIdx > 0
+            ? style.reviewer(match.slice(0, spaceIdx)) + style.reviewerSoft(match.slice(spaceIdx))
+            : style.reviewer(match);
+        }
         return (before ? style.muted(before) : '') + styledRev + (after ? style.muted(after) : '');
       }
     }
@@ -1698,7 +1706,17 @@ export function formatReviewCard(review, { width = null, output = process.stderr
       }
     }
   }
-  if (showApplyHint && (review.verdict === 'issues' || review.verdict === 'suggestions')) {
+  if (review.autoApplied) {
+    const roundInfo = review.autoRound && review.maxAutoRounds ? ` (auto-review round ${review.autoRound}/${review.maxAutoRounds})` : '';
+    for (const wrapped of wrapAnsiLine(style.accent(`↻ Sent to Neon${roundInfo}`), innerWidth)) {
+      lines.push(frameRow(wrapped));
+    }
+  } else if (review.autoLimitReached) {
+    const limitText = `Auto-review limit reached (${review.maxAutoRounds}/${review.maxAutoRounds}). Run /review apply to continue.`;
+    for (const wrapped of wrapAnsiLine(style.muted(limitText), innerWidth)) {
+      lines.push(frameRow(wrapped));
+    }
+  } else if (showApplyHint && (review.verdict === 'issues' || review.verdict === 'suggestions')) {
     for (const wrapped of wrapAnsiLine(style.muted('Run /review apply to send this feedback to Neon.'), innerWidth)) {
       lines.push(frameRow(wrapped));
     }
