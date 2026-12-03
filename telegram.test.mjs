@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -1349,4 +1349,74 @@ test('relay supports /stats [range] [metric] and renders a GitHub chart from aud
   assert.match(api.sent.at(-1).text, /Use \/stats/);
 
   await audit.close({ exitReason: 'normal' });
+});
+
+test('relay renders edit_file diff approval cards in Telegram HTML and handles Apply/Decline', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-edit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'note.txt'), 'alpha\nbeta\n');
+
+  let round = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    initialAutoApprove: false,
+    fetchImpl: async () => {
+      round++;
+      if (round === 1) {
+        return makeSseResponse([{
+          candidates: [{
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { id: 'ef1', name: 'edit_file', args: { path: 'note.txt', oldText: 'beta', newText: 'BETA' } } }],
+            },
+            finishReason: 'STOP',
+          }],
+        }]);
+      }
+      return makeSseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: 'Updated note.txt.' }] },
+          finishReason: 'STOP',
+        }],
+      }]);
+    },
+  });
+
+  const api = createFakeTelegramApi();
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({
+    update_id: 210,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'Uppercase beta' },
+  });
+  for (let i = 0; i < 50 && relay.pendingApprovals.size === 0; i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+
+  const approvalMsg = api.sent.find(m => m.text.includes('Edit file'));
+  assert.ok(approvalMsg);
+  assert.equal(approvalMsg.extra?.format, 'html');
+  assert.ok(approvalMsg.text.includes('<code class="language-diff">'));
+  assert.ok(approvalMsg.text.includes('-beta') && approvalMsg.text.includes('+BETA'));
+
+  const applyData = approvalMsg.extra.reply_markup.inline_keyboard[0][0].callback_data;
+  await relay.handleUpdate({
+    update_id: 211,
+    callback_query: { id: 'cb-apply', from: { id: 42 }, data: applyData },
+  });
+  await relay.turnQueue.waitForIdle();
+
+  assert.equal(await readFile(join(dir, 'note.txt'), 'utf8'), 'alpha\nBETA\n');
+  const statusMsg = api.sent.find(m => m.text.includes('Task #1 started'));
+  const finalStatus = api.edits.filter(e => e.messageId === statusMsg.message_id).at(-1);
+  assert.ok(finalStatus.text.includes('<blockquote expandable>'));
+  assert.ok(finalStatus.text.includes('✓ Edit <code>note.txt</code> (+1/-1)'));
 });

@@ -783,3 +783,71 @@ test('status bar renders a coloured reviewer icon when activated and highlights 
   const off = read();
   assert.equal(stripVTControlCharacters(off).includes('◈'), false);
 });
+
+test('formatDiffPreview highlights unified diffs and truncates long diffs cleanly', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const { formatDiffPreview } = await import('./terminal.mjs');
+  const tty = Object.assign(new PassThrough(), { isTTY: true, columns: 100, getColorDepth: () => 24 });
+
+  const sample = [
+    '--- a/app.js',
+    '+++ b/app.js',
+    '@@ -1,3 +1,3 @@',
+    ' const a = 1;',
+    '-const b = 2;',
+    '+const b = 3;',
+    ' const c = 4;',
+  ].join('\n');
+
+  const full = formatDiffPreview(sample, { maxLines: 20, output: tty });
+  assert.equal(full.truncated, false);
+  assert.equal(full.totalLines, 7);
+  assert.match(full.text, /\x1b\[38;2;74;222;128m\+const b = 3;/);
+  assert.match(full.text, /\x1b\[38;2;248;113;113m-const b = 2;/);
+
+  const short = formatDiffPreview(sample, { maxLines: 4, output: tty });
+  assert.equal(short.truncated, true);
+  assert.match(stripVTControlCharacters(short.text), /\+3 more lines; press v to view full diff/);
+});
+
+test('createActivityPanel renders edit_file and write_file steps in live box and collapsed summary', async t => {
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+  const { stripVTControlCharacters } = await import('node:util');
+  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 100, getColorDepth: () => 24 });
+  const snapshots = [];
+  const committed = [];
+  const collapsedEntries = [];
+  const fakeLive = {
+    canLiveRender: true,
+    setLiveBlock(lines) { snapshots.push(lines.map(l => stripVTControlCharacters(l))); },
+    clearLiveBlock() {},
+    commitLiveBlock(lines) { committed.push(lines.map(l => stripVTControlCharacters(l))); },
+  };
+  const panel = createActivityPanel({
+    live: fakeLive,
+    output,
+    taskId: 7,
+    label: 'Refactor helper',
+    animate: true,
+    rememberCollapsed(title, content) {
+      collapsedEntries.push({ title, content });
+      return collapsedEntries.length;
+    },
+  });
+
+  const k1 = panel.startTool({ tool: 'write_file', path: 'src/util.mjs' });
+  assert.ok(snapshots.at(-1).some(l => l.includes('Write · src/util.mjs')));
+  panel.finishTool(k1, { tool: 'write_file', status: 'ok', path: 'src/util.mjs', change: 'added', lines: 12, durationMs: 5 });
+
+  const k2 = panel.startTool({ tool: 'edit_file', path: 'src/app.mjs' });
+  assert.ok(snapshots.at(-1).some(l => l.includes('Edit · src/app.mjs')));
+  panel.finishTool(k2, { tool: 'edit_file', status: 'ok', path: 'src/app.mjs', change: 'modified', additions: 3, deletions: 1, replacements: 1, durationMs: 4 });
+
+  panel.collapse({ status: 'ok' });
+  assert.equal(committed.length, 1);
+  assert.match(committed[0][0], /edited 1 file · wrote 1 file/);
+  assert.match(collapsedEntries[0].content, /\[write\]  src\/util\.mjs \(added · 12 lines/);
+  assert.match(collapsedEntries[0].content, /\[edit\]  src\/app\.mjs \(\+3\/-1/);
+});

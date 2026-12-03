@@ -6,6 +6,8 @@ import { performance } from 'node:perf_hooks';
 import { text as readStreamText } from 'node:stream/consumers';
 import { parseArgs } from 'node:util';
 import {
+  buildFileToolChanges,
+  buildWorkspaceSystemInstruction,
   CancelledError,
   createAgentSession,
   createRedactor,
@@ -17,10 +19,13 @@ import {
   formatUsageDetail,
   getConfigValue,
   isCancelled,
+  loadWorkspaceContext,
   normalizeQuestionArgs,
   parseEffort,
+  parseShellTimeoutSeconds,
   parseUsagePricing,
   readLocalEnv,
+  recordFileToolChanges,
   recordShellFileChanges,
   resolveBackendConfig,
   truncateLabel,
@@ -30,8 +35,8 @@ import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { collectUsageStats, parseStatsArgs, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatReviewCard, formatShellCommand, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
-import { listDirectory, readWorkspaceFile, searchFiles } from './tools.mjs';
+import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatDiffPreview, formatReviewCard, formatShellCommand, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
+import { applyEditWorkspaceFile, applyWriteWorkspaceFile, findFiles, listDirectory, planEditWorkspaceFile, planWriteWorkspaceFile, readWorkspaceFile, searchFiles } from './tools.mjs';
 
 const { values, positionals } = parseArgs({
   options: {
@@ -235,10 +240,11 @@ async function runTool(
       }
       panel?.resume();
     }
+    const timeoutSeconds = parseShellTimeoutSeconds(args?.timeoutSeconds);
     const toolKey = panel?.startTool({ tool: 'shell', command }) ?? null;
-    const progress = panel ? null : beginProgress('Running approved command · 60s timeout');
+    const progress = panel ? null : beginProgress(`Running approved command · ${timeoutSeconds}s timeout`);
     try {
-      const { modelResult, auditDetail, durationMs, fileChanges } = await executeAuditedShellCommand(command, workspace, signal, { audit });
+      const { modelResult, auditDetail, durationMs, fileChanges } = await executeAuditedShellCommand(command, workspace, signal, { audit, timeoutSeconds });
       progress?.stop();
       const changedCount = fileChanges?.hasChanges ? fileChanges.summary.total : 0;
       if (signal?.aborted) {
@@ -283,6 +289,230 @@ async function runTool(
       });
       return modelResult;
     } finally { progress?.stop(); }
+  }
+
+  if (name === 'edit_file' || name === 'write_file') {
+    const plan = name === 'edit_file'
+      ? await planEditWorkspaceFile(workspace, args?.path, {
+          oldText: args?.oldText,
+          newText: args?.newText,
+          replaceAll: args?.replaceAll ?? false,
+          signal,
+        })
+      : await planWriteWorkspaceFile(workspace, args?.path, args?.content, { signal });
+    const previewChanges = buildFileToolChanges(plan);
+    const labelVerb = name === 'edit_file' ? 'Edit file' : 'Write file';
+    const summaryDetail = plan.change === 'added'
+      ? `new file · ${plan.lines} ${plan.lines === 1 ? 'line' : 'lines'}`
+      : plan.change === 'unchanged'
+        ? 'unchanged'
+        : `+${previewChanges.additions}/-${previewChanges.deletions}${name === 'edit_file' && plan.replacements > 1 ? ` · ${plan.replacements} replacements` : ''}`;
+
+    if (autoApprove) {
+      audit?.record('tool.approval', {
+        tool: name,
+        callId,
+        path: plan.path,
+        change: plan.change,
+        decision: 'auto_approved',
+        revealed: true,
+        durationMs: 0,
+      }, callMeta);
+    } else {
+      panel?.pause();
+      activity(labelVerb, `${display(plan.path)} (${summaryDetail})`, step, emit);
+      const preview = formatDiffPreview(previewChanges.diff, { maxLines: 24, output: process.stderr });
+      if (preview.text) emit(preview.text);
+      else if (plan.change === 'unchanged') emit('  ' + ui.muted('(no changes)'));
+      else if (plan.beforeBinary) emit('  ' + ui.muted('(overwriting binary file with UTF-8 text)'));
+
+      const approvalStart = performance.now();
+      if (!ask) {
+        const declinedError = `User declined the ${name === 'edit_file' ? 'edit' : 'file write'}. Do not retry it without new instructions.`;
+        emit('  ' + ui.muted('Edit skipped · pass -y to auto-approve in non-interactive mode'));
+        audit?.record('tool.approval', {
+          tool: name,
+          callId,
+          path: plan.path,
+          change: plan.change,
+          decision: 'skipped_non_interactive',
+          revealed: !preview.truncated,
+          durationMs: 0,
+        }, callMeta);
+        audit?.record('tool.result', {
+          tool: name,
+          callId,
+          path: plan.path,
+          cwd: workspace,
+          status: 'declined',
+          durationMs: 0,
+          error: declinedError,
+        }, callMeta);
+        panel?.finishTool(null, { tool: name, status: 'declined', path: plan.path, change: plan.change, durationMs: 0 });
+        panel?.resume();
+        return { error: declinedError };
+      }
+
+      let revealed = !preview.truncated;
+      const promptVerb = name === 'edit_file' ? 'Apply this edit?' : 'Write this file?';
+      for (;;) {
+        let answer = '';
+        const choices = revealed ? ' [y/N/a] ' : ' [y/N/a/v] ';
+        try {
+          answer = await ask(ui.attention(promptVerb) + choices, signal);
+        } catch (error) {
+          if (isCancelled(error, signal)) {
+            process.stderr.write('\n');
+            emit('  ' + ui.muted('Edit cancelled'));
+            const approvalMs = Math.round(performance.now() - approvalStart);
+            audit?.record('tool.approval', {
+              tool: name,
+              callId,
+              path: plan.path,
+              change: plan.change,
+              decision: 'cancelled',
+              revealed,
+              durationMs: approvalMs,
+            }, callMeta);
+            audit?.record('tool.result', {
+              tool: name,
+              callId,
+              path: plan.path,
+              cwd: workspace,
+              status: 'cancelled',
+              durationMs: 0,
+              error: 'File edit cancelled during approval.',
+            }, callMeta);
+            panel?.finishTool(null, { tool: name, status: 'cancelled', path: plan.path, change: plan.change, durationMs: 0 });
+            throw new CancelledError();
+          }
+          throw error;
+        }
+        const choice = answer.trim().toLowerCase();
+        if (!revealed && (choice === 'v' || choice === 'view')) {
+          revealed = true;
+          const full = formatDiffPreview(previewChanges.diff, { maxLines: 0, output: process.stderr });
+          if (full.text) emit(full.text);
+          continue;
+        }
+        const approvalMs = Math.round(performance.now() - approvalStart);
+        if (choice === 'a' || choice === 'always') {
+          enableAutoApprove?.();
+          emit('  ' + ui.success('✓') + ' Auto-approve enabled for this session (use /auto to turn off).');
+          audit?.record('tool.approval', {
+            tool: name,
+            callId,
+            path: plan.path,
+            change: plan.change,
+            decision: 'approved_always',
+            revealed,
+            durationMs: approvalMs,
+          }, callMeta);
+        } else if (choice !== 'y' && choice !== 'yes') {
+          const declinedError = `User declined the ${name === 'edit_file' ? 'edit' : 'file write'}. Do not retry it without new instructions.`;
+          emit('  ' + ui.muted('Edit declined'));
+          audit?.record('tool.approval', {
+            tool: name,
+            callId,
+            path: plan.path,
+            change: plan.change,
+            decision: 'declined',
+            revealed,
+            durationMs: approvalMs,
+          }, callMeta);
+          audit?.record('tool.result', {
+            tool: name,
+            callId,
+            path: plan.path,
+            cwd: workspace,
+            status: 'declined',
+            durationMs: 0,
+            error: declinedError,
+          }, callMeta);
+          panel?.finishTool(null, { tool: name, status: 'declined', path: plan.path, change: plan.change, durationMs: 0 });
+          panel?.resume();
+          return { error: declinedError };
+        } else {
+          audit?.record('tool.approval', {
+            tool: name,
+            callId,
+            path: plan.path,
+            change: plan.change,
+            decision: 'approved',
+            revealed,
+            durationMs: approvalMs,
+          }, callMeta);
+        }
+        break;
+      }
+      panel?.resume();
+    }
+
+    const toolKey = panel?.startTool({ tool: name, path: plan.path }) ?? null;
+    const applyStart = performance.now();
+    try {
+      const applied = name === 'edit_file'
+        ? await applyEditWorkspaceFile(plan, { signal })
+        : await applyWriteWorkspaceFile(plan, { signal });
+      const durationMs = Math.round(performance.now() - applyStart);
+      const fileChanges = { ...previewChanges, durationMs };
+      if (!panel) {
+        activity(labelVerb, display(applied.path), step, emit);
+        emit('  ' + ui.success('✓') + ' ' + ui.muted(`${summaryDetail} · ${applied.bytes.toLocaleString('en-US')} bytes`));
+      }
+      const payload = name === 'edit_file'
+        ? {
+            path: applied.path,
+            change: applied.change,
+            replacements: applied.replacements,
+            startLine: applied.startLine,
+            endLine: applied.endLine,
+            totalLines: applied.totalLines,
+            additions: fileChanges.additions,
+            deletions: fileChanges.deletions,
+            bytes: applied.bytes,
+          }
+        : {
+            path: applied.path,
+            change: applied.change,
+            created: applied.created,
+            lines: applied.lines,
+            additions: fileChanges.additions,
+            deletions: fileChanges.deletions,
+            bytes: applied.bytes,
+          };
+      audit?.record('tool.result', {
+        tool: name,
+        callId,
+        status: 'ok',
+        durationMs,
+        path: applied.path,
+        change: applied.change,
+        bytes: applied.bytes,
+        additions: fileChanges.additions,
+        deletions: fileChanges.deletions,
+        ...(fileChanges.hasChanges ? { filesChanged: fileChanges.summary.total } : {}),
+        result: payload,
+      }, callMeta);
+      recordFileToolChanges(audit, { tool: name, callId, path: applied.path, workspace, fileChanges, callMeta });
+      if (fileChanges.hasChanges) reportFileChanges?.({ tool: name, path: applied.path, ...fileChanges });
+      panel?.finishTool(toolKey, {
+        tool: name,
+        status: 'ok',
+        path: applied.path,
+        change: applied.change,
+        additions: fileChanges.additions,
+        deletions: fileChanges.deletions,
+        replacements: applied.replacements,
+        lines: applied.lines,
+        bytes: applied.bytes,
+        durationMs,
+      });
+      return payload;
+    } catch (error) {
+      panel?.finishTool(toolKey, { tool: name, status: 'error', path: plan.path, error: error.message });
+      throw error;
+    }
   }
 
   if (name === 'ask_user') {
@@ -362,6 +592,41 @@ async function runTool(
   }
 
   const toolStart = performance.now();
+  if (name === 'find_files') {
+    const toolKey = panel?.startTool({ tool: name, pattern: args?.pattern || '*', path: args?.path || '.' }) ?? null;
+    try {
+      const result = await findFiles(workspace, args, { signal });
+      const durationMs = Math.round(performance.now() - toolStart);
+      if (!panel) {
+        const detail = JSON.stringify(display(result.pattern)) + (result.path !== '.' ? ' in ' + display(result.path) : '');
+        activity('Find files', detail, step, emit);
+        emit('  ' + ui.muted(result.totalMatches + (result.totalMatches === 1 ? ' file' : ' files') + (result.truncated ? ' · truncated' : '')));
+      }
+      const payload = { files: result.files, totalMatches: result.totalMatches, filesScanned: result.filesScanned, truncated: result.truncated };
+      audit?.record('tool.result', {
+        tool: name,
+        callId,
+        status: 'ok',
+        durationMs,
+        path: result.path,
+        pattern: result.pattern,
+        result: payload,
+      }, callMeta);
+      panel?.finishTool(toolKey, {
+        tool: name,
+        status: 'ok',
+        path: result.path,
+        pattern: result.pattern,
+        totalMatches: result.totalMatches,
+        filesScanned: result.filesScanned,
+        durationMs,
+      });
+      return payload;
+    } catch (error) {
+      panel?.finishTool(toolKey, { tool: name, status: 'error', pattern: args?.pattern || '*', error: error.message });
+      throw error;
+    }
+  }
   if (name === 'list_directory') {
     const toolKey = panel?.startTool({ tool: name, path: args?.path || '.' }) ?? null;
     try {
@@ -393,6 +658,7 @@ async function runTool(
       const result = await readWorkspaceFile(workspace, args?.path, {
         startLine: args?.startLine,
         endLine: args?.endLine,
+        lineNumbers: args?.lineNumbers ?? false,
         signal,
       });
       const durationMs = Math.round(performance.now() - toolStart);
@@ -656,6 +922,12 @@ async function main() {
   }
   const reviewerBanner = formatReviewerSummary(reviewerConfig);
 
+  const workspaceContext = await loadWorkspaceContext(workspace);
+  const systemInstruction = buildWorkspaceSystemInstruction(defaultSystemInstruction, workspaceContext);
+  const instructionsBanner = workspaceContext.instructionFiles.length
+    ? workspaceContext.instructionFiles.map(f => `${f.path} (${(f.bytes / 1024).toFixed(1)} KB${f.truncated ? ', truncated' : ''})`).join(', ')
+    : '';
+
   const telegramEnabled = Boolean(values.telegram);
   const interactiveChat = !positionals.length && process.stdin.isTTY;
 
@@ -694,13 +966,14 @@ async function main() {
       interactive: false,
       interface: 'telegram',
       environment,
-      systemInstruction: defaultSystemInstruction,
+      systemInstruction,
       tools: declarations,
     });
     if (baseline) audit.record('workspace.baseline', baseline);
 
     const session = createAgentSession({
       workspace,
+      systemInstruction,
       key,
       provider,
       baseUrl,
@@ -943,6 +1216,7 @@ async function main() {
 
   session = createAgentSession({
     workspace,
+    systemInstruction,
     key,
     provider,
     baseUrl,
@@ -1013,7 +1287,7 @@ async function main() {
     interactive: chat,
     ...(telegramEnabled && { interface: 'terminal+telegram' }),
     environment,
-    systemInstruction: defaultSystemInstruction,
+    systemInstruction,
     tools: declarations,
   });
   if (baseline) audit.record('workspace.baseline', baseline);
@@ -1594,6 +1868,7 @@ async function main() {
       return;
     }
     log(welcome(activeModel, display(workspace), session.getAutoApprove(), session.getEffort(), audit.enabled ? display(audit.filePath) : '', telegramBanner, backendInfo, reviewerBanner));
+    if (instructionsBanner) log('  ' + ui.muted(`instructions · ${display(instructionsBanner)}`));
     if (process.stderr.isTTY && footer?.pinned) log('');
 
     if (telegramEnabled && telegramRelay) {

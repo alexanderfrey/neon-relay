@@ -27,7 +27,7 @@ Neon Relay is a fast, lightweight Node.js 22+ coding agent with **no build step*
 | 💬 | **Native Mobile Controls** | Send text, iPhone voice notes, screenshots, PDFs, or log files. Answer Neon’s `ask_user` questions and `--confirm` shell approvals with tappable inline buttons, cancel live tasks with one tap, and read formatted code blocks + collapsible task logs. |
 | 🎨 | **Truecolor Terminal UX** | Chalk-powered streaming Markdown with syntax-highlighted code blocks & diffs, aligned tables, non-blocking live prompt, collapsible shell commands (`/expand`), and a pinned status bar showing **context size + token usage + USD cost**. |
 | 🧾 | **Audit Log & Dataset Export** | Every session is automatically logged to `~/.neon/audit/` (`neon.audit.v1`) with reasoning traces, tool calls, shell outputs, exit codes, Git/OS snapshots, and 👍/👎 labels—exportable offline to `trajectories` or `shell` JSONL datasets. |
-| ⚡ | **Built for Real Coding Work** | Unlimited tool rounds, parallel read-only tool batching (`list_directory`, `read_file`, `search_files`), automatic context compaction, and strict secret redaction across output, tool results, and logs. |
+| ⚡ | **Built for Real Coding Work** | Unlimited tool rounds, dedicated workspace-sandboxed editing tools (`edit_file`, `write_file`), parallel read-only tool batching (`list_directory`, `find_files`, `read_file`, `search_files` with regex/glob/context), auto-loaded `NEON.md`/`AGENTS.md`/`CLAUDE.md` project instructions, automatic context compaction, and strict secret redaction across output, tool results, and logs. |
 
 ```text
 ◆ Neon  anthropic/claude-sonnet-4 · effort: default  auto-approve
@@ -236,7 +236,7 @@ neon-relay --export-audit ~/.neon/audit \
 | `model.request` / `model.retry` / `model.response` / `model.error` | Context size, retries, reasoning trace (`thoughts`), visible text, tool calls, token usage metadata, latency |
 | `workspace.baseline` | Pre-session working-tree state (Git commit/branch, pre-existing dirty/untracked file diffs, hashes; protected files redacted) |
 | `tool.call` / `tool.approval` / `tool.result` | Tool arguments, parallel flag, approval decision & wait time, structured `read_file` line ranges (`startLine`/`endLine`/`totalLines`), shell command, `cwd`, `exitCode`, `signal`, `timedOut`, `stdout`/`stderr` (up to 64 KiB each), `ask_user` answers |
-| `file.changes` | Exact per-shell file deltas (added/modified/deleted files, unified diffs, SHA-256 hashes, byte counts, Git branch/commit transitions; binaries & protected files safely summarized) |
+| `file.changes` | Exact per-edit and per-shell file deltas (added/modified/deleted files, unified diffs, SHA-256 hashes, byte counts, Git branch/commit transitions; binaries & protected files safely summarized) |
 | `context.compressed` | Inline or background compaction token counts and summary |
 | `session.setting` / `session.reset` | Mid-session `/effort`, `/auto`, `/feedback`, and `/reset` boundaries |
 | `review.request` / `review.result` / `review.error` | Codex reviewer prompts, persistent thread IDs, verdicts (`lgtm`/`suggestions`/`issues`), critiques, and latencies |
@@ -381,7 +381,7 @@ Slash commands execute immediately—even while a background task is running:
 | `telegram.mjs` | Telegram Bot API long-polling relay, HTML/table/expandable formatting, media handling, inline buttons & pickers |
 | `terminal.mjs` | Chalk Truecolor theme, streaming Markdown/code/diff/table renderer, pinned status bar, live prompt redraw engine |
 | `audit.mjs` | Append-only JSONL audit logger, secret/blob sanitization, OS/Git environment capture, offline dataset exporter |
-| `tools.mjs` | Workspace-sandboxed `list_directory`, `read_file`, `search_files`, protected-path filtering, parallel batch scheduler |
+| `tools.mjs` | Workspace-sandboxed `list_directory`, `find_files`, `read_file`, `search_files`, `edit_file`, `write_file`, protected-path filtering, parallel batch scheduler |
 | `context.mjs` | Token accounting, dynamic-threshold context compaction, transcript serialization, background compactor |
 | `queue.mjs` | Non-blocking FIFO turn queue with per-task `AbortController` cancellation |
 | `reviewer.mjs` | Persistent read-only Codex CLI reviewer (`codex exec` / `codex exec resume`), verdict parsing, audit integration |
@@ -392,7 +392,7 @@ Slash commands execute immediately—even while a background task is running:
 - **Strict Telegram allowlist (fail-closed):** Without `TELEGRAM_ALLOWED_USERS`, `--telegram` refuses to run any prompt until your numeric user ID is explicitly allowlisted.
 - **Secret redaction:** API keys (`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `VLLM_API_KEY`, `OPENAI_API_KEY`, `TELEGRAM_BOT_TOKEN`) and common token patterns (`AIza…`, `sk-…`, `ghp_…`, `Bearer …`) are scrubbed from output, tool results, and audit logs; binary media and opaque signatures are stored as SHA-256 digests.
 - **Workspace sandboxing & owner-only logs:** Built-in file tools block workspace traversal and skip sensitive files (`.env*`, `.git`, `.ssh`, `.npmrc`, `id_rsa`, `*.pem`, `*.key`, `*.p12`). Audit directories/files are created with modes `0700`/`0600`.
-- **Shell safety:** Shell commands run with your local user permissions and a 60-second timeout; pass `--confirm` or run `/auto off` anytime to review commands before execution.
+- **Shell safety:** Shell commands run with your local user permissions and a configurable timeout (default 60s, up to 600s); pass `--confirm` or run `/auto off` anytime to review commands before execution.
 
 ---
 

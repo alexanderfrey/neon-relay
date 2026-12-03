@@ -196,6 +196,8 @@ function formatTurnForReview(turn, { maxDiffBudget = 40000 } = {}) {
     for (const batch of turn.fileChanges) {
       if (batch.command) {
         lines.push(`Command: \`${truncateLabel(batch.command, 140)}\``);
+      } else if (batch.tool) {
+        lines.push(`Tool: \`${batch.tool}\``);
       }
       if (batch.git?.commitChanged) {
         lines.push(`Git HEAD changed: ${batch.git.commitBefore?.slice(0, 8) || 'none'} -> ${batch.git.commitAfter?.slice(0, 8) || 'none'}`);

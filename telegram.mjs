@@ -550,6 +550,22 @@ function formatToolStepLine(event) {
       return `• ${mark} Shell (${outcome}): <code>${preview}</code>`;
     }
   }
+  if (event.tool === 'edit_file' || event.tool === 'write_file') {
+    const verb = event.tool === 'write_file' ? 'Write' : 'Edit';
+    const pathHtml = `<code>${escapeHtml(display(event.path || ''))}</code>`;
+    if (event.phase === 'start') return `• ${verb}: ${pathHtml}`;
+    if (event.phase === 'approval_requested') return `• Awaiting approval (${verb.toLowerCase()}): ${pathHtml}`;
+    if (event.phase === 'declined') return `• ${verb} declined: ${pathHtml}`;
+    if (event.phase === 'cancelled') return `• ${verb} cancelled: ${pathHtml}`;
+    if (event.phase === 'done') {
+      const detail = event.change === 'added'
+        ? `added${event.lines ? `, ${event.lines} lines` : ''}`
+        : event.change === 'unchanged'
+          ? 'unchanged'
+          : `+${event.additions ?? 0}/-${event.deletions ?? 0}`;
+      return `• ✓ ${verb} ${pathHtml} (${detail})`;
+    }
+  }
   if (event.tool === 'ask_user') {
     if (event.phase === 'question_requested') return `• Waiting for your answer: <i>${escapeHtml(truncateLabel(display(event.question || ''), 64))}</i>`;
     if (event.phase === 'done') return `• ✓ Answered: ${escapeHtml(truncateLabel(display(event.answer || ''), 64))}`;
@@ -560,6 +576,7 @@ function formatToolStepLine(event) {
       const range = event.partial && event.startLine !== null ? `:${event.startLine}-${event.endLine}` : '';
       return `• Read <code>${escapeHtml(display(event.path) + range)}</code> (${event.bytes.toLocaleString('en-US')} B)`;
     }
+    if (event.tool === 'find_files') return `• Find <code>${escapeHtml(display(event.pattern || '*'))}</code> (${event.totalMatches} ${event.totalMatches === 1 ? 'file' : 'files'})`;
     if (event.tool === 'list_directory') return `• List <code>${escapeHtml(display(event.path))}</code> (${event.total} ${event.total === 1 ? 'entry' : 'entries'})`;
     if (event.tool === 'search_files') return `• Search <code>${escapeHtml(display(event.query || ''))}</code> (${event.totalMatches} ${event.totalMatches === 1 ? 'match' : 'matches'})`;
   }
@@ -756,6 +773,70 @@ export function createTelegramRelay({
     });
   }
 
+  async function requestFileApproval(chatId, { tool, path, change, diff = '', additions = 0, deletions = 0, lines = 0, step, signal }) {
+    const reqId = randomUUID().slice(0, 8);
+    const verb = tool === 'write_file' ? 'Write file' : 'Edit file';
+    const summary = change === 'added'
+      ? `new file · ${lines} ${lines === 1 ? 'line' : 'lines'}`
+      : change === 'unchanged'
+        ? 'unchanged'
+        : `+${additions}/-${deletions}`;
+    const safePath = escapeHtml(display(path || ''));
+    const trimmedDiff = String(diff || '').replace(/\n$/, '');
+    const diffPreview = trimmedDiff.length > 3000 ? trimmedDiff.slice(0, 3000) + '\n…[truncated]' : trimmedDiff;
+    const diffBlock = diffPreview ? `\n\n<pre><code class="language-diff">${escapeHtml(diffPreview)}</code></pre>` : '';
+    const promptHtml = `<b>⚠️ ${verb} (${escapeHtml(step)})?</b>\n<code>${safePath}</code> (${escapeHtml(summary)})${diffBlock}`;
+    const sent = await api.sendMessage(chatId, promptHtml, {
+      format: 'html',
+      reply_markup: {
+        inline_keyboard: [[
+          { text: '✅ Apply', callback_data: `ap:${reqId}:y` },
+          { text: '⚡ Always', callback_data: `ap:${reqId}:a` },
+          { text: '❌ Decline', callback_data: `ap:${reqId}:n` },
+        ]],
+      },
+    });
+    const messageId = sent.at(-1)?.message_id ?? null;
+
+    return new Promise((resolveApproval, rejectApproval) => {
+      const cleanup = () => {
+        pendingApprovals.delete(reqId);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        if (messageId) {
+          api.editMessageText(
+            chatId,
+            messageId,
+            `<b>⛔ Cancelled ${verb.toLowerCase()} (${escapeHtml(step)})</b>\n<code>${safePath}</code> (${escapeHtml(summary)})`,
+            { parse_mode: 'HTML' },
+          ).catch(() => {});
+        }
+        rejectApproval(new CancelledError());
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      pendingApprovals.set(reqId, {
+        kind: 'file',
+        chatId,
+        messageId,
+        step,
+        summaryHtml: `<code>${safePath}</code> (${escapeHtml(summary)})`,
+        resolve(decision) {
+          cleanup();
+          resolveApproval({ decision, revealed: true });
+        },
+        cancel() {
+          onAbort();
+        },
+      });
+    });
+  }
+
   async function requestUserQuestion(chatId, { question, options = [], step, signal }) {
     const reqId = randomUUID().slice(0, 8);
     const promptHtml = formatQuestionHtml(question, options);
@@ -902,7 +983,7 @@ export function createTelegramRelay({
             flushStatus(false).catch(() => {});
           },
           onToolEvent(event) {
-            if (event.tool === 'shell' && event.phase === 'approval_requested') {
+            if ((event.tool === 'shell' || event.tool === 'edit_file' || event.tool === 'write_file') && event.phase === 'approval_requested') {
               onPhase?.('Telegram · approval', null, session.getUsage?.());
             } else if (event.tool === 'ask_user' && event.phase === 'question_requested') {
               onPhase?.('Telegram · question', null, session.getUsage?.());
@@ -912,6 +993,13 @@ export function createTelegramRelay({
             if (event.tool === 'shell' && (event.phase === 'done' || event.phase === 'declined' || event.phase === 'cancelled')) {
               const last = stepLines.at(-1) || '';
               if (last.startsWith('• Shell:') || last.startsWith('• Awaiting approval:')) {
+                stepLines[stepLines.length - 1] = line;
+              } else {
+                stepLines.push(line);
+              }
+            } else if ((event.tool === 'edit_file' || event.tool === 'write_file') && (event.phase === 'done' || event.phase === 'declined' || event.phase === 'cancelled')) {
+              const last = stepLines.at(-1) || '';
+              if (last.startsWith('• Edit:') || last.startsWith('• Write:') || last.startsWith('• Awaiting approval (')) {
                 stepLines[stepLines.length - 1] = line;
               } else {
                 stepLines.push(line);
@@ -940,6 +1028,7 @@ export function createTelegramRelay({
             onPhase?.(null, next, session.getUsage?.());
           },
           requestShellApproval: opts => requestShellApproval(chatId, opts),
+          requestFileApproval: opts => requestFileApproval(chatId, opts),
           requestUserQuestion: opts => requestUserQuestion(chatId, opts),
           shouldStartBackgroundCompact: () => !turnQueue.snapshot().pendingCount,
         },
@@ -1398,8 +1487,13 @@ export function createTelegramRelay({
         : code === 'a'
           ? `⚡ Approved & auto-approve enabled (${pending.step})`
           : `❌ Declined (${pending.step})`;
-      const statusHtml = `<b>${escapeHtml(statusTitle)}</b>\n<pre><code class="language-sh">${escapeHtml(pending.commandPreview)}</code></pre>`;
-      await api.answerCallbackQuery(queryId, code === 'n' ? 'Command declined' : 'Command approved');
+      const statusHtml = pending.kind === 'file'
+        ? `<b>${escapeHtml(statusTitle)}</b>\n${pending.summaryHtml}`
+        : `<b>${escapeHtml(statusTitle)}</b>\n<pre><code class="language-sh">${escapeHtml(pending.commandPreview)}</code></pre>`;
+      const toast = pending.kind === 'file'
+        ? (code === 'n' ? 'Edit declined' : 'Edit approved')
+        : (code === 'n' ? 'Command declined' : 'Command approved');
+      await api.answerCallbackQuery(queryId, toast);
       if (pending.messageId) {
         await api.editMessageText(pending.chatId, pending.messageId, statusHtml, { parse_mode: 'HTML' }).catch(() => {});
       }

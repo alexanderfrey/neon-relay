@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { createAgentSession } from './agent.mjs';
+import { buildWorkspaceSystemInstruction, createAgentSession, executeShellCommand, loadWorkspaceContext } from './agent.mjs';
 import {
   auditSchemaVersion,
   buildShellSteps,
@@ -593,4 +593,215 @@ test('createAgentSession audits structured read_file line ranges and per-shell f
   assert.ok(shellSteps[0].fileChanges);
   assert.equal(shellSteps[0].fileChanges.summary.modified, 1);
   assert.match(shellSteps[0].fileChanges.files[0].diff, /-beta\n\+BETA/);
+});
+
+test('createAgentSession executes write_file and edit_file with audit file.changes, turnSummary, and confirm approval', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-file-tools-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const auditPath = join(dir, 'audit.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, redact: s => s });
+  audit.record('session.start', { model: 'gemini-4-neon', effort: 'default', workspace: dir });
+  function sseResponse(payloads) {
+    const body = payloads.map(p => `data: ${JSON.stringify(p)}\n\n`).join('');
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  }
+
+  let callCount = 0;
+  const fetchImpl = async () => {
+    callCount++;
+    if (callCount === 1) {
+      return sseResponse([{
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [{ functionCall: { id: 'w1', name: 'write_file', args: { path: 'src/greeter.js', content: 'export function hi() {\n  return "hello";\n}\n' } } }],
+          },
+          finishReason: 'STOP',
+        }],
+      }]);
+    }
+    if (callCount === 2) {
+      return sseResponse([{
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [{ functionCall: { id: 'e1', name: 'edit_file', args: { path: 'src/greeter.js', oldText: 'return "hello";', newText: 'return "hi there";' } } }],
+          },
+          finishReason: 'STOP',
+        }],
+      }]);
+    }
+    if (callCount === 3) {
+      return sseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: 'Created and updated src/greeter.js.' }] },
+          finishReason: 'STOP',
+        }],
+      }]);
+    }
+    if (callCount === 4) {
+      return sseResponse([{
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [{ functionCall: { id: 'e2', name: 'edit_file', args: { path: 'src/greeter.js', oldText: 'hi there', newText: 'declined' } } }],
+          },
+          finishReason: 'STOP',
+        }],
+      }]);
+    }
+    return sseResponse([{
+      candidates: [{
+        content: { role: 'model', parts: [{ text: 'Understood, left file unchanged.' }] },
+        finishReason: 'STOP',
+      }],
+    }]);
+  };
+
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    audit,
+    initialAutoApprove: true,
+    fetchImpl,
+  });
+
+  const turn1 = await session.turn([{ text: 'Create greeter and update greeting' }]);
+  assert.equal(turn1.replyText, 'Created and updated src/greeter.js.');
+  assert.equal(turn1.turnSummary.filesChangedCount, 2);
+  assert.ok(turn1.turnSummary.steps.some(s => s.startsWith('write_file src/greeter.js (added')));
+  assert.ok(turn1.turnSummary.steps.some(s => s.startsWith('edit_file src/greeter.js (+1/-1)')));
+  assert.equal(await readFile(join(dir, 'src/greeter.js'), 'utf8'), 'export function hi() {\n  return "hi there";\n}\n');
+
+  // Confirm mode decline leaves file untouched
+  session.setAutoApprove(false);
+  const approvalSeen = [];
+  const turn2 = await session.turn([{ text: 'Change greeting again' }], undefined, {}, {
+    requestFileApproval: async req => {
+      approvalSeen.push(req);
+      return { decision: 'declined', revealed: true };
+    },
+  });
+  assert.equal(turn2.replyText, 'Understood, left file unchanged.');
+  assert.equal(turn2.turnSummary.filesChangedCount, 0);
+  assert.equal(approvalSeen.length, 1);
+  assert.equal(approvalSeen[0].tool, 'edit_file');
+  assert.match(approvalSeen[0].diff, /-  return "hi there";\n\+  return "declined";/);
+  assert.equal(await readFile(join(dir, 'src/greeter.js'), 'utf8'), 'export function hi() {\n  return "hi there";\n}\n');
+
+  await audit.close({ exitReason: 'normal' });
+  const events = parseAuditJsonl(await readFile(auditPath, 'utf8'));
+  const fileChangeEvents = events.filter(e => e.type === 'file.changes');
+  assert.equal(fileChangeEvents.length, 2);
+  assert.equal(fileChangeEvents[0].data.tool, 'write_file');
+  assert.equal(fileChangeEvents[0].data.files[0].change, 'added');
+  assert.equal(fileChangeEvents[1].data.tool, 'edit_file');
+  assert.match(fileChangeEvents[1].data.files[0].diff, /-  return "hello";\n\+  return "hi there";/);
+
+  const declinedResult = events.find(e => e.type === 'tool.result' && e.data.tool === 'edit_file' && e.data.status === 'declined');
+  assert.ok(declinedResult);
+
+  // Trajectories include file changes; shell-only exporter stays empty
+  const trajectories = buildTrajectories(events);
+  assert.equal(trajectories[0].stats.fileChangeEvents, 2);
+  assert.equal(trajectories[0].stats.filesChanged, 2);
+  const shellSteps = buildShellSteps(events);
+  assert.equal(shellSteps.length, 0);
+});
+
+test('loadWorkspaceContext loads project instructions, deduplicates symlinks, caps size, and builds system prompt', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-ws-ctx-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(join(dir, 'AGENTS.md'), 'Always run npm test after edits.\n');
+  await symlink(join(dir, 'AGENTS.md'), join(dir, 'CLAUDE.md'));
+  await writeFile(join(dir, 'NEON.md'), 'Use strict ESM.\n');
+
+  const ctx = await loadWorkspaceContext(dir);
+  assert.deepEqual(ctx.instructionFiles.map(f => f.path), ['NEON.md', 'AGENTS.md']);
+  const prompt = buildWorkspaceSystemInstruction('Base prompt.', ctx);
+  assert.match(prompt, /Base prompt\./);
+  assert.match(prompt, /Workspace environment:/);
+  assert.match(prompt, /Project instructions from NEON\.md:\nUse strict ESM\./);
+  assert.match(prompt, /Project instructions from AGENTS\.md:\nAlways run npm test after edits\./);
+  assert.equal(prompt.includes('CLAUDE.md'), false);
+
+  // Byte cap truncates cleanly
+  const capped = await loadWorkspaceContext(dir, { maxInstructionBytes: 20 });
+  assert.equal(capped.instructionFiles.length, 2);
+  assert.equal(capped.instructionFiles[1].truncated, true);
+  assert.match(capped.instructionsText, /truncated AGENTS\.md/);
+});
+
+test('executeShellCommand preserves head+tail on large output without maxBuffer crash and honors timeoutSeconds', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-shell-smart-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // Large >200 KiB output: preserves FIRST_MARKER and LAST_MARKER without maxBuffer error
+  const bigRes = await executeShellCommand(
+    'node -e "console.log(\\"FIRST_ERROR_MARKER\\"); for (let i = 0; i < 6000; i++) console.log(\\"noise-line-\\" + i + \\"-xxxxxxxxxxxxxxxxxxxxxxxx\\"); console.log(\\"FINAL_SUMMARY_MARKER\\");"',
+    dir,
+  );
+  assert.equal(bigRes.modelResult.exitCode, 0);
+  assert.ok(bigRes.modelResult.stdout.includes('FIRST_ERROR_MARKER'));
+  assert.ok(bigRes.modelResult.stdout.includes('FINAL_SUMMARY_MARKER'));
+  assert.ok(bigRes.modelResult.stdout.includes('truncated'));
+  assert.ok(bigRes.auditDetail.stdoutBytes > 200_000);
+  assert.equal(bigRes.auditDetail.stdoutTruncated, true);
+
+  // Configurable short timeout
+  const timedRes = await executeShellCommand('sleep 5', dir, undefined, { timeoutSeconds: 1 });
+  assert.equal(timedRes.modelResult.timedOut, true);
+  assert.equal(timedRes.auditDetail.timedOut, true);
+  assert.equal(timedRes.auditDetail.timeoutSeconds, 1);
+  assert.match(timedRes.modelResult.error, /timed out after 1s/i);
+});
+
+test('createAgentSession runs find_files, numbered read_file, and regex search_files in a parallel batch', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-batch-new-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'src'), { recursive: true });
+  await writeFile(join(dir, 'src/index.mjs'), 'const alpha = 1;\nexport const beta = 2;\n');
+
+  let round = 0;
+  const fetchImpl = async () => {
+    round++;
+    if (round === 1) {
+      const body = `data: ${JSON.stringify({
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [
+              { functionCall: { id: 'f1', name: 'find_files', args: { pattern: '*.mjs' } } },
+              { functionCall: { id: 'r1', name: 'read_file', args: { path: 'src/index.mjs', lineNumbers: true } } },
+              { functionCall: { id: 's1', name: 'search_files', args: { query: 'export\\s+const', regex: true, glob: '*.mjs', context: 1 } } },
+            ],
+          },
+          finishReason: 'STOP',
+        }],
+      })}\n\n`;
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    const body = `data: ${JSON.stringify({
+      candidates: [{
+        content: { role: 'model', parts: [{ text: 'Inspected src/index.mjs.' }] },
+        finishReason: 'STOP',
+      }],
+    })}\n\n`;
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+
+  const session = createAgentSession({ workspace: dir, key: 'k', fetchImpl });
+  const res = await session.turn([{ text: 'Find and inspect mjs files' }]);
+  assert.equal(res.replyText, 'Inspected src/index.mjs.');
+  assert.equal(res.toolCalls, 3);
+  assert.ok(res.turnSummary.steps.some(s => s.includes('find_files "*.mjs" -> 1 files')));
+
+  const toolMsg = session.getContext().contents.find(m => m.role === 'user' && m.parts.some(p => p.functionResponse));
+  const readResp = toolMsg.parts.find(p => p.functionResponse?.name === 'read_file').functionResponse.response;
+  assert.equal(readResp.text, '1|const alpha = 1;\n2|export const beta = 2;\n');
+  const searchResp = toolMsg.parts.find(p => p.functionResponse?.name === 'search_files').functionResponse.response;
+  assert.equal(searchResp.totalMatches, 1);
+  assert.deepEqual(searchResp.matches[0].before, ['const alpha = 1;']);
 });

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { executeToolCalls, groupToolCalls, readWorkspaceFile, searchFiles } from './tools.mjs';
+import { editWorkspaceFile, executeToolCalls, findFiles, globToRegExp, groupToolCalls, readWorkspaceFile, searchFiles, writeWorkspaceFile } from './tools.mjs';
 
 test('groups consecutive read-only calls into parallel batches with shell as a barrier', () => {
   const calls = [
@@ -217,4 +217,219 @@ test('readWorkspaceFile supports full reads, 1-based line ranges, large-file sli
   await assert.rejects(readWorkspaceFile(dir, 'sample.txt', { startLine: 4, endLine: 2 }), /greater than or equal/i);
   await assert.rejects(readWorkspaceFile(dir, 'sample.txt', { endLine: 1.5 }), /positive integer/i);
   await assert.rejects(readWorkspaceFile(dir, '.env', { startLine: 1, endLine: 1 }), /protected/i);
+});
+
+test('groups edit_file and write_file as sequential barriers between parallel read batches', () => {
+  const calls = [
+    { name: 'read_file', args: { path: 'a.txt' } },
+    { name: 'search_files', args: { query: 'x' } },
+    { name: 'edit_file', args: { path: 'a.txt', oldText: 'a', newText: 'b' } },
+    { name: 'write_file', args: { path: 'c.txt', content: 'hi' } },
+    { name: 'read_file', args: { path: 'a.txt' } },
+    { name: 'read_file', args: { path: 'c.txt' } },
+  ];
+  const batches = groupToolCalls(calls);
+  assert.deepEqual(batches.map(b => [b.parallel, b.items.map(i => i.index)]), [
+    [true, [0, 1]],
+    [false, [2]],
+    [false, [3]],
+    [true, [4, 5]],
+  ]);
+});
+
+test('writeWorkspaceFile creates nested files, overwrites, detects unchanged, and enforces workspace & protected guards', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-write-'));
+  const outside = await mkdtemp(join(tmpdir(), 'neon-outside-'));
+  t.after(() => Promise.all([
+    rm(dir, { recursive: true, force: true }),
+    rm(outside, { recursive: true, force: true }),
+  ]));
+
+  // Create new file with nested directories
+  const added = await writeWorkspaceFile(dir, 'src/nested/hello.txt', 'line1\nline2\n');
+  assert.equal(added.path, 'src/nested/hello.txt');
+  assert.equal(added.change, 'added');
+  assert.equal(added.created, true);
+  assert.equal(added.lines, 2);
+  assert.equal(await readFile(join(dir, 'src/nested/hello.txt'), 'utf8'), 'line1\nline2\n');
+
+  // Unchanged write
+  const same = await writeWorkspaceFile(dir, 'src/nested/hello.txt', 'line1\nline2\n');
+  assert.equal(same.change, 'unchanged');
+  assert.equal(same.created, false);
+
+  // Overwrite existing file
+  const modified = await writeWorkspaceFile(dir, 'src/nested/hello.txt', 'updated\n');
+  assert.equal(modified.change, 'modified');
+  assert.equal(modified.beforeText, 'line1\nline2\n');
+  assert.equal(modified.afterText, 'updated\n');
+  assert.equal(await readFile(join(dir, 'src/nested/hello.txt'), 'utf8'), 'updated\n');
+
+  // Security guards: traversal, protected paths, symlink escapes, directory target
+  await assert.rejects(writeWorkspaceFile(dir, '../escape.txt', 'x'), /outside|protected/i);
+  await assert.rejects(writeWorkspaceFile(dir, '.env', 'SECRET=1'), /protected/i);
+  await assert.rejects(writeWorkspaceFile(dir, 'sub/.env.local', 'SECRET=1'), /protected/i);
+  await assert.rejects(writeWorkspaceFile(dir, 'src/nested', 'nope'), /regular file/i);
+  await assert.rejects(writeWorkspaceFile(dir, 'src/nested/hello.txt/child.txt', 'nope'), /not a directory/i);
+
+  await symlink(outside, join(dir, 'escape-dir'));
+  await assert.rejects(writeWorkspaceFile(dir, 'escape-dir/sub/pwn.txt', 'x'), /outside|protected/i);
+
+  await symlink(join(outside, 'dangling.txt'), join(dir, 'dangling-link.txt'));
+  await assert.rejects(writeWorkspaceFile(dir, 'dangling-link.txt', 'x'), /symbolic link|outside/i);
+});
+
+test('editWorkspaceFile supports unique replace, replaceAll, literal $, CRLF preservation, and rejects invalid/ambiguous edits', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-edit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(join(dir, 'app.js'), 'const a = 1;\nconst b = 2;\nconst c = a + b;\n');
+  await writeFile(join(dir, 'dup.txt'), 'foo\nbar\nfoo\n');
+  await writeFile(join(dir, 'win.txt'), 'one\r\ntwo\r\nthree\r\n');
+  await writeFile(join(dir, 'bin.dat'), Buffer.from([0, 1, 2, 3]));
+  await writeFile(join(dir, '.env'), 'KEY=old\n');
+
+  // Unique replacement including literal $& (must not be treated as RegExp backref)
+  const r1 = await editWorkspaceFile(dir, 'app.js', {
+    oldText: 'const b = 2;',
+    newText: 'const b = "$&";',
+  });
+  assert.equal(r1.path, 'app.js');
+  assert.equal(r1.replacements, 1);
+  assert.equal(r1.startLine, 2);
+  assert.equal(r1.endLine, 2);
+  assert.equal(await readFile(join(dir, 'app.js'), 'utf8'), 'const a = 1;\nconst b = "$&";\nconst c = a + b;\n');
+
+  // Ambiguous match rejected unless replaceAll: true
+  await assert.rejects(
+    editWorkspaceFile(dir, 'dup.txt', { oldText: 'foo', newText: 'baz' }),
+    /matched 2 times/i,
+  );
+  const r2 = await editWorkspaceFile(dir, 'dup.txt', { oldText: 'foo', newText: 'baz', replaceAll: true });
+  assert.equal(r2.replacements, 2);
+  assert.equal(await readFile(join(dir, 'dup.txt'), 'utf8'), 'baz\nbar\nbaz\n');
+
+  // CRLF preservation when oldText/newText use LF
+  const r3 = await editWorkspaceFile(dir, 'win.txt', { oldText: 'one\ntwo', newText: 'ONE\nTWO' });
+  assert.equal(r3.replacements, 1);
+  assert.equal(await readFile(join(dir, 'win.txt'), 'utf8'), 'ONE\r\nTWO\r\nthree\r\n');
+
+  // Validation & error guards
+  await assert.rejects(editWorkspaceFile(dir, 'app.js', { oldText: 'missing', newText: 'x' }), /not found/i);
+  await assert.rejects(editWorkspaceFile(dir, 'app.js', { oldText: 'const a = 1;', newText: 'const a = 1;' }), /must differ/i);
+  await assert.rejects(editWorkspaceFile(dir, 'bin.dat', { oldText: 'a', newText: 'b' }), /binary/i);
+  await assert.rejects(editWorkspaceFile(dir, '.env', { oldText: 'old', newText: 'new' }), /protected/i);
+});
+
+test('findFiles discovers files recursively by glob, skips ignored/protected paths, and batches in parallel', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-find-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await mkdir(join(dir, 'src/nested'), { recursive: true });
+  await mkdir(join(dir, 'node_modules/pkg'), { recursive: true });
+  await writeFile(join(dir, 'src/app.mjs'), 'export const a = 1;\n');
+  await writeFile(join(dir, 'src/nested/util.ts'), 'export const b = 2;\n');
+  await writeFile(join(dir, 'src/nested/util.test.ts'), '// test\n');
+  await writeFile(join(dir, 'README.md'), '# Hi\n');
+  await writeFile(join(dir, '.env.local'), 'SECRET=1\n');
+  await writeFile(join(dir, 'node_modules/pkg/index.mjs'), '// ignored\n');
+
+  const all = await findFiles(dir, {});
+  assert.deepEqual(all.files, ['README.md', 'src/app.mjs', 'src/nested/util.test.ts', 'src/nested/util.ts']);
+  assert.equal(all.truncated, false);
+
+  const braces = await findFiles(dir, { pattern: '*.{mjs,md}' });
+  assert.deepEqual(braces.files, ['README.md', 'src/app.mjs']);
+
+  const pathGlob = await findFiles(dir, { pattern: 'src/**/*.test.ts' });
+  assert.deepEqual(pathGlob.files, ['src/nested/util.test.ts']);
+
+  const capped = await findFiles(dir, { pattern: '*', maxResults: 2 });
+  assert.equal(capped.files.length, 2);
+  assert.equal(capped.totalMatches, 4);
+  assert.equal(capped.truncated, true);
+
+  // Parallel batching includes find_files alongside read_file/search_files
+  const batches = groupToolCalls([
+    { name: 'find_files', args: { pattern: '*.mjs' } },
+    { name: 'read_file', args: { path: 'README.md' } },
+    { name: 'edit_file', args: { path: 'README.md', oldText: 'Hi', newText: 'Hey' } },
+  ]);
+  assert.deepEqual(batches.map(b => [b.parallel, b.items.map(i => i.index)]), [
+    [true, [0, 1]],
+    [false, [2]],
+  ]);
+});
+
+test('searchFiles supports regex, caseSensitive, glob filtering, and surrounding context lines', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-search-adv-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await mkdir(join(dir, 'src'), { recursive: true });
+  await writeFile(join(dir, 'src/app.mjs'), 'line1\nexport function fetchUser() {\n  return 42;\n}\nline5\n');
+  await writeFile(join(dir, 'src/app.txt'), 'export function FETCHUSER() {}\n');
+
+  // Regex + glob + context lines
+  const res = await searchFiles(dir, {
+    query: 'function\\s+fetch\\w+\\(',
+    regex: true,
+    glob: '*.mjs',
+    context: 1,
+  });
+  assert.equal(res.totalMatches, 1);
+  assert.equal(res.matches[0].path, 'src/app.mjs');
+  assert.equal(res.matches[0].line, 2);
+  assert.deepEqual(res.matches[0].before, ['line1']);
+  assert.deepEqual(res.matches[0].after, ['  return 42;']);
+
+  // Case-sensitive search
+  const cs = await searchFiles(dir, { query: 'FETCHUSER', caseSensitive: true });
+  assert.equal(cs.totalMatches, 1);
+  assert.equal(cs.matches[0].path, 'src/app.txt');
+
+  // Invalid regex rejected cleanly
+  await assert.rejects(searchFiles(dir, { query: '[unclosed', regex: true }), /Invalid regular expression/i);
+  assert.equal(globToRegExp('*.mjs').test('src/foo.mjs'), true);
+  assert.equal(globToRegExp('*.mjs').test('src/foo.ts'), false);
+});
+
+test('readWorkspaceFile supports optional lineNumbers prefix for full and partial slices', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-read-ln-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const lines = Array.from({ length: 12 }, (_, i) => `row ${i + 1}\n`).join('');
+  await writeFile(join(dir, 'nums.txt'), lines);
+
+  const full = await readWorkspaceFile(dir, 'nums.txt', { lineNumbers: true });
+  assert.equal(full.lineNumbers, true);
+  assert.ok(full.text.startsWith(' 1|row 1\n 2|row 2\n'));
+  assert.ok(full.text.includes('12|row 12\n'));
+
+  const slice = await readWorkspaceFile(dir, 'nums.txt', { startLine: 9, endLine: 11, lineNumbers: true });
+  assert.equal(slice.text, ' 9|row 9\n10|row 10\n11|row 11\n');
+});
+
+test('editWorkspaceFile reports exact line numbers on ambiguous matches and near-miss hints on whitespace drift', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-edit-diag-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(join(dir, 'diag.js'), [
+    'const x = 1;',
+    'function run() {',
+    '    return computeValue(42);',
+    '}',
+    'const x = 1;',
+  ].join('\n') + '\n');
+
+  // Ambiguous match includes exact matching line numbers
+  await assert.rejects(
+    editWorkspaceFile(dir, 'diag.js', { oldText: 'const x = 1;', newText: 'const x = 2;' }),
+    /matched 2 times.*at lines 1, 5/i,
+  );
+
+  // Indentation drift points directly to line 3
+  await assert.rejects(
+    editWorkspaceFile(dir, 'diag.js', { oldText: '      return computeValue(42);', newText: '      return 0;' }),
+    /similar line\(s\) found at line 3/i,
+  );
 });

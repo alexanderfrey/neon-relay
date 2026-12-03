@@ -1317,6 +1317,21 @@ function formatDurationShort(ms) {
   return Math.round(secs) + 's';
 }
 
+export function formatDiffPreview(diff, { maxLines = 24, output = process.stderr } = {}) {
+  const c = new Chalk({ level: detectColorLevel(output) });
+  const raw = String(diff || '').replace(/\r\n/g, '\n').replace(/\n$/, '');
+  if (!raw) return { text: '', truncated: false, totalLines: 0 };
+  const allLines = raw.split('\n');
+  const truncated = maxLines > 0 && allLines.length > maxLines;
+  const shown = truncated ? allLines.slice(0, maxLines) : allLines;
+  const rendered = shown.map(line => '  ' + highlightCodeLine(display(line), 'diff', c));
+  if (truncated) {
+    const omitted = allLines.length - maxLines;
+    rendered.push('  ' + c.dim(`… (+${omitted} more ${omitted === 1 ? 'line' : 'lines'}; press v to view full diff)`));
+  }
+  return { text: rendered.join('\n'), truncated, totalLines: allLines.length };
+}
+
 export function createActivityPanel({
   live = null,
   output = process.stderr,
@@ -1356,8 +1371,31 @@ export function createActivityPanel({
       const scope = step.path && step.path !== '.' ? ` in ${step.path}` : '';
       return `[search]  ${JSON.stringify(step.query || '')}${scope} · ${step.totalMatches ?? 0} matches across ${step.filesScanned ?? 0} files${dur}`;
     }
+    if (step.tool === 'find_files') {
+      const scope = step.path && step.path !== '.' ? ` in ${step.path}` : '';
+      return `[find]  ${JSON.stringify(step.pattern || '*')}${scope} · ${step.totalMatches ?? 0} files${dur}`;
+    }
     if (step.tool === 'list_directory') {
       return `[list]  ${step.path} · ${step.total ?? 0} entries${dur}`;
+    }
+    if (step.tool === 'edit_file') {
+      if (step.status === 'declined' || step.status === 'cancelled') {
+        return `[edit: ${step.status}]  ${step.path}`;
+      }
+      const delta = `+${step.additions ?? 0}/-${step.deletions ?? 0}`;
+      const reps = step.replacements > 1 ? ` · ${step.replacements} replacements` : '';
+      return `[edit]  ${step.path} (${delta}${reps})${dur}`;
+    }
+    if (step.tool === 'write_file') {
+      if (step.status === 'declined' || step.status === 'cancelled') {
+        return `[write: ${step.status}]  ${step.path}`;
+      }
+      const detail = step.change === 'added'
+        ? `added · ${step.lines ?? 0} lines`
+        : step.change === 'unchanged'
+          ? 'unchanged'
+          : `modified · +${step.additions ?? 0}/-${step.deletions ?? 0}`;
+      return `[write]  ${step.path} (${detail})${dur}`;
     }
     if (step.tool === 'shell') {
       const badge = step.status === 'ok'
@@ -1380,6 +1418,7 @@ export function createActivityPanel({
     const reads = [];
     const searches = [];
     const lists = [];
+    const edits = [];
     const shells = [];
     const asks = [];
     const errors = [];
@@ -1395,8 +1434,12 @@ export function createActivityPanel({
         reads.push(`${step.path}${range}`);
       } else if (step.tool === 'search_files') {
         searches.push(step.query || '');
+      } else if (step.tool === 'find_files') {
+        lists.push(step.pattern || '*');
       } else if (step.tool === 'list_directory') {
         lists.push(step.path || '.');
+      } else if (step.tool === 'edit_file' || step.tool === 'write_file') {
+        edits.push(step);
       } else if (step.tool === 'shell') {
         shells.push(step);
         filesChanged += Number(step.filesChanged) || 0;
@@ -1405,7 +1448,7 @@ export function createActivityPanel({
       }
     }
 
-    return { reads, searches, lists, shells, asks, errors, filesChanged };
+    return { reads, searches, lists, edits, shells, asks, errors, filesChanged };
   }
 
   function renderLiveLines() {
@@ -1450,6 +1493,28 @@ export function createActivityPanel({
       rows.push(frameRow(`${style.success('✓')} ${style.muted(fitPlain(inspectParts.join(' · '), innerWidth - 2))}`));
     }
 
+    if (stats.edits.length) {
+      const declinedEdits = stats.edits.filter(e => e.status === 'declined').length;
+      if (stats.edits.length === 1) {
+        const e = stats.edits[0];
+        const verb = e.tool === 'write_file' ? 'write' : 'edit';
+        const mark = e.status === 'ok' ? style.success('✓') : style.muted('–');
+        const detail = e.status === 'declined'
+          ? 'declined'
+          : e.change === 'added'
+            ? `added, ${e.lines ?? 0} lines`
+            : e.change === 'unchanged'
+              ? 'unchanged'
+              : `+${e.additions ?? 0}/-${e.deletions ?? 0}`;
+        rows.push(frameRow(`${mark} ${style.muted(fitPlain(`${verb} ${e.path} (${detail})`, innerWidth - 2))}`));
+      } else {
+        const paths = stats.edits.map(e => e.path || 'file');
+        const mark = declinedEdits > 0 ? style.attention('!') : style.success('✓');
+        const suffix = declinedEdits ? ` · ${declinedEdits} declined` : '';
+        rows.push(frameRow(`${mark} ${style.muted(fitPlain(`edited ${stats.edits.length} files (${summarizeNames(paths, 2)})${suffix}`, innerWidth - 2))}`));
+      }
+    }
+
     if (stats.shells.length) {
       const okCount = stats.shells.filter(s => s.status === 'ok').length;
       const failCount = stats.shells.filter(s => s.status === 'error').length;
@@ -1485,10 +1550,16 @@ export function createActivityPanel({
       const item = activeList[0];
       const activeLabel = item.tool === 'shell'
         ? `Shell · ${item.command}`
+        : item.tool === 'edit_file'
+          ? `Edit · ${item.path || ''}`
+        : item.tool === 'write_file'
+          ? `Write · ${item.path || ''}`
         : item.tool === 'read_file'
           ? `Read · ${item.path}${item.startLine ? `:${item.startLine}-${item.endLine ?? ''}` : ''}`
           : item.tool === 'search_files'
             ? `Search · ${JSON.stringify(item.query || '')}`
+            : item.tool === 'find_files'
+              ? `Find · ${item.pattern || '*'}`
             : item.tool === 'list_directory'
               ? `List · ${item.path || '.'}`
               : item.tool;
@@ -1586,6 +1657,15 @@ export function createActivityPanel({
     if (stats.reads.length) parts.push(`read ${stats.reads.length} ${stats.reads.length === 1 ? 'file' : 'files'}`);
     if (stats.searches.length) parts.push(`${stats.searches.length} ${stats.searches.length === 1 ? 'search' : 'searches'}`);
     if (stats.lists.length) parts.push(`${stats.lists.length} ${stats.lists.length === 1 ? 'list' : 'lists'}`);
+    if (stats.edits.length) {
+      const editCount = stats.edits.filter(e => e.tool === 'edit_file').length;
+      const writeCount = stats.edits.filter(e => e.tool === 'write_file').length;
+      const declinedEdits = stats.edits.filter(e => e.status === 'declined').length;
+      const editMeta = [];
+      if (declinedEdits) editMeta.push(`${declinedEdits} declined`);
+      if (editCount) parts.push(`edited ${editCount} ${editCount === 1 ? 'file' : 'files'}${!writeCount && editMeta.length ? ` (${editMeta.join(', ')})` : ''}`);
+      if (writeCount) parts.push(`wrote ${writeCount} ${writeCount === 1 ? 'file' : 'files'}${editMeta.length ? ` (${editMeta.join(', ')})` : ''}`);
+    }
     if (stats.shells.length) {
       const shellMeta = [];
       if (failedShells) shellMeta.push(`${failedShells} failed`);
