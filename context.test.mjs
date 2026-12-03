@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { compactNow, appendMessage, compressIfNeeded, contextBar, createBackgroundCompactor, emptyContext, transcriptParts } from './context.mjs';
+import {
+  appendMessage,
+  compactNow,
+  compressIfNeeded,
+  contextBar,
+  createBackgroundCompactor,
+  effectiveCompactionThreshold,
+  emptyContext,
+  pruneStaleToolOutputs,
+  transcriptParts,
+} from './context.mjs';
 
 const user = text => ({ role: 'user', parts: [{ text }] });
 const model = text => ({ role: 'model', parts: [{ text }] });
@@ -168,4 +178,39 @@ test('compactNow summarizes conversation on demand, guards empty/already-compact
   });
   assert.equal(again.compacted, false);
   assert.equal(again.reason, 'already_compact');
+});
+
+test('effectiveCompactionThreshold reserves output headroom and pruneStaleToolOutputs masks old bulky/superseded results', () => {
+  assert.equal(effectiveCompactionThreshold(400_000), 383_616);
+  assert.equal(effectiveCompactionThreshold(32_768), 29_492);
+
+  const bigFileText = 'line\n'.repeat(1200);
+  const bigShellOut = 'log-row\n'.repeat(800);
+  let ctx = emptyContext();
+  ctx = appendMessage(ctx, user('inspect and edit'));
+  // Older read of app.js (later edited -> superseded)
+  ctx = appendMessage(ctx, { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'read_file', args: { path: 'app.js' } } }] });
+  ctx = appendMessage(ctx, { role: 'user', parts: [{ functionResponse: { id: 'c1', name: 'read_file', response: { text: bigFileText, totalLines: 1200, startLine: 1, endLine: 1200 } } }] });
+  // Older bulky shell output
+  ctx = appendMessage(ctx, { role: 'model', parts: [{ functionCall: { id: 'c2', name: 'shell', args: { command: 'npm test' } } }] });
+  ctx = appendMessage(ctx, { role: 'user', parts: [{ functionResponse: { id: 'c2', name: 'shell', response: { exitCode: 0, stdout: bigShellOut, stderr: '' } } }] });
+  // Recent edit + 4 recent tool turns (should be kept verbatim)
+  ctx = appendMessage(ctx, { role: 'model', parts: [{ functionCall: { id: 'c3', name: 'edit_file', args: { path: 'app.js', oldText: 'a', newText: 'b' } } }] });
+  ctx = appendMessage(ctx, { role: 'user', parts: [{ functionResponse: { id: 'c3', name: 'edit_file', response: { path: 'app.js', additions: 1, deletions: 1 } } }] });
+  for (let i = 4; i <= 6; i++) {
+    ctx = appendMessage(ctx, { role: 'model', parts: [{ functionCall: { id: `c${i}`, name: 'read_file', args: { path: `recent${i}.js` } } }] });
+    ctx = appendMessage(ctx, { role: 'user', parts: [{ functionResponse: { id: `c${i}`, name: 'read_file', response: { text: bigFileText, totalLines: 1200 } } }] });
+  }
+
+  const beforeTokens = ctx.tokens;
+  const { context: pruned, prunedCount, bytesSaved } = pruneStaleToolOutputs(ctx, { keepRecentToolTurns: 4 });
+  assert.equal(prunedCount, 2);
+  assert.ok(bytesSaved > 8000);
+  assert.ok(pruned.tokens < beforeTokens);
+  // Old read_file was masked as superseded
+  assert.match(pruned.contents[2].parts[0].functionResponse.response.text, /pruned \(superseded/);
+  // Old shell output was masked with head+tail
+  assert.match(pruned.contents[4].parts[0].functionResponse.response.stdout, /pruned .* chars from earlier shell stdout/);
+  // Recent read_file remained completely verbatim
+  assert.equal(pruned.contents.at(-1).parts[0].functionResponse.response.text, bigFileText);
 });

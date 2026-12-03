@@ -20,8 +20,9 @@ export const telegramBotCommands = [
   { command: 'effort', description: 'Choose thinking effort level' },
   { command: 'auto', description: 'Toggle shell command auto-approval' },
   { command: 'feedback', description: 'Toggle 👍/👎 training buttons on replies' },
+  { command: 'steer', description: 'Inject live guidance into the running task' },
   { command: 'queue', description: 'Show or clear queued tasks' },
-  { command: 'review', description: 'Run or manage Codex code reviewer' },
+  { command: 'review', description: 'Run or manage Codex/API code reviewer' },
   { command: 'audit', description: 'Audit log status, pause/resume, tag or export' },
   { command: 'compact', description: 'Summarize history to free context space' },
   { command: 'cancel', description: 'Cancel active task and clear queue' },
@@ -550,19 +551,32 @@ function formatToolStepLine(event) {
       return `• ${mark} Shell (${outcome}): <code>${preview}</code>`;
     }
   }
-  if (event.tool === 'edit_file' || event.tool === 'write_file') {
-    const verb = event.tool === 'write_file' ? 'Write' : 'Edit';
-    const pathHtml = `<code>${escapeHtml(display(event.path || ''))}</code>`;
+  if (event.tool === 'edit_file' || event.tool === 'multi_edit' || event.tool === 'write_file' || event.tool === 'delete_file' || event.tool === 'move_file') {
+    const verb = event.tool === 'write_file'
+      ? 'Write'
+      : event.tool === 'delete_file'
+        ? 'Delete'
+        : event.tool === 'move_file'
+          ? 'Move'
+          : 'Edit';
+    const pathText = event.tool === 'move_file'
+      ? `${display(event.fromPath || '')} → ${display(event.toPath || event.path || '')}`
+      : display(event.path || '');
+    const pathHtml = `<code>${escapeHtml(pathText)}</code>`;
     if (event.phase === 'start') return `• ${verb}: ${pathHtml}`;
     if (event.phase === 'approval_requested') return `• Awaiting approval (${verb.toLowerCase()}): ${pathHtml}`;
     if (event.phase === 'declined') return `• ${verb} declined: ${pathHtml}`;
     if (event.phase === 'cancelled') return `• ${verb} cancelled: ${pathHtml}`;
     if (event.phase === 'done') {
-      const detail = event.change === 'added'
-        ? `added${event.lines ? `, ${event.lines} lines` : ''}`
-        : event.change === 'unchanged'
-          ? 'unchanged'
-          : `+${event.additions ?? 0}/-${event.deletions ?? 0}`;
+      const detail = event.change === 'deleted'
+        ? 'deleted'
+        : event.change === 'moved'
+          ? 'moved'
+          : event.change === 'added'
+            ? `added${event.lines ? `, ${event.lines} lines` : ''}`
+            : event.change === 'unchanged'
+              ? 'unchanged'
+              : `+${event.additions ?? 0}/-${event.deletions ?? 0}${event.editsCount ? `, ${event.editsCount} edits` : ''}`;
       return `• ✓ ${verb} ${pathHtml} (${detail})`;
     }
   }
@@ -696,7 +710,8 @@ export function createTelegramRelay({
       ? (review.turnIds.length === 1 ? `turn #${review.turnIds[0]}` : `turns #${review.turnIds[0]}-#${review.turnIds.at(-1)}`)
       : 'session';
     const secs = typeof review.durationMs === 'number' ? ` · ${(review.durationMs / 1000).toFixed(1)}s` : '';
-    const header = `**${icon} Reviewer (Codex): ${verdictLabel}** (${turnTag}${secs})`;
+    const reviewerTitle = review.backend === 'api' ? 'API' : 'Codex';
+    const header = `**${icon} Reviewer (${reviewerTitle}): ${verdictLabel}** (${turnTag}${secs})`;
     const footerNote = review.autoApplied
       ? `_↻ Sent to Neon (auto-review round ${review.autoRound}/${review.maxAutoRounds})_`
       : review.autoLimitReached
@@ -773,14 +788,24 @@ export function createTelegramRelay({
     });
   }
 
-  async function requestFileApproval(chatId, { tool, path, change, diff = '', additions = 0, deletions = 0, lines = 0, step, signal }) {
+  async function requestFileApproval(chatId, { tool, path, fromPath, toPath, change, diff = '', additions = 0, deletions = 0, lines = 0, step, signal }) {
     const reqId = randomUUID().slice(0, 8);
-    const verb = tool === 'write_file' ? 'Write file' : 'Edit file';
-    const summary = change === 'added'
-      ? `new file · ${lines} ${lines === 1 ? 'line' : 'lines'}`
-      : change === 'unchanged'
-        ? 'unchanged'
-        : `+${additions}/-${deletions}`;
+    const verb = tool === 'write_file'
+      ? 'Write file'
+      : tool === 'delete_file'
+        ? 'Delete file'
+        : tool === 'move_file'
+          ? 'Move file'
+          : 'Edit file';
+    const summary = change === 'deleted'
+      ? 'delete'
+      : change === 'moved'
+        ? `${fromPath || ''} → ${toPath || path || ''}`
+        : change === 'added'
+          ? `new file · ${lines} ${lines === 1 ? 'line' : 'lines'}`
+          : change === 'unchanged'
+            ? 'unchanged'
+            : `+${additions}/-${deletions}`;
     const safePath = escapeHtml(display(path || ''));
     const trimmedDiff = String(diff || '').replace(/\n$/, '');
     const diffPreview = trimmedDiff.length > 3000 ? trimmedDiff.slice(0, 3000) + '\n…[truncated]' : trimmedDiff;
@@ -983,7 +1008,8 @@ export function createTelegramRelay({
             flushStatus(false).catch(() => {});
           },
           onToolEvent(event) {
-            if ((event.tool === 'shell' || event.tool === 'edit_file' || event.tool === 'write_file') && event.phase === 'approval_requested') {
+            const isFileMutation = event.tool === 'edit_file' || event.tool === 'multi_edit' || event.tool === 'write_file' || event.tool === 'delete_file' || event.tool === 'move_file';
+            if ((event.tool === 'shell' || isFileMutation) && event.phase === 'approval_requested') {
               onPhase?.('Telegram · approval', null, session.getUsage?.());
             } else if (event.tool === 'ask_user' && event.phase === 'question_requested') {
               onPhase?.('Telegram · question', null, session.getUsage?.());
@@ -997,9 +1023,9 @@ export function createTelegramRelay({
               } else {
                 stepLines.push(line);
               }
-            } else if ((event.tool === 'edit_file' || event.tool === 'write_file') && (event.phase === 'done' || event.phase === 'declined' || event.phase === 'cancelled')) {
+            } else if (isFileMutation && (event.phase === 'done' || event.phase === 'declined' || event.phase === 'cancelled')) {
               const last = stepLines.at(-1) || '';
-              if (last.startsWith('• Edit:') || last.startsWith('• Write:') || last.startsWith('• Awaiting approval (')) {
+              if (last.startsWith('• Edit:') || last.startsWith('• Write:') || last.startsWith('• Delete:') || last.startsWith('• Move:') || last.startsWith('• Awaiting approval (')) {
                 stepLines[stepLines.length - 1] = line;
               } else {
                 stepLines.push(line);
@@ -1013,6 +1039,12 @@ export function createTelegramRelay({
               }
             } else {
               stepLines.push(line);
+            }
+            flushStatus(false).catch(() => {});
+          },
+          onSteerApplied(notes) {
+            for (const note of notes) {
+              stepLines.push(`• 🧭 Steered: ${escapeHtml(truncateLabel(display(note), 64))}`);
             }
             flushStatus(false).catch(() => {});
           },
@@ -1248,6 +1280,22 @@ export function createTelegramRelay({
       return true;
     }
 
+    const steerCmd = normalized.match(/^\/steer(?:\s+([\s\S]+))?$/i);
+    if (steerCmd) {
+      const note = (steerCmd[1] || '').trim();
+      if (!note) {
+        await api.sendMessage(chatId, 'Use /steer <guidance> while a task is running to inject live instructions before the next round.');
+        return true;
+      }
+      if (!turnQueue.snapshot().busy || typeof session.steer !== 'function') {
+        await api.sendMessage(chatId, 'No active task to steer right now. Send your message normally to start a new task.');
+        return true;
+      }
+      session.steer(note);
+      await api.sendMessage(chatId, `🧭 Steering note queued for the active task: ${truncateLabel(display(note), 120)}`);
+      return true;
+    }
+
     const effortCmd = normalized.match(/^\/effort(?:\s+(\S+))?$/i);
     if (effortCmd) {
       const arg = effortCmd[1]?.toLowerCase();
@@ -1333,14 +1381,14 @@ export function createTelegramRelay({
       if (sub === 'auto' || sub === 'auto-apply') {
         if (!arg) {
           const rs = reviewer.status();
-          await api.sendMessage(chatId, `Reviewer auto-handoff is ${rs.autoApply ? `on (max ${rs.maxAutoRounds} rounds)` : 'off'}. Use /review auto on|off.`);
+          await api.sendMessage(chatId, `Reviewer auto-handoff is ${rs.autoApply ? `on (${rs.autoApplyLevel || 'issues'}, max ${rs.maxAutoRounds} rounds)` : 'off'}. Use /review auto on|off|issues|all.`);
           return true;
         }
         try {
           const next = reviewer.setAutoApply(arg);
           await api.sendMessage(chatId, next.autoApply
-            ? `✓ Codex reviewer auto-handoff enabled (max ${next.maxAutoRounds} rounds).`
-            : '✓ Codex reviewer auto-handoff disabled (use /review apply manually).');
+            ? `✓ Reviewer auto-handoff enabled (${next.autoApplyLevel || 'issues'}, max ${next.maxAutoRounds} rounds).`
+            : '✓ Reviewer auto-handoff disabled (use /review apply manually).');
         } catch (error) {
           await api.sendMessage(chatId, error.message);
         }
@@ -1360,11 +1408,11 @@ export function createTelegramRelay({
         }
         return true;
       }
-      if (sub === 'on' || sub === 'off' || sub === 'changes' || sub === 'always' || sub === 'manual') {
+      if (sub === 'on' || sub === 'off' || sub === 'codex' || sub === 'api' || sub === 'changes' || sub === 'always' || sub === 'manual') {
         const next = reviewer.setMode(sub);
         await api.sendMessage(chatId, next.enabled
-          ? `✓ Codex reviewer enabled (mode: ${next.mode} · ${next.autoApply ? `auto-apply ≤${next.maxAutoRounds}` : 'manual apply'}).`
-          : '✓ Codex reviewer disabled (you can still run /review manually anytime).');
+          ? `✓ Reviewer (${next.backend}) enabled (mode: ${next.mode} · ${next.autoApply ? `auto-apply ${next.autoApplyLevel || 'issues'} ≤${next.maxAutoRounds}` : 'manual apply'}).`
+          : '✓ Reviewer disabled (you can still run /review manually anytime).');
         return true;
       }
       if (sub === 'reset') {

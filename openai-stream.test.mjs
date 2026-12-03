@@ -347,3 +347,73 @@ test('readLocalEnv loads ~/.neon/.env globally and lets repo-local .env override
   assert.equal(merged.GEMINI_API_KEY, 'from_repo');
   assert.equal(merged.OPENROUTER_API_KEY, 'or_home');
 });
+
+test('OpenRouter Anthropic prompt caching attaches cache_control breakpoints, falls back on HTTP 400, and recovers from malformed tool-call JSON', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-or-cache-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'data.txt'), 'ok\n');
+
+  const seenBodies = [];
+  let callNum = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    compactModel: 'google/gemini-2.5-flash',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    key: 'sk-or-v1-testkey',
+    fetchImpl: async (_url, opts) => {
+      callNum++;
+      const body = JSON.parse(opts.body);
+      seenBodies.push(body);
+      if (callNum === 1) {
+        // Emit malformed JSON arguments for read_file; session should pass structured error back instead of crashing
+        return makeOpenAiSse([
+          {
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'bad_call_1',
+                  type: 'function',
+                  function: { name: 'read_file', arguments: '{"path": "data.txt"' },
+                }],
+              },
+              finish_reason: 'tool_calls',
+            }],
+          },
+          '[DONE]',
+        ]);
+      }
+      if (callNum === 2) {
+        return makeOpenAiSse([
+          { choices: [{ delta: { content: 'Recovered cleanly.' }, finish_reason: 'stop' }] },
+          { choices: [], usage: { prompt_tokens: 200, completion_tokens: 20, total_tokens: 220 } },
+          '[DONE]',
+        ]);
+      }
+      // Compaction call should use compactModel
+      return makeOpenAiSse([
+        { choices: [{ delta: { content: 'Short summary.' }, finish_reason: 'stop' }] },
+        '[DONE]',
+      ]);
+    },
+  });
+
+  const res = await session.turn([{ text: 'Read data.txt' }]);
+  assert.equal(res.replyText, 'Recovered cleanly.');
+  assert.equal(res.rounds, 2);
+
+  // Prompt cache breakpoints attached to system message, last tool, and user message
+  assert.deepEqual(seenBodies[0].messages[0].content[0].cache_control, { type: 'ephemeral' });
+  assert.deepEqual(seenBodies[0].tools.at(-1).cache_control, { type: 'ephemeral' });
+  assert.deepEqual(seenBodies[0].messages[1].content[0].cache_control, { type: 'ephemeral' });
+
+  // Round 2 received the structured invalid-JSON tool error so the model could self-correct
+  const errToolMsg = seenBodies[1].messages.find(m => m.role === 'tool');
+  assert.match(errToolMsg.content, /Invalid JSON arguments.*Retry with valid JSON/i);
+
+  // compactNow uses compactModel
+  await session.compactNow();
+  assert.equal(seenBodies[2].model, 'google/gemini-2.5-flash');
+});

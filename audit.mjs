@@ -457,7 +457,7 @@ function decodeBufferSnapshot(buf, { maxTextBytes = 256 * 1024, redactContent = 
   }
 }
 
-async function readFileSnapshot(absPath, { maxTextBytes = 256 * 1024, maxHashBytes = 8 * 1024 * 1024, redactContent = false } = {}) {
+async function readFileSnapshot(absPath, { maxTextBytes = 256 * 1024, maxHashBytes = 8 * 1024 * 1024, redactContent = false, cached = null } = {}) {
   let info;
   try {
     info = await stat(absPath);
@@ -465,15 +465,119 @@ async function readFileSnapshot(absPath, { maxTextBytes = 256 * 1024, maxHashByt
     return { exists: false };
   }
   if (!info.isFile()) return { exists: false };
+  if (
+    cached?.exists &&
+    cached.bytes === info.size &&
+    cached.mtimeMs === info.mtimeMs &&
+    Boolean(cached.redacted) === Boolean(redactContent)
+  ) {
+    return cached;
+  }
   if (info.size > maxHashBytes) {
-    return { exists: true, bytes: info.size, sha256: null, binary: false, text: null, redacted: redactContent, tooLarge: true };
+    return { exists: true, bytes: info.size, mtimeMs: info.mtimeMs, sha256: null, binary: false, text: null, redacted: redactContent, tooLarge: true };
   }
   try {
     const buf = await readFile(absPath);
-    return decodeBufferSnapshot(buf, { maxTextBytes, redactContent });
+    const decoded = decodeBufferSnapshot(buf, { maxTextBytes, redactContent });
+    decoded.mtimeMs = info.mtimeMs;
+    return decoded;
   } catch {
     return { exists: false };
   }
+}
+
+async function runConcurrent(items, concurrency, worker) {
+  if (!items.length) return;
+  let next = 0;
+  const count = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: count }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      await worker(items[idx], idx);
+    }
+  }));
+}
+
+const gitRepoRootCache = new Map();
+
+async function resolveGitRepoRoot(workspaceReal) {
+  if (gitRepoRootCache.has(workspaceReal)) {
+    return gitRepoRootCache.get(workspaceReal);
+  }
+  const topLevelRaw = await runGit(workspaceReal, ['rev-parse', '--show-toplevel']);
+  if (!topLevelRaw) return null;
+  let result = null;
+  try {
+    result = await realpath(topLevelRaw);
+  } catch {
+    result = resolve(topLevelRaw);
+  }
+  if (gitRepoRootCache.size >= 64) {
+    const firstKey = gitRepoRootCache.keys().next().value;
+    if (firstKey !== undefined) gitRepoRootCache.delete(firstKey);
+  }
+  gitRepoRootCache.set(workspaceReal, result);
+  return result;
+}
+
+function sliceAfterSpaces(str, count) {
+  let pos = 0;
+  for (let i = 0; i < count; i++) {
+    const idx = str.indexOf(' ', pos);
+    if (idx === -1) return '';
+    pos = idx + 1;
+  }
+  return str.slice(pos);
+}
+
+function parseGitPorcelainV2Z(raw) {
+  let branch = null;
+  let commit = null;
+  const entries = [];
+  if (!raw) return { branch, commit, entries };
+  const tokens = raw.split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token) continue;
+    if (token.startsWith('# branch.oid ')) {
+      const oid = token.slice('# branch.oid '.length).trim();
+      commit = oid && oid !== '(initial)' ? oid : null;
+      continue;
+    }
+    if (token.startsWith('# branch.head ')) {
+      const head = token.slice('# branch.head '.length).trim();
+      branch = head === '(detached)' ? 'HEAD' : (head || null);
+      continue;
+    }
+    if (token.startsWith('# ')) continue;
+    if (token.startsWith('? ')) {
+      const path = token.slice(2);
+      if (path) entries.push({ path, origPath: null, indexStatus: '?', worktreeStatus: '?' });
+      continue;
+    }
+    if (token.startsWith('1 ') && token.length >= 5) {
+      const indexStatus = token[2] === '.' ? ' ' : token[2];
+      const worktreeStatus = token[3] === '.' ? ' ' : token[3];
+      const path = sliceAfterSpaces(token, 8);
+      if (path) entries.push({ path, origPath: null, indexStatus, worktreeStatus });
+      continue;
+    }
+    if (token.startsWith('2 ') && token.length >= 5) {
+      const indexStatus = token[2] === '.' ? ' ' : token[2];
+      const worktreeStatus = token[3] === '.' ? ' ' : token[3];
+      const path = sliceAfterSpaces(token, 9);
+      const origPath = tokens[++i] || null;
+      if (path) entries.push({ path, origPath, indexStatus, worktreeStatus });
+      continue;
+    }
+    if (token.startsWith('u ') && token.length >= 5) {
+      const indexStatus = token[2] === '.' ? ' ' : token[2];
+      const worktreeStatus = token[3] === '.' ? ' ' : token[3];
+      const path = sliceAfterSpaces(token, 10);
+      if (path) entries.push({ path, origPath: null, indexStatus, worktreeStatus });
+    }
+  }
+  return { branch, commit, entries };
 }
 
 async function readGitBlobSnapshot(repoRoot, commit, repoRelPath, options = {}) {
@@ -585,6 +689,7 @@ export async function captureWorkspaceSnapshot(workspace, {
   maxTrackedFiles = 500,
   maxFsFiles = 2000,
   maxTextBytes = 256 * 1024,
+  previousSnapshot = null,
 } = {}) {
   if (!workspace) return null;
   let workspaceReal;
@@ -594,80 +699,85 @@ export async function captureWorkspaceSnapshot(workspace, {
     return null;
   }
 
-  const inside = await runGit(workspaceReal, ['rev-parse', '--is-inside-work-tree']);
-  if (inside === 'true') {
-    const [topLevelRaw, branch, commit, porcelainRaw] = await Promise.all([
-      runGit(workspaceReal, ['rev-parse', '--show-toplevel']),
-      runGit(workspaceReal, ['rev-parse', '--abbrev-ref', 'HEAD']),
-      runGit(workspaceReal, ['rev-parse', 'HEAD']),
-      runGitRaw(workspaceReal, ['status', '--porcelain=v1', '-z', '-uall', '--', '.']),
-    ]);
-    let repoRootReal = workspaceReal;
-    if (topLevelRaw) {
-      try {
-        repoRootReal = await realpath(topLevelRaw);
-      } catch {
-        repoRootReal = resolve(topLevelRaw);
-      }
-    }
+  let repoRootReal = previousSnapshot?.mode === 'git' && previousSnapshot.workspaceReal === workspaceReal
+    ? previousSnapshot.repoRootReal
+    : await resolveGitRepoRoot(workspaceReal);
 
-    const parsed = parseGitPorcelainZ(porcelainRaw);
-    const files = new Map();
-    let truncated = false;
+  if (repoRootReal) {
+    const porcelainV2 = await runGitRaw(workspaceReal, ['status', '--porcelain=v2', '--branch', '-z', '-uall', '--', '.']);
+    if (porcelainV2 === null) {
+      // Cached repo root may no longer be valid; clear cache and fall back.
+      gitRepoRootCache.delete(workspaceReal);
+      repoRootReal = null;
+    } else {
+      const { branch, commit, entries: parsed } = parseGitPorcelainV2Z(porcelainV2);
+      const prevFiles = previousSnapshot?.mode === 'git' ? previousSnapshot.files : null;
+      const tasks = [];
+      const seenPaths = new Set();
+      let truncated = false;
 
-    for (const item of parsed) {
-      if (files.size >= maxTrackedFiles) {
-        truncated = true;
-        break;
-      }
-      const wsRelPath = toWorkspaceRelPath(workspaceReal, repoRootReal, item.path);
-      if (wsRelPath) {
-        const absPath = resolve(repoRootReal, item.path);
-        const snap = await readFileSnapshot(absPath, {
-          maxTextBytes,
-          redactContent: protectedPath(wsRelPath),
-        });
-        files.set(item.path, {
-          repoRelPath: item.path,
-          wsRelPath,
-          indexStatus: item.indexStatus,
-          worktreeStatus: item.worktreeStatus,
-          origPath: item.origPath,
-          snapshot: snap,
-        });
-      }
-      if (item.origPath && !files.has(item.origPath) && files.size < maxTrackedFiles) {
-        const origWsRel = toWorkspaceRelPath(workspaceReal, repoRootReal, item.origPath);
-        if (origWsRel) {
-          const origAbs = resolve(repoRootReal, item.origPath);
-          const origSnap = await readFileSnapshot(origAbs, {
-            maxTextBytes,
-            redactContent: protectedPath(origWsRel),
-          });
-          files.set(item.origPath, {
-            repoRelPath: item.origPath,
-            wsRelPath: origWsRel,
+      for (const item of parsed) {
+        if (seenPaths.size >= maxTrackedFiles) {
+          truncated = true;
+          break;
+        }
+        const wsRelPath = toWorkspaceRelPath(workspaceReal, repoRootReal, item.path);
+        if (wsRelPath && !seenPaths.has(item.path)) {
+          seenPaths.add(item.path);
+          tasks.push({
+            repoRelPath: item.path,
+            wsRelPath,
             indexStatus: item.indexStatus,
             worktreeStatus: item.worktreeStatus,
-            origPath: null,
-            snapshot: origSnap,
+            origPath: item.origPath,
           });
         }
+        if (item.origPath && !seenPaths.has(item.origPath) && seenPaths.size < maxTrackedFiles) {
+          const origWsRel = toWorkspaceRelPath(workspaceReal, repoRootReal, item.origPath);
+          if (origWsRel) {
+            seenPaths.add(item.origPath);
+            tasks.push({
+              repoRelPath: item.origPath,
+              wsRelPath: origWsRel,
+              indexStatus: item.indexStatus,
+              worktreeStatus: item.worktreeStatus,
+              origPath: null,
+            });
+          }
+        }
       }
-    }
 
-    return {
-      mode: 'git',
-      workspaceReal,
-      repoRootReal,
-      branch: branch || null,
-      commit: commit || null,
-      files,
-      truncated,
-    };
+      const files = new Map();
+      await runConcurrent(tasks, 16, async task => {
+        const absPath = resolve(repoRootReal, task.repoRelPath);
+        const cached = prevFiles?.get(task.repoRelPath)?.snapshot ?? null;
+        const snap = await readFileSnapshot(absPath, {
+          maxTextBytes,
+          redactContent: protectedPath(task.wsRelPath),
+          cached,
+        });
+        files.set(task.repoRelPath, {
+          ...task,
+          snapshot: snap,
+        });
+      });
+
+      return {
+        mode: 'git',
+        workspaceReal,
+        repoRootReal,
+        branch: branch || null,
+        commit: commit || null,
+        files,
+        truncated,
+      };
+    }
   }
 
   // Lightweight filesystem fallback for non-git workspaces.
+  const prevFsFiles = previousSnapshot?.mode === 'fs' && previousSnapshot.workspaceReal === workspaceReal
+    ? previousSnapshot.files
+    : null;
   const files = new Map();
   let truncated = false;
   let totalBytes = 0;
@@ -707,24 +817,29 @@ export async function captureWorkspaceSnapshot(workspace, {
         continue;
       }
       totalBytes += info.size;
+      const prevItem = prevFsFiles?.get(wsRelPath);
+      const reusedSnap = prevItem?.snapshot && prevItem.size === info.size && prevItem.mtimeMs === info.mtimeMs
+        ? prevItem.snapshot
+        : null;
       files.set(wsRelPath, {
         wsRelPath,
         absPath,
         size: info.size,
         mtimeMs: info.mtimeMs,
-        snapshot: null,
+        snapshot: reusedSnap,
       });
     }
   }
 
-  // For modest non-git workspaces, preload small text snapshots so before/after diffs are exact.
+  // For modest non-git workspaces, preload small text snapshots concurrently (reusing unchanged cached snapshots).
   if (files.size <= 250 && totalBytes <= 4 * 1024 * 1024) {
-    for (const item of files.values()) {
+    const toRead = [...files.values()].filter(item => !item.snapshot);
+    await runConcurrent(toRead, 16, async item => {
       item.snapshot = await readFileSnapshot(item.absPath, {
         maxTextBytes: Math.min(maxTextBytes, 131072),
         redactContent: protectedPath(item.wsRelPath),
       });
-    }
+    });
   }
 
   return {
@@ -1707,4 +1822,174 @@ export function defaultExportPath(auditFilePath, format = 'trajectories') {
   const ext = extname(auditFilePath);
   const base = basename(auditFilePath, ext);
   return join(dir, `${base}.${format}.jsonl`);
+}
+
+export async function loadAuditSessionContext(target = 'latest', { defaultDir = defaultAuditDir(), workspace = null } = {}) {
+  let filePath = null;
+  const rawTarget = String(target || 'latest').trim();
+  const isLatest = !rawTarget || rawTarget.toLowerCase() === 'latest';
+
+  if (isLatest) {
+    const dir = resolve(defaultDir);
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      throw Error(`No audit logs found in ${dir}.`);
+    }
+    const candidates = entries
+      .filter(e => e.isFile() && /\.(?:jsonl|ndjson)$/i.test(e.name) && !/\.(?:trajectories|shell)\.jsonl$/i.test(e.name))
+      .map(e => join(dir, e.name))
+      .sort()
+      .reverse();
+    if (!candidates.length) {
+      throw Error(`No audit sessions found in ${dir}.`);
+    }
+    const targetWorkspaceReal = workspace ? await realpath(workspace).catch(() => resolve(workspace)) : null;
+    for (const candidate of candidates) {
+      const raw = await readFile(candidate, 'utf8').catch(() => '');
+      const events = parseAuditJsonl(raw);
+      if (!events.length || !String(events[0]?.schema || '').startsWith('neon.audit.')) continue;
+      if (targetWorkspaceReal) {
+        const startEvent = events.find(e => e.type === 'session.start');
+        const loggedWs = startEvent?.data?.environment?.workspace;
+        if (loggedWs) {
+          const loggedReal = await realpath(loggedWs).catch(() => resolve(loggedWs));
+          if (loggedReal !== targetWorkspaceReal) continue;
+        }
+      }
+      filePath = candidate;
+      break;
+    }
+    if (!filePath) {
+      filePath = candidates[0];
+    }
+  } else {
+    const resolved = resolve(rawTarget);
+    const info = await stat(resolved);
+    if (info.isDirectory()) {
+      return loadAuditSessionContext('latest', { defaultDir: resolved, workspace });
+    }
+    if (!info.isFile()) {
+      throw Error('Resume target must be an audit JSONL file or directory.');
+    }
+    filePath = resolved;
+  }
+
+  const raw = await readFile(filePath, 'utf8');
+  const events = parseAuditJsonl(raw);
+  if (!events.length) {
+    throw Error(`Audit file ${filePath} is empty.`);
+  }
+
+  // Keep only events after the last session.reset.
+  let startIdx = 0;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]?.type === 'session.reset') {
+      startIdx = i + 1;
+      break;
+    }
+  }
+  const activeEvents = events.slice(startIdx);
+
+  // If the segment had context compaction, start from the latest summary and replay turns after it.
+  let summaryIdx = -1;
+  let summaryText = '';
+  for (let i = activeEvents.length - 1; i >= 0; i--) {
+    if (activeEvents[i]?.type === 'context.compressed' && typeof activeEvents[i]?.data?.summary === 'string' && activeEvents[i].data.summary.trim()) {
+      summaryIdx = i;
+      summaryText = activeEvents[i].data.summary.trim();
+      break;
+    }
+  }
+
+  const contents = [];
+  let hasSummary = false;
+  if (summaryText) {
+    contents.push({ role: 'user', parts: [{ text: 'Recall the summary of our earlier conversation.' }] });
+    contents.push({ role: 'model', parts: [{ text: summaryText }] });
+    hasSummary = true;
+  }
+
+  const replayEvents = summaryIdx >= 0 ? activeEvents.slice(summaryIdx + 1) : activeEvents;
+  const turns = new Map();
+  const turnOrder = [];
+
+  for (const event of replayEvents) {
+    if (!event || typeof event !== 'object') continue;
+    const { type, data = {} } = event;
+    const turnId = event.turnId ?? null;
+    if (type === 'turn.start' && turnId !== null) {
+      const userParts = Array.isArray(data.parts) ? data.parts : [];
+      const userText = userParts
+        .map(p => (typeof p?.text === 'string' ? p.text : p?.inlineData ? `[attachment: ${p.inlineData.mimeType || 'media'}]` : ''))
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+      const entry = { turnId, userText: userText || String(data.label || '').trim(), actions: [], reply: '', status: 'in_progress' };
+      turns.set(turnId, entry);
+      turnOrder.push(entry);
+    } else if (type === 'tool.result' && turnId !== null) {
+      const turn = turns.get(turnId);
+      if (!turn) continue;
+      const tool = data.tool || 'tool';
+      if (tool === 'shell') {
+        const cmd = String(data.command || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+        turn.actions.push(`shell \`${cmd}\` (${data.status === 'ok' ? `exit ${data.exitCode ?? 0}` : data.status || 'error'})`);
+      } else if (data.path) {
+        turn.actions.push(`${tool} ${data.path}${data.status && data.status !== 'ok' ? ` (${data.status})` : ''}`);
+      } else {
+        turn.actions.push(`${tool}${data.status && data.status !== 'ok' ? ` (${data.status})` : ''}`);
+      }
+    } else if (type === 'model.response' && turnId !== null) {
+      const turn = turns.get(turnId);
+      if (turn && typeof data.text === 'string' && data.text.trim()) {
+        turn.reply = data.text.trim();
+      }
+    } else if (type === 'turn.end' && turnId !== null) {
+      const turn = turns.get(turnId);
+      if (!turn) continue;
+      turn.status = data.status || 'completed';
+      if (typeof data.finalReply === 'string' && data.finalReply.trim()) {
+        turn.reply = data.finalReply.trim();
+      }
+    }
+  }
+
+  let turnsRestored = 0;
+  for (const turn of turnOrder) {
+    if (!turn.userText) continue;
+    const replyBlocks = [];
+    if (turn.actions.length) {
+      const shown = turn.actions.slice(0, 20).join('; ');
+      const extra = turn.actions.length > 20 ? ` (+${turn.actions.length - 20} more)` : '';
+      replyBlocks.push(`[Actions taken: ${shown}${extra}]`);
+    }
+    if (turn.reply) {
+      replyBlocks.push(turn.reply);
+    } else if (turn.status !== 'completed') {
+      replyBlocks.push(`[Previous turn ended with status: ${turn.status}]`);
+    }
+    if (!replyBlocks.length) continue;
+    contents.push({ role: 'user', parts: [{ text: turn.userText }] });
+    contents.push({ role: 'model', parts: [{ text: replyBlocks.join('\n\n') }] });
+    turnsRestored++;
+  }
+
+  const totalBytes = Buffer.byteLength(JSON.stringify(contents));
+  const estTokens = Math.ceil(totalBytes / 4);
+  const sessionStart = events.find(e => e.type === 'session.start');
+  return {
+    filePath,
+    sessionId: sessionStart?.sessionId || events[0]?.sessionId || null,
+    turnsRestored,
+    hadSummary: hasSummary,
+    context: {
+      contents,
+      tokens: estTokens,
+      upperBound: Math.ceil(totalBytes / 2),
+      estimated: contents.length > 0,
+      hasSummary,
+    },
+  };
 }

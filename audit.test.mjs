@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { buildWorkspaceSystemInstruction, createAgentSession, executeShellCommand, loadWorkspaceContext } from './agent.mjs';
+import { buildShellEnv, buildWorkspaceSystemInstruction, createAgentSession, executeShellCommand, loadWorkspaceContext } from './agent.mjs';
 import {
   auditSchemaVersion,
   buildShellSteps,
@@ -18,6 +18,7 @@ import {
   diffWorkspaceSnapshots,
   defaultExportPath,
   exportAuditFile,
+  loadAuditSessionContext,
   parseAuditJsonl,
   resolveAuditTarget,
   sanitizeValue,
@@ -894,4 +895,118 @@ test('createAgentSession requests Gemini includeThoughts when auditing is active
   assert.equal(fallbackBodies.length, 3);
   assert.equal(fallbackBodies[2].generationConfig, undefined);
   await fallbackAudit.close({ exitReason: 'normal' });
+});
+
+test('buildShellEnv preserves developer toolchain env vars while stripping secrets', () => {
+  const env = buildShellEnv({
+    PATH: '/usr/bin',
+    HOME: '/home/dev',
+    VIRTUAL_ENV: '/home/dev/.venv',
+    GOPATH: '/home/dev/go',
+    SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
+    HTTP_PROXY: 'http://proxy.internal:8080',
+    GEMINI_API_KEY: 'AIzaSySecret123',
+    OPENROUTER_API_KEY: 'sk-or-v1-secret',
+    TELEGRAM_BOT_TOKEN: '123456:ABC',
+    AWS_SECRET_ACCESS_KEY: 'aws-secret',
+    MY_CUSTOM_PASSWORD: 'pw',
+    CUSTOM_VAR_WITH_LEAKED_VAL: 'prefix-supersecretvalue-suffix',
+  }, ['supersecretvalue']);
+
+  assert.equal(env.PATH, '/usr/bin');
+  assert.equal(env.VIRTUAL_ENV, '/home/dev/.venv');
+  assert.equal(env.GOPATH, '/home/dev/go');
+  assert.equal(env.SSH_AUTH_SOCK, '/tmp/ssh-agent.sock');
+  assert.equal(env.HTTP_PROXY, 'http://proxy.internal:8080');
+  assert.equal(env.GEMINI_API_KEY, undefined);
+  assert.equal(env.OPENROUTER_API_KEY, undefined);
+  assert.equal(env.TELEGRAM_BOT_TOKEN, undefined);
+  assert.equal(env.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(env.MY_CUSTOM_PASSWORD, undefined);
+  assert.equal(env.CUSTOM_VAR_WITH_LEAKED_VAL, undefined);
+});
+
+test('createAgentSession supports multi_edit, delete_file, move_file, mid-turn steering, partial-turn preservation, and audit resume', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agent-next-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'src.js'), 'const a = 1;\nconst b = 2;\n');
+  await writeFile(join(dir, 'temp.txt'), 'remove me\n');
+
+  const auditPath = join(dir, 'session.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'resume-sess-1' });
+  audit.record('session.start', {
+    model: 'gemini-4-neon',
+    environment: { workspace: dir },
+  });
+
+  const sse = parts => {
+    const body =
+      `data: ${JSON.stringify({ candidates: [{ content: { parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 20 } })}\n\n`;
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+
+  let round = 0;
+  let session;
+  const seenRequests = [];
+  session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    audit,
+    fetchImpl: async (_url, init) => {
+      round++;
+      const body = JSON.parse(init.body);
+      seenRequests.push(body);
+      if (round === 1) {
+        // Queue a mid-turn steering note while round 1 tool batch runs
+        session.steer('Also rename src.js to app.js');
+        return sse([
+          { functionCall: { id: 'm1', name: 'multi_edit', args: { path: 'src.js', edits: [{ oldText: 'const a = 1;', newText: 'const a = 10;' }, { oldText: 'const b = 2;', newText: 'const b = 20;' }] } } },
+          { functionCall: { id: 'd1', name: 'delete_file', args: { path: 'temp.txt' } } },
+        ]);
+      }
+      if (round === 2) {
+        return sse([
+          { functionCall: { id: 'mv1', name: 'move_file', args: { from: 'src.js', to: 'app.js' } } },
+        ]);
+      }
+      return sse([{ text: 'Updated, deleted temp.txt, and moved src.js to app.js.' }]);
+    },
+  });
+
+  const appliedSteers = [];
+  const res = await session.turn([{ text: 'Update src.js and remove temp.txt' }], undefined, {}, {
+    onSteerApplied: notes => appliedSteers.push(...notes),
+  });
+  assert.equal(res.rounds, 3);
+  assert.equal(appliedSteers.length, 1);
+  assert.equal(await readFile(join(dir, 'app.js'), 'utf8'), 'const a = 10;\nconst b = 20;\n');
+  // Verify steering text was injected into round 2 request
+  assert.match(JSON.stringify(seenRequests[1].contents.at(-1)), /Also rename src\.js to app\.js/);
+
+  // Partial-turn preservation: if round 2 errors after round 1 tool call completed, context preserves round 1!
+  let failCall = 0;
+  const preserveSession = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    fetchImpl: async () => {
+      failCall++;
+      if (failCall === 1) {
+        return sse([{ functionCall: { id: 'r1', name: 'read_file', args: { path: 'app.js' } } }]);
+      }
+      return new Response(JSON.stringify({ error: { message: 'Fatal 400' } }), { status: 400 });
+    },
+  });
+  await assert.rejects(preserveSession.turn([{ text: 'Inspect app.js' }]), /Fatal 400/);
+  const preservedCtx = preserveSession.getContext();
+  assert.ok(preservedCtx.contents.length >= 4);
+  assert.match(preservedCtx.contents.at(-1).parts[0].text, /Previous turn stopped after an error/);
+
+  // Audit session resume reconstructs conversation turns from JSONL log
+  await audit.close({ exitReason: 'normal' });
+  const loaded = await loadAuditSessionContext(auditPath);
+  assert.equal(loaded.sessionId, 'resume-sess-1');
+  assert.equal(loaded.turnsRestored, 1);
+  assert.equal(loaded.context.contents.length, 2);
+  assert.match(loaded.context.contents[0].parts[0].text, /Update src\.js/);
+  assert.match(loaded.context.contents[1].parts[0].text, /moved src\.js to app\.js/);
 });

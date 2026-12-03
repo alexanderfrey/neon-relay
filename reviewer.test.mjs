@@ -24,6 +24,7 @@ test('resolveReviewerConfig parses CLI flags, env vars, defaults, and rejects in
     enabled: false,
     mode: 'changes',
     autoApply: true,
+    autoApplyLevel: 'issues',
     maxAutoRounds: 3,
     model: '',
     codexBin: 'codex',
@@ -34,6 +35,7 @@ test('resolveReviewerConfig parses CLI flags, env vars, defaults, and rejects in
       NEON_REVIEWER: 'codex',
       NEON_REVIEW_MODE: 'always',
       NEON_REVIEW_AUTO_APPLY: '0',
+      NEON_REVIEW_AUTO_APPLY_LEVEL: 'all',
       NEON_REVIEW_MAX_ROUNDS: '5',
       NEON_REVIEWER_MODEL: 'o3',
       NEON_CODEX_BIN: '/usr/local/bin/codex',
@@ -44,6 +46,7 @@ test('resolveReviewerConfig parses CLI flags, env vars, defaults, and rejects in
     enabled: true,
     mode: 'always',
     autoApply: false,
+    autoApplyLevel: 'all',
     maxAutoRounds: 5,
     model: 'o3',
     codexBin: '/usr/local/bin/codex',
@@ -148,22 +151,26 @@ const threadId = isResume ? args[args.length - 2] : 'thr_new_42';
 const msg = 'VERDICT: LGTM\\nArgs: ' + JSON.stringify(args.filter((_, i) => i !== outIdx && i !== outIdx + 1)) + '\\nPromptLen: ' + stdin.length;
 if (outFile) writeFileSync(outFile, msg, 'utf8');
 console.log(JSON.stringify({ type: 'thread.started', thread_id: threadId }));
+console.log(JSON.stringify({ type: 'item.started', item: { type: 'command_execution', command: 'git diff --stat' } }));
 console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: msg } }));
 console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 20 } }));
 `);
   await chmod(fakeBin, 0o755);
 
+  const progress = [];
   const first = await runCodexExec({
     codexBin: fakeBin,
     workspace: dir,
     prompt: 'Review initial change',
     model: 'o3',
+    onProgress: line => progress.push(line),
   });
   assert.equal(first.threadId, 'thr_new_42');
   assert.match(first.text, /"-s","read-only"/);
   assert.match(first.text, /"-m","o3"/);
   assert.match(first.text, /PromptLen: 21/);
   assert.deepEqual(first.usage, { input_tokens: 100, output_tokens: 20 });
+  assert.ok(progress.some(p => p.type === 'tool' && p.detail.includes('git diff --stat')));
 
   const resumed = await runCodexExec({
     codexBin: fakeBin,
@@ -395,6 +402,7 @@ test('createSessionReviewer runs automatic Neon <-> Codex loop for issues/sugges
     backend: 'codex',
     mode: 'changes',
     autoApply: true,
+    autoApplyLevel: 'all',
     maxAutoRounds: 3,
     async runCodexImpl() {
       const text = responses[idx++] || 'VERDICT: LGTM\nDone.';
@@ -553,6 +561,7 @@ test('Telegram relay auto-handoff delivers review without redundant Apply button
     backend: 'codex',
     mode: 'changes',
     autoApply: true,
+    autoApplyLevel: 'all',
     maxAutoRounds: 3,
     async runCodexImpl() {
       return {
@@ -604,4 +613,55 @@ test('Telegram relay auto-handoff delivers review without redundant Apply button
   assert.equal(reviewer.status().maxAutoRounds, 2);
   await relay.handleUpdate({ message: { chat: { id: 77 }, from: { id: 123 }, text: '/review auto on' } });
   assert.equal(reviewer.status().autoApply, true);
+  await relay.handleUpdate({ message: { chat: { id: 77 }, from: { id: 123 }, text: '/review auto issues' } });
+  assert.equal(reviewer.status().autoApplyLevel, 'issues');
+});
+
+test('createSessionReviewer defaults auto-apply to issues-only, includes shell outputs in prompts, and supports API backend', async () => {
+  const seenPrompts = [];
+  const applied = [];
+  const completed = [];
+  let call = 0;
+
+  const reviewer = createSessionReviewer({
+    workspace: '/repo',
+    backend: 'api',
+    mode: 'changes',
+    autoApply: true,
+    // Default autoApplyLevel is 'issues'
+    async runApiReviewImpl({ prompt }) {
+      seenPrompts.push(prompt);
+      call++;
+      if (call === 1) {
+        return { text: 'VERDICT: SUGGESTIONS\n- Minor naming nitpick.', usage: { promptTokenCount: 100, candidatesTokenCount: 20 } };
+      }
+      return { text: 'VERDICT: ISSUES\n- Real null bug in parser.mjs:10', usage: { promptTokenCount: 120, candidatesTokenCount: 25 } };
+    },
+    onReviewComplete(review) { completed.push(review); },
+    onAutoApply(review, prompt) { applied.push({ review, prompt }); return true; },
+  });
+
+  // 1. SUGGESTIONS should NOT trigger auto-apply under default 'issues' level
+  reviewer.recordTurn({
+    turnId: 1,
+    userText: 'Add helper',
+    filesChangedCount: 1,
+    shellOutputs: [{ command: 'npm test', exitCode: 0, output: 'pass 42\nfail 0' }],
+  }, { inputSource: 'interactive' });
+  await reviewer.waitForIdle();
+  assert.equal(completed[0].backend, 'api');
+  assert.equal(completed[0].verdict, 'suggestions');
+  assert.equal(completed[0].autoApplied, false);
+  assert.equal(applied.length, 0);
+  // Verification shell output was included in the review prompt
+  assert.match(seenPrompts[0], /Verification \/ shell outputs:/);
+  assert.match(seenPrompts[0], /pass 42/);
+
+  // 2. ISSUES triggers auto-apply automatically
+  reviewer.recordTurn({ turnId: 2, userText: 'Edit parser', filesChangedCount: 1 }, { inputSource: 'interactive' });
+  await reviewer.waitForIdle();
+  assert.equal(completed[1].verdict, 'issues');
+  assert.equal(completed[1].autoApplied, true);
+  assert.equal(applied.length, 1);
+  assert.match(applied[0].prompt, /API reviewer/);
 });

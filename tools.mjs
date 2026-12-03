@@ -1,11 +1,14 @@
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
 export const parallelTools = new Set(['list_directory', 'read_file', 'search_files', 'find_files']);
+export const writeTools = new Set(['edit_file', 'multi_edit', 'write_file', 'delete_file', 'move_file']);
 export const defaultIgnoredDirs = new Set([
   'node_modules', '.next', 'dist', 'build', 'coverage',
   '.cache', '__pycache__', 'target', 'vendor', '.venv', 'venv',
+  '.turbo', '.nuxt', '.svelte-kit', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox',
 ]);
 
 export function protectedPath(path) {
@@ -64,10 +67,7 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
   if (!info.isFile()) {
     throw Error('Expected a regular file.');
   }
-  if (!hasRange && info.size > maxReadSliceBytes) {
-    throw Error('Expected a regular file up to 128 KiB. Pass startLine and endLine to read a line range, or propose a targeted shell command.');
-  }
-  if (hasRange && info.size > maxRangeFileBytes) {
+  if (info.size > maxRangeFileBytes) {
     throw Error('File exceeds 10 MiB limit for read_file. Propose a targeted shell command.');
   }
   const data = await readFile(target, signal ? { signal } : undefined);
@@ -76,6 +76,35 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
   const totalLines = lines.length;
 
   if (!hasRange) {
+    if (info.size > maxReadSliceBytes) {
+      // Return an automatic preview of the opening lines with totalLines/fileBytes so the agent doesn't waste a round.
+      const maxPreviewLines = 200;
+      const maxPreviewBytes = 64 * 1024;
+      const previewLines = [];
+      let previewBytes = 0;
+      for (let i = 0; i < Math.min(lines.length, maxPreviewLines); i++) {
+        const chunk = lineNumbers ? formatNumberedLines([lines[i]], i + 1) : lines[i];
+        const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+        if (previewLines.length > 0 && previewBytes + chunkBytes > maxPreviewBytes) break;
+        previewLines.push(lines[i]);
+        previewBytes += chunkBytes;
+      }
+      const previewText = lineNumbers ? formatNumberedLines(previewLines, 1) : previewLines.join('');
+      const endPreviewLine = previewLines.length;
+      return {
+        path: local,
+        bytes: Buffer.byteLength(previewText, 'utf8'),
+        fileBytes: data.length,
+        startLine: endPreviewLine > 0 ? 1 : null,
+        endLine: endPreviewLine > 0 ? endPreviewLine : null,
+        totalLines,
+        partial: true,
+        truncated: true,
+        note: `File exceeds 128 KiB (${data.length.toLocaleString('en-US')} bytes, ${totalLines.toLocaleString('en-US')} lines). Showing lines 1-${endPreviewLine}; pass startLine and endLine to read further.`,
+        ...(lineNumbers ? { lineNumbers: true } : {}),
+        text: previewText,
+      };
+    }
     const outputText = lineNumbers ? formatNumberedLines(lines, 1) : text;
     const outputBytes = lineNumbers ? Buffer.byteLength(outputText, 'utf8') : data.length;
     if (lineNumbers && outputBytes > maxReadSliceBytes) {
@@ -262,6 +291,281 @@ async function walkWorkspaceFiles(root, target, local, { maxFiles = 2000, signal
   return { files, filesTruncated };
 }
 
+let rgAvailabilityPromise = null;
+function hasRipgrep() {
+  if (!rgAvailabilityPromise) {
+    rgAvailabilityPromise = new Promise(resolveRg => {
+      execFile('rg', ['--version'], { timeout: 1500 }, err => resolveRg(!err));
+    });
+  }
+  return rgAvailabilityPromise;
+}
+
+function hasIgnoredDir(relPath) {
+  const parts = String(relPath).split(/[/\\]/);
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (defaultIgnoredDirs.has(parts[i])) return true;
+  }
+  return false;
+}
+
+function buildRgBaseExcludes() {
+  const args = ['--glob', '!.git/', '--glob', '!.env', '--glob', '!.env.*', '--glob', '.env.example'];
+  for (const dir of defaultIgnoredDirs) {
+    args.push('--glob', `!${dir}/`);
+  }
+  return args;
+}
+
+async function listFilesWithRipgrep(root, target, local, { maxFiles = 10000, signal } = {}) {
+  const rootStat = await stat(target);
+  if (rootStat.isFile()) {
+    return { files: [{ fullPath: target, relPath: local }], filesTruncated: false };
+  }
+  if (!rootStat.isDirectory()) return null;
+
+  const args = ['--files', '--hidden', '--no-messages', ...buildRgBaseExcludes()];
+  return new Promise((resolveRun, rejectRun) => {
+    if (signal?.aborted) {
+      rejectRun(signal.reason ?? Object.assign(Error('Aborted.'), { name: 'AbortError' }));
+      return;
+    }
+    const child = spawn('rg', args, { cwd: target, stdio: ['ignore', 'pipe', 'ignore'] });
+    const files = [];
+    let filesTruncated = false;
+    let buf = '';
+    let settled = false;
+
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      if (err) rejectRun(err);
+      else resolveRun(val);
+    };
+    const onAbort = () => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(signal.reason ?? Object.assign(Error('Aborted.'), { name: 'AbortError' }));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const consumeLine = rawLine => {
+      const cleaned = rawLine.replace(/^\.\//, '').replace(/\r$/, '');
+      if (!cleaned) return;
+      const fullPath = resolve(target, cleaned);
+      const relPath = relative(root, fullPath).split(sep).join('/');
+      if (!relPath || relPath === '..' || relPath.startsWith('../') || isAbsolute(relPath)) return;
+      if (protectedPath(relPath) || hasIgnoredDir(relPath)) return;
+      if (files.length >= maxFiles) {
+        filesTruncated = true;
+        try { child.kill('SIGTERM'); } catch {}
+        return;
+      }
+      files.push({ fullPath, relPath });
+    };
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        consumeLine(line);
+        if (filesTruncated) break;
+      }
+    });
+    child.once('error', () => finish(null, null));
+    child.once('close', code => {
+      if (buf && !filesTruncated) consumeLine(buf);
+      if (signal?.aborted) {
+        finish(signal.reason ?? Object.assign(Error('Aborted.'), { name: 'AbortError' }));
+        return;
+      }
+      // rg returns 0 on matches, 1 on no matches, 2 on error.
+      if (code === 0 || code === 1 || filesTruncated) {
+        finish(null, { files, filesTruncated });
+      } else {
+        finish(null, null);
+      }
+    });
+  });
+}
+
+async function searchFilesWithRipgrep(root, target, local, {
+  query,
+  useRegex,
+  caseSensitive,
+  fileGlob,
+  contextLines,
+  maxMatches,
+  signal,
+}) {
+  const targetStat = await stat(target);
+  const isSingleFile = targetStat.isFile();
+  if (!isSingleFile && !targetStat.isDirectory()) return null;
+
+  const args = [
+    '--json',
+    '--hidden',
+    '--no-messages',
+    '--max-filesize', '256K',
+    ...buildRgBaseExcludes(),
+    useRegex ? '--regexp' : '--fixed-strings',
+  ];
+  if (useRegex) {
+    args.push(query);
+  }
+  args.push(caseSensitive ? '--case-sensitive' : '--ignore-case');
+  if (contextLines > 0) {
+    args.push('-C', String(contextLines));
+  }
+  if (!useRegex) {
+    args.push('--', query);
+  } else {
+    args.push('--');
+  }
+  args.push(isSingleFile ? basename(target) : '.');
+
+  const cwd = isSingleFile ? dirname(target) : target;
+  const capLine = s => (s.length > 240 ? s.slice(0, 239) + '…' : s);
+
+  return new Promise((resolveRun, rejectRun) => {
+    if (signal?.aborted) {
+      rejectRun(signal.reason ?? Object.assign(Error('Aborted.'), { name: 'AbortError' }));
+      return;
+    }
+    const child = spawn('rg', args, { cwd, stdio: ['ignore', 'pipe', 'ignore'] });
+    const rawMatches = [];
+    const contextByFile = new Map();
+    const matchedFiles = new Set();
+    let filesScanned = 0;
+    let earlyStopped = false;
+    let buf = '';
+    let settled = false;
+    const hardLimit = maxMatches * 4;
+
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      if (err) rejectRun(err);
+      else resolveRun(val);
+    };
+    const onAbort = () => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(signal.reason ?? Object.assign(Error('Aborted.'), { name: 'AbortError' }));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const normalizeRel = pathText => {
+      if (!pathText) return null;
+      const cleaned = pathText.replace(/^\.\//, '');
+      const fullPath = resolve(cwd, cleaned);
+      const relPath = relative(root, fullPath).split(sep).join('/');
+      if (!relPath || relPath === '..' || relPath.startsWith('../') || isAbsolute(relPath)) return null;
+      if (protectedPath(relPath) || hasIgnoredDir(relPath)) return null;
+      if (fileGlob) {
+        const scopeRel = local === '.' ? relPath : relative(local, relPath);
+        if (!fileGlob.test(relPath) && !(scopeRel && fileGlob.test(scopeRel))) return null;
+      }
+      return relPath;
+    };
+
+    const handleLine = line => {
+      if (!line || line[0] !== '{') return;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (event.type === 'match' && event.data) {
+        const relPath = normalizeRel(event.data.path?.text);
+        if (!relPath) return;
+        const lineNum = event.data.line_number;
+        const rawText = typeof event.data.lines?.text === 'string'
+          ? event.data.lines.text.replace(/\r?\n$/, '')
+          : '';
+        matchedFiles.add(relPath);
+        if (contextLines > 0) {
+          let lineMap = contextByFile.get(relPath);
+          if (!lineMap) { lineMap = new Map(); contextByFile.set(relPath, lineMap); }
+          lineMap.set(lineNum, capLine(rawText));
+        }
+        rawMatches.push({ path: relPath, line: lineNum, text: capLine(rawText) });
+        if (rawMatches.length >= hardLimit) {
+          earlyStopped = true;
+          try { child.kill('SIGTERM'); } catch {}
+        }
+      } else if (event.type === 'context' && contextLines > 0 && event.data) {
+        const relPath = normalizeRel(event.data.path?.text);
+        if (!relPath) return;
+        const lineNum = event.data.line_number;
+        const rawText = typeof event.data.lines?.text === 'string'
+          ? event.data.lines.text.replace(/\r?\n$/, '')
+          : '';
+        let lineMap = contextByFile.get(relPath);
+        if (!lineMap) { lineMap = new Map(); contextByFile.set(relPath, lineMap); }
+        lineMap.set(lineNum, capLine(rawText));
+      } else if (event.type === 'summary' && event.data?.stats) {
+        const searches = Number(event.data.stats.searches);
+        if (Number.isSafeInteger(searches) && searches >= 0) filesScanned = searches;
+      }
+    };
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        handleLine(line);
+        if (earlyStopped) break;
+      }
+    });
+    child.once('error', () => finish(null, null));
+    child.once('close', code => {
+      if (buf && !earlyStopped) handleLine(buf);
+      if (signal?.aborted) {
+        finish(signal.reason ?? Object.assign(Error('Aborted.'), { name: 'AbortError' }));
+        return;
+      }
+      if (code !== 0 && code !== 1 && !earlyStopped) {
+        finish(null, null);
+        return;
+      }
+      if (contextLines > 0) {
+        for (const m of rawMatches) {
+          const lineMap = contextByFile.get(m.path);
+          const before = [];
+          const after = [];
+          if (lineMap) {
+            for (let ln = m.line - contextLines; ln < m.line; ln++) {
+              if (lineMap.has(ln)) before.push(lineMap.get(ln));
+            }
+            for (let ln = m.line + 1; ln <= m.line + contextLines; ln++) {
+              if (lineMap.has(ln)) after.push(lineMap.get(ln));
+            }
+          }
+          m.before = before;
+          m.after = after;
+        }
+      }
+      rawMatches.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+      const truncated = rawMatches.length > maxMatches || earlyStopped;
+      finish(null, {
+        path: local,
+        matches: rawMatches.slice(0, maxMatches),
+        totalMatches: rawMatches.length,
+        filesScanned: Math.max(filesScanned, matchedFiles.size),
+        truncated,
+      });
+    });
+  });
+}
+
 export async function findFiles(workspace, args = {}, { signal } = {}) {
   const pattern = args?.pattern === undefined || args.pattern === '' ? '*' : args.pattern;
   if (typeof pattern !== 'string' || !pattern.trim() || pattern.length > 300) {
@@ -274,7 +578,18 @@ export async function findFiles(workspace, args = {}, { signal } = {}) {
   }
   const matcher = globToRegExp(pattern);
   const { root, target, local } = await resolveWorkspacePath(workspace, inputPath);
-  const { files, filesTruncated } = await walkWorkspaceFiles(root, target, local, { maxFiles: 10000, signal });
+
+  let walked = null;
+  if (await hasRipgrep()) {
+    walked = await listFilesWithRipgrep(root, target, local, { maxFiles: 10000, signal }).catch(err => {
+      if (signal?.aborted) throw err;
+      return null;
+    });
+  }
+  if (!walked) {
+    walked = await walkWorkspaceFiles(root, target, local, { maxFiles: 10000, signal });
+  }
+  const { files, filesTruncated } = walked;
   const matched = [];
   for (const item of files) {
     const scopeRel = local === '.' ? item.relPath : relative(local, item.relPath);
@@ -333,16 +648,35 @@ export async function searchFiles(workspace, args, { signal } = {}) {
   const maxMatches = 100;
   const concurrency = 16;
 
+  // Fast path: ripgrep (respects .gitignore, skips binaries, C/Rust speed).
+  if (await hasRipgrep()) {
+    const rgRes = await searchFilesWithRipgrep(root, target, local, {
+      query,
+      useRegex,
+      caseSensitive,
+      fileGlob,
+      contextLines,
+      maxMatches,
+      signal,
+    }).catch(err => {
+      if (signal?.aborted) throw err;
+      return null;
+    });
+    if (rgRes) return rgRes;
+  }
+
   const { files: walkedFiles, filesTruncated } = await walkWorkspaceFiles(root, target, local, { maxFiles: 4000, signal });
-  const files = fileGlob
+  const files = (fileGlob
     ? walkedFiles.filter(item => {
         const scopeRel = local === '.' ? item.relPath : relative(local, item.relPath);
         return fileGlob.test(item.relPath) || (scopeRel && fileGlob.test(scopeRel));
       })
-    : walkedFiles;
+    : walkedFiles
+  ).sort((a, b) => a.relPath.localeCompare(b.relPath));
 
   let nextIndex = 0;
   let filesScanned = 0;
+  let earlyStopped = false;
   const allMatches = [];
   const capLine = s => (s.length > 240 ? s.slice(0, 239) + '…' : s);
 
@@ -350,6 +684,10 @@ export async function searchFiles(workspace, args, { signal } = {}) {
     const decoder = new TextDecoder('utf-8', { fatal: true });
     while (nextIndex < files.length) {
       throwIfAborted(signal);
+      if (allMatches.length >= maxMatches) {
+        earlyStopped = true;
+        break;
+      }
       const item = files[nextIndex++];
       let info;
       try {
@@ -383,6 +721,9 @@ export async function searchFiles(workspace, args, { signal } = {}) {
             entry.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + contextLines)).map(capLine);
           }
           allMatches.push(entry);
+          if (allMatches.length >= maxMatches) {
+            earlyStopped = true;
+          }
         }
       }
     }
@@ -391,7 +732,7 @@ export async function searchFiles(workspace, args, { signal } = {}) {
   const workerCount = Math.min(concurrency, files.length);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
   allMatches.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
-  const truncated = allMatches.length > maxMatches || filesTruncated;
+  const truncated = allMatches.length > maxMatches || earlyStopped || filesTruncated;
   return {
     path: local,
     matches: allMatches.slice(0, maxMatches),
@@ -591,6 +932,95 @@ function countOccurrences(haystack, needle) {
   return count;
 }
 
+function applySingleTextEdit(currentText, local, { oldText, newText, replaceAll = false }, labelPrefix = '') {
+  if (typeof oldText !== 'string' || !oldText.length) {
+    throw Error(`${labelPrefix}Expected non-empty oldText for edit.`);
+  }
+  if (typeof newText !== 'string') {
+    throw Error(`${labelPrefix}Expected string newText for edit.`);
+  }
+  if (typeof replaceAll !== 'boolean') {
+    throw Error(`${labelPrefix}replaceAll must be a boolean.`);
+  }
+  if (oldText === newText) {
+    throw Error(`${labelPrefix}newText must differ from oldText.`);
+  }
+
+  let search = oldText;
+  let replacement = newText;
+  let occurrences = countOccurrences(currentText, search);
+
+  // Gracefully match LF oldText against CRLF files while preserving CRLF line endings.
+  if (occurrences === 0 && currentText.includes('\r\n') && !oldText.includes('\r') && oldText.includes('\n')) {
+    const crlfOld = oldText.replace(/\n/g, '\r\n');
+    const crlfMatches = countOccurrences(currentText, crlfOld);
+    if (crlfMatches > 0) {
+      search = crlfOld;
+      replacement = newText.replace(/\r?\n/g, '\r\n');
+      occurrences = crlfMatches;
+    }
+  }
+
+  if (occurrences === 0) {
+    const firstNonEmpty = oldText.split(/\r?\n/).map(l => l.trim()).find(Boolean) || '';
+    let hint = '';
+    if (firstNonEmpty) {
+      const fileLines = currentText.split(/\r?\n/);
+      const exactTrimmed = [];
+      const partialMatches = [];
+      for (let i = 0; i < fileLines.length; i++) {
+        const trimmed = fileLines[i].trim();
+        if (!trimmed) continue;
+        if (trimmed === firstNonEmpty) {
+          exactTrimmed.push(i + 1);
+        } else if (firstNonEmpty.length >= 10 && (trimmed.includes(firstNonEmpty) || (trimmed.length >= 10 && firstNonEmpty.includes(trimmed)))) {
+          partialMatches.push(i + 1);
+        }
+      }
+      const near = (exactTrimmed.length ? exactTrimmed : partialMatches).slice(0, 5);
+      if (near.length) {
+        const anchor = near[0];
+        const fromIdx = Math.max(0, anchor - 4);
+        const toIdx = Math.min(fileLines.length, anchor + 5);
+        const width = String(toIdx).length;
+        const snippet = fileLines
+          .slice(fromIdx, toIdx)
+          .map((l, idx) => `${String(fromIdx + idx + 1).padStart(width, ' ')}|${l.length > 160 ? l.slice(0, 159) + '…' : l}`)
+          .join('\n');
+        hint = ` Hint: similar line(s) found at line ${near.join(', ')} (check indentation/whitespace).\nContext around line ${anchor}:\n${snippet}`;
+      }
+    }
+    throw Error(`${labelPrefix}oldText was not found in ${local}. Read the file first and provide an exact match including indentation and whitespace.${hint}`);
+  }
+  if (occurrences > 1 && !replaceAll) {
+    const matchLines = [];
+    let scanPos = 0;
+    while (true) {
+      const idx = currentText.indexOf(search, scanPos);
+      if (idx === -1) break;
+      matchLines.push(currentText.slice(0, idx).split('\n').length);
+      scanPos = idx + search.length;
+    }
+    const shownLines = matchLines.slice(0, 10).join(', ');
+    const more = matchLines.length > 10 ? `, ... (+${matchLines.length - 10} more)` : '';
+    throw Error(`${labelPrefix}oldText matched ${occurrences} times in ${local} (at lines ${shownLines}${more}). Include more surrounding context to make it unique, or pass replaceAll: true.`);
+  }
+
+  const firstIndex = currentText.indexOf(search);
+  const afterText = replaceAll
+    ? currentText.split(search).join(replacement)
+    : currentText.slice(0, firstIndex) + replacement + currentText.slice(firstIndex + search.length);
+
+  const startLine = currentText.slice(0, firstIndex).split('\n').length;
+  const endLine = startLine + replacement.split('\n').length - 1;
+  return {
+    afterText,
+    replacements: replaceAll ? occurrences : 1,
+    startLine,
+    endLine,
+  };
+}
+
 export async function planEditWorkspaceFile(workspace, inputPath, { oldText, newText, replaceAll = false, signal } = {}) {
   if (typeof oldText !== 'string' || !oldText.length) {
     throw Error('Expected non-empty oldText for edit_file.');
@@ -625,70 +1055,11 @@ export async function planEditWorkspaceFile(workspace, inputPath, { oldText, new
     throw Error('File is not valid UTF-8.');
   }
 
-  let search = oldText;
-  let replacement = newText;
-  let occurrences = countOccurrences(beforeText, search);
-
-  // Gracefully match LF oldText against CRLF files while preserving CRLF line endings.
-  if (occurrences === 0 && beforeText.includes('\r\n') && !oldText.includes('\r') && oldText.includes('\n')) {
-    const crlfOld = oldText.replace(/\n/g, '\r\n');
-    const crlfMatches = countOccurrences(beforeText, crlfOld);
-    if (crlfMatches > 0) {
-      search = crlfOld;
-      replacement = newText.replace(/\r?\n/g, '\r\n');
-      occurrences = crlfMatches;
-    }
-  }
-
-  if (occurrences === 0) {
-    const firstNonEmpty = oldText.split(/\r?\n/).map(l => l.trim()).find(Boolean) || '';
-    let hint = '';
-    if (firstNonEmpty) {
-      const fileLines = beforeText.split(/\r?\n/);
-      const exactTrimmed = [];
-      const partialMatches = [];
-      for (let i = 0; i < fileLines.length; i++) {
-        const trimmed = fileLines[i].trim();
-        if (!trimmed) continue;
-        if (trimmed === firstNonEmpty) {
-          exactTrimmed.push(i + 1);
-        } else if (firstNonEmpty.length >= 10 && (trimmed.includes(firstNonEmpty) || (trimmed.length >= 10 && firstNonEmpty.includes(trimmed)))) {
-          partialMatches.push(i + 1);
-        }
-      }
-      const near = (exactTrimmed.length ? exactTrimmed : partialMatches).slice(0, 5);
-      if (near.length) {
-        hint = ` Hint: similar line(s) found at line ${near.join(', ')} (check indentation/whitespace or read that range).`;
-      }
-    }
-    throw Error(`oldText was not found in ${local}. Read the file first and provide an exact match including indentation and whitespace.${hint}`);
-  }
-  if (occurrences > 1 && !replaceAll) {
-    const matchLines = [];
-    let scanPos = 0;
-    while (true) {
-      const idx = beforeText.indexOf(search, scanPos);
-      if (idx === -1) break;
-      matchLines.push(beforeText.slice(0, idx).split('\n').length);
-      scanPos = idx + search.length;
-    }
-    const shownLines = matchLines.slice(0, 10).join(', ');
-    const more = matchLines.length > 10 ? `, ... (+${matchLines.length - 10} more)` : '';
-    throw Error(`oldText matched ${occurrences} times in ${local} (at lines ${shownLines}${more}). Include more surrounding context to make it unique, or pass replaceAll: true.`);
-  }
-
-  const firstIndex = beforeText.indexOf(search);
-  const afterText = replaceAll
-    ? beforeText.split(search).join(replacement)
-    : beforeText.slice(0, firstIndex) + replacement + beforeText.slice(firstIndex + search.length);
-
-  const afterBuf = Buffer.from(afterText, 'utf8');
+  const applied = applySingleTextEdit(beforeText, local, { oldText, newText, replaceAll });
+  const afterBuf = Buffer.from(applied.afterText, 'utf8');
   if (afterBuf.length > maxWriteFileBytes) {
     throw Error(`Edited file exceeds ${Math.round(maxWriteFileBytes / (1024 * 1024))} MiB limit.`);
   }
-
-  const startLine = beforeText.slice(0, firstIndex).split('\n').length;
-  const endLine = startLine + replacement.split('\n').length - 1;
 
   return {
     tool: 'edit_file',
@@ -697,18 +1068,293 @@ export async function planEditWorkspaceFile(workspace, inputPath, { oldText, new
     path: local,
     existed: true,
     change: 'modified',
-    replacements: replaceAll ? occurrences : 1,
-    startLine,
-    endLine,
-    totalLines: countLines(afterText),
+    replacements: applied.replacements,
+    startLine: applied.startLine,
+    endLine: applied.endLine,
+    totalLines: countLines(applied.afterText),
     beforeText,
-    afterText,
+    afterText: applied.afterText,
     beforeBytes: beforeBuf.length,
     bytes: afterBuf.length,
     beforeSha256: sha256Hex(beforeBuf),
     afterSha256: sha256Hex(afterBuf),
     beforeBinary: false,
   };
+}
+
+export async function planMultiEditWorkspaceFile(workspace, inputPath, { edits, signal } = {}) {
+  if (!Array.isArray(edits) || edits.length === 0 || edits.length > 50) {
+    throw Error('Expected edits to be a non-empty array of 1 to 50 edit objects.');
+  }
+  const { root, target, local } = await resolveWorkspacePath(workspace, inputPath);
+  const info = await stat(target);
+  if (!info.isFile()) {
+    throw Error('Expected a regular file.');
+  }
+  if (info.size > maxWriteFileBytes) {
+    throw Error(`File exceeds ${Math.round(maxWriteFileBytes / (1024 * 1024))} MiB limit for multi_edit.`);
+  }
+
+  const beforeBuf = await readFile(target, signal ? { signal } : undefined);
+  if (beforeBuf.includes(0)) {
+    throw Error('Cannot edit a binary file with multi_edit.');
+  }
+  let beforeText;
+  try {
+    beforeText = new TextDecoder('utf-8', { fatal: true }).decode(beforeBuf);
+  } catch {
+    throw Error('File is not valid UTF-8.');
+  }
+
+  let currentText = beforeText;
+  let totalReplacements = 0;
+  let firstStartLine = null;
+  let lastEndLine = null;
+
+  for (let i = 0; i < edits.length; i++) {
+    const item = edits[i];
+    if (!item || typeof item !== 'object') {
+      throw Error(`Edit #${i + 1}: expected an object with oldText and newText.`);
+    }
+    const res = applySingleTextEdit(
+      currentText,
+      local,
+      { oldText: item.oldText, newText: item.newText, replaceAll: item.replaceAll ?? false },
+      `Edit #${i + 1}: `,
+    );
+    currentText = res.afterText;
+    totalReplacements += res.replacements;
+    if (firstStartLine === null) firstStartLine = res.startLine;
+    lastEndLine = res.endLine;
+  }
+
+  const afterBuf = Buffer.from(currentText, 'utf8');
+  if (afterBuf.length > maxWriteFileBytes) {
+    throw Error(`Edited file exceeds ${Math.round(maxWriteFileBytes / (1024 * 1024))} MiB limit.`);
+  }
+
+  return {
+    tool: 'multi_edit',
+    root,
+    target,
+    path: local,
+    existed: true,
+    change: currentText === beforeText ? 'unchanged' : 'modified',
+    editsCount: edits.length,
+    replacements: totalReplacements,
+    startLine: firstStartLine,
+    endLine: lastEndLine,
+    totalLines: countLines(currentText),
+    beforeText,
+    afterText: currentText,
+    beforeBytes: beforeBuf.length,
+    bytes: afterBuf.length,
+    beforeSha256: sha256Hex(beforeBuf),
+    afterSha256: sha256Hex(afterBuf),
+    beforeBinary: false,
+  };
+}
+
+export async function applyMultiEditWorkspaceFile(plan, { signal } = {}) {
+  if (plan.change !== 'unchanged') {
+    await writeFile(plan.target, plan.afterText, { encoding: 'utf8', signal });
+  }
+  return {
+    path: plan.path,
+    change: plan.change,
+    editsCount: plan.editsCount,
+    replacements: plan.replacements,
+    startLine: plan.startLine,
+    endLine: plan.endLine,
+    totalLines: plan.totalLines,
+    bytes: plan.bytes,
+    beforeBytes: plan.beforeBytes,
+    beforeText: plan.beforeText,
+    afterText: plan.afterText,
+    beforeSha256: plan.beforeSha256,
+    afterSha256: plan.afterSha256,
+  };
+}
+
+export async function multiEditWorkspaceFile(workspace, inputPath, options = {}) {
+  const plan = await planMultiEditWorkspaceFile(workspace, inputPath, options);
+  return applyMultiEditWorkspaceFile(plan, options);
+}
+
+export async function planDeleteWorkspaceFile(workspace, inputPath, { signal } = {}) {
+  const { root, target, local } = await resolveWorkspacePath(workspace, inputPath);
+  if (!local || local === '.') {
+    throw Error('Cannot delete the workspace root.');
+  }
+  const linkInfo = await lstat(target);
+  if (linkInfo.isDirectory()) {
+    throw Error('Expected a regular file, not a directory.');
+  }
+  let beforeText = null;
+  let beforeBytes = linkInfo.size;
+  let beforeSha256 = null;
+  let beforeBinary = false;
+
+  if (linkInfo.isFile() && linkInfo.size <= maxWriteFileBytes) {
+    const beforeBuf = await readFile(target, signal ? { signal } : undefined);
+    beforeBytes = beforeBuf.length;
+    beforeSha256 = sha256Hex(beforeBuf);
+    if (beforeBuf.includes(0)) {
+      beforeBinary = true;
+    } else {
+      try {
+        beforeText = new TextDecoder('utf-8', { fatal: true }).decode(beforeBuf);
+      } catch {
+        beforeBinary = true;
+      }
+    }
+  } else if (linkInfo.isFile()) {
+    beforeBinary = true;
+  }
+
+  return {
+    tool: 'delete_file',
+    root,
+    target,
+    path: local,
+    existed: true,
+    change: 'deleted',
+    beforeText,
+    afterText: null,
+    beforeBytes,
+    bytes: 0,
+    beforeSha256,
+    afterSha256: null,
+    beforeBinary,
+    lines: beforeText ? countLines(beforeText) : 0,
+  };
+}
+
+export async function applyDeleteWorkspaceFile(plan) {
+  await unlink(plan.target);
+  return {
+    path: plan.path,
+    change: 'deleted',
+    beforeBytes: plan.beforeBytes,
+    bytes: 0,
+    beforeText: plan.beforeText,
+    beforeSha256: plan.beforeSha256,
+    beforeBinary: plan.beforeBinary,
+  };
+}
+
+export async function deleteWorkspaceFile(workspace, inputPath, options = {}) {
+  const plan = await planDeleteWorkspaceFile(workspace, inputPath, options);
+  return applyDeleteWorkspaceFile(plan);
+}
+
+export async function planMoveWorkspaceFile(workspace, fromPath, toPath, { overwrite = false, signal } = {}) {
+  if (typeof overwrite !== 'boolean') {
+    throw Error('overwrite must be a boolean.');
+  }
+  const src = await resolveWorkspacePath(workspace, fromPath);
+  if (!src.local || src.local === '.') {
+    throw Error('Cannot move the workspace root.');
+  }
+  const srcInfo = await stat(src.target);
+  if (!srcInfo.isFile()) {
+    throw Error('Source path must be a regular file.');
+  }
+  const dst = await resolveWorkspaceWritePath(workspace, toPath);
+  if (src.target === dst.target) {
+    throw Error('Destination path must differ from source path.');
+  }
+  if (dst.existed && !overwrite) {
+    throw Error(`Destination file ${dst.local} already exists. Pass overwrite: true to replace it.`);
+  }
+
+  let srcText = null;
+  let srcBytes = srcInfo.size;
+  let srcSha256 = null;
+  let srcBinary = false;
+  if (srcInfo.size <= maxWriteFileBytes) {
+    const srcBuf = await readFile(src.target, signal ? { signal } : undefined);
+    srcBytes = srcBuf.length;
+    srcSha256 = sha256Hex(srcBuf);
+    if (srcBuf.includes(0)) srcBinary = true;
+    else {
+      try {
+        srcText = new TextDecoder('utf-8', { fatal: true }).decode(srcBuf);
+      } catch {
+        srcBinary = true;
+      }
+    }
+  } else {
+    srcBinary = true;
+  }
+
+  let dstBeforeText = null;
+  let dstBeforeBytes = null;
+  let dstBeforeSha256 = null;
+  let dstBeforeBinary = false;
+  if (dst.existed) {
+    dstBeforeBytes = dst.statInfo.size;
+    if (dst.statInfo.size <= maxWriteFileBytes) {
+      const dstBuf = await readFile(dst.target, signal ? { signal } : undefined);
+      dstBeforeBytes = dstBuf.length;
+      dstBeforeSha256 = sha256Hex(dstBuf);
+      if (dstBuf.includes(0)) dstBeforeBinary = true;
+      else {
+        try {
+          dstBeforeText = new TextDecoder('utf-8', { fatal: true }).decode(dstBuf);
+        } catch {
+          dstBeforeBinary = true;
+        }
+      }
+    } else {
+      dstBeforeBinary = true;
+    }
+  }
+
+  return {
+    tool: 'move_file',
+    root: src.root,
+    fromTarget: src.target,
+    toTarget: dst.target,
+    fromPath: src.local,
+    toPath: dst.local,
+    path: dst.local,
+    existed: dst.existed,
+    change: 'moved',
+    beforeText: srcText,
+    afterText: srcText,
+    beforeBytes: srcBytes,
+    bytes: srcBytes,
+    beforeSha256: srcSha256,
+    afterSha256: srcSha256,
+    beforeBinary: srcBinary,
+    dstBeforeText,
+    dstBeforeBytes,
+    dstBeforeSha256,
+    dstBeforeBinary,
+  };
+}
+
+export async function applyMoveWorkspaceFile(plan) {
+  await mkdir(dirname(plan.toTarget), { recursive: true });
+  const dirReal = await realpath(dirname(plan.toTarget));
+  if (!isInsideRoot(plan.root, dirReal)) {
+    throw Error('Path outside the workspace or protected.');
+  }
+  await rename(plan.fromTarget, plan.toTarget);
+  return {
+    fromPath: plan.fromPath,
+    toPath: plan.toPath,
+    path: plan.toPath,
+    change: 'moved',
+    overwritten: Boolean(plan.existed),
+    bytes: plan.bytes,
+  };
+}
+
+export async function moveWorkspaceFile(workspace, fromPath, toPath, options = {}) {
+  const plan = await planMoveWorkspaceFile(workspace, fromPath, toPath, options);
+  return applyMoveWorkspaceFile(plan);
 }
 
 export async function applyEditWorkspaceFile(plan, { signal } = {}) {
@@ -734,20 +1380,65 @@ export async function editWorkspaceFile(workspace, inputPath, options = {}) {
   return applyEditWorkspaceFile(plan, options);
 }
 
-export function groupToolCalls(calls) {
-  const batches = [];
-  for (const [index, call] of calls.entries()) {
-    const parallel = parallelTools.has(call.name);
-    const prev = batches.at(-1);
-    if (parallel && prev?.parallel) prev.items.push({ call, index });
-    else batches.push({ parallel, items: [{ call, index }] });
+function writeCallPaths(call) {
+  const paths = [];
+  if (typeof call?.args?.path === 'string' && call.args.path.trim()) {
+    paths.push(normalize(call.args.path.trim()).replace(/\\/g, '/'));
   }
-  return batches;
+  if (typeof call?.args?.from === 'string' && call.args.from.trim()) {
+    paths.push(normalize(call.args.from.trim()).replace(/\\/g, '/'));
+  }
+  if (typeof call?.args?.to === 'string' && call.args.to.trim()) {
+    paths.push(normalize(call.args.to.trim()).replace(/\\/g, '/'));
+  }
+  return paths;
 }
 
-export async function executeToolCalls(calls, runOne, { signal, onBatchStart, onError, isCancelled, log = console.error } = {}) {
+export function groupToolCalls(calls, { parallelizeWrites = false } = {}) {
+  const batches = [];
+  for (const [index, call] of calls.entries()) {
+    const isReadParallel = parallelTools.has(call.name);
+    const isWriteParallel = parallelizeWrites && writeTools.has(call.name);
+    const prev = batches.at(-1);
+
+    if (isReadParallel) {
+      if (prev?.kind === 'read' && prev.parallel) {
+        prev.items.push({ call, index });
+      } else {
+        batches.push({ parallel: true, kind: 'read', items: [{ call, index }] });
+      }
+      continue;
+    }
+
+    if (isWriteParallel) {
+      const callPaths = writeCallPaths(call);
+      const canJoinPrev =
+        prev?.kind === 'write' &&
+        prev.parallel &&
+        callPaths.length > 0 &&
+        callPaths.every(p => !prev.paths.has(p));
+      if (canJoinPrev) {
+        for (const p of callPaths) prev.paths.add(p);
+        prev.items.push({ call, index });
+      } else {
+        batches.push({
+          parallel: callPaths.length > 0,
+          kind: 'write',
+          paths: new Set(callPaths),
+          items: [{ call, index }],
+        });
+      }
+      continue;
+    }
+
+    batches.push({ parallel: false, kind: 'serial', items: [{ call, index }] });
+  }
+  return batches.map(({ parallel, items }) => ({ parallel, items }));
+}
+
+export async function executeToolCalls(calls, runOne, { signal, onBatchStart, onError, isCancelled, log = console.error, parallelizeWrites = false } = {}) {
   const results = new Array(calls.length);
-  for (const batch of groupToolCalls(calls)) {
+  for (const batch of groupToolCalls(calls, { parallelizeWrites })) {
     throwIfAborted(signal);
     onBatchStart?.(batch, calls.length);
     const runItem = async ({ call, index }) => {

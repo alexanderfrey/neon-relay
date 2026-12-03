@@ -27,7 +27,7 @@ Neon Relay is a fast, lightweight Node.js 22+ coding agent with **no build step*
 | 💬 | **Native Mobile Controls** | Send text, iPhone voice notes, screenshots, PDFs, or log files. Answer Neon’s `ask_user` questions and `--confirm` shell approvals with tappable inline buttons, cancel live tasks with one tap, and read formatted code blocks + collapsible task logs. |
 | 🎨 | **Truecolor Terminal UX** | Chalk-powered streaming Markdown with syntax-highlighted code blocks & diffs, aligned tables, non-blocking live prompt, collapsible shell commands (`/expand`), and a pinned status bar showing **context size + token usage + USD cost**. |
 | 🧾 | **Audit Log & Dataset Export** | Every session is automatically logged to `~/.neon/audit/` (`neon.audit.v1`) with reasoning traces, tool calls, shell outputs, exit codes, Git/OS snapshots, and 👍/👎 labels—exportable offline to `trajectories` or `shell` JSONL datasets. |
-| ⚡ | **Built for Real Coding Work** | Unlimited tool rounds, dedicated workspace-sandboxed editing tools (`edit_file`, `write_file`), parallel read-only tool batching (`list_directory`, `find_files`, `read_file`, `search_files` with regex/glob/context), auto-loaded `NEON.md`/`AGENTS.md`/`CLAUDE.md` project instructions, automatic context compaction, and strict secret redaction across output, tool results, and logs. |
+| ⚡ | **Built for Real Coding Work** | Unlimited tool rounds, workspace-sandboxed editing tools (`edit_file`, `multi_edit`, `write_file`, `delete_file`, `move_file`), parallel read & distinct-path write batching, ripgrep-accelerated `find_files`/`search_files`, auto-loaded `NEON.md`/`AGENTS.md`/`CLAUDE.md` + workspace/Git priming, mid-turn `/steer`, `--resume` from audit logs, micro-compaction + prompt caching, and strict secret redaction across output, tool results, and logs. |
 
 ```text
 ◆ Neon  anthropic/claude-sonnet-4 · effort: default  auto-approve
@@ -317,8 +317,9 @@ Slash commands execute immediately—even while a background task is running:
 | `/auto [on\|off]` | ✓ | ✓ | Toggle shell auto-approval (opens button picker in Telegram when called without args) |
 | `/feedback [on\|off]` | — | ✓ | Toggle 👍/👎 training feedback buttons on completed Telegram replies |
 | `/queue [clear]` | ✓ | ✓ | Inspect or clear queued follow-up instructions |
+| `/steer <note>` | ✓ | ✓ | Inject live guidance into the currently running turn between tool rounds |
 | `/expand [id\|list]` | ✓ | — | Show full text of collapsed multiline or long shell commands |
-| `/review [cmd]` | ✓ | ✓ | Run Codex reviewer (`[focus]`, `apply`, `auto [on\|off]`, `rounds <n>`, `on`/`off`, `changes`/`always`/`manual`, `status`, `reset`) |
+| `/review [cmd]` | ✓ | ✓ | Run reviewer (`[focus]`, `apply`, `auto [on\|off\|issues\|all]`, `rounds <n>`, `codex`/`api`/`on`/`off`, `changes`/`always`/`manual`, `status`, `reset`) |
 | `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |
 | `/voice [seconds]` | ✓ | — | Record audio from default macOS mic (1–60s, default 10s; Enter/Space to send) |
 | `/compact [focus]` | ✓ | ✓ | Summarize conversation history on demand to free context space |
@@ -337,6 +338,8 @@ Slash commands execute immediately—even while a background task is running:
 | --- | --- | --- | --- |
 | `--provider <name>` | `NEON_PROVIDER` | `gemini` | Backend: `gemini`, `openrouter`, `vllm`, or `openai` (auto-inferred when unambiguous) |
 | `-m, --model <id>` | `NEON_MODEL` | `gemini-4-neon` | Model ID (auto-discovered from `/v1/models` on vLLM if omitted) |
+| `--compact-model <id>` | `NEON_COMPACT_MODEL` | primary model | Optional cheaper/faster model used for context compaction summaries |
+| `--resume [latest\|file]` | — | — | Resume conversation context from the latest workspace audit log or a specific JSONL file |
 | `--base-url <url>` | `NEON_BASE_URL` / `VLLM_BASE_URL` | provider default | Custom API base URL (e.g. `http://localhost:8000/v1`) |
 | `--api-key <key>` | `GEMINI_API_KEY` / `OPENROUTER_API_KEY` / `VLLM_API_KEY` / `OPENAI_API_KEY` | — | Backend API key (optional for unauthenticated local vLLM) |
 | `--context-limit <n>` | `NEON_CONTEXT_LIMIT` | `400000` / `128000` / vLLM `max_model_len` | Context compaction threshold in tokens |
@@ -350,11 +353,12 @@ Slash commands execute immediately—even while a background task is running:
 | `--no-feedback-buttons` | `TELEGRAM_FEEDBACK_BUTTONS=0` | on | Hide 👍/👎 training feedback buttons on Telegram replies |
 | `--audit <file\|dir\|off>` | `NEON_AUDIT_FILE` / `NEON_AUDIT_DIR` | `~/.neon/audit` | Audit log destination (`.jsonl` file or directory) or `off` |
 | `--no-audit` | `NEON_AUDIT=0` | — | Disable session audit logging |
-| `--reviewer <codex\|off>` | `NEON_REVIEWER` | `off` | Attach a persistent read-only Codex CLI reviewer (uses active Codex subscription) |
+| `--reviewer <codex\|api\|off>` | `NEON_REVIEWER` | `off` | Attach a read-only code reviewer (`codex` CLI or `api` LLM backend) |
 | `--review-mode <mode>` | `NEON_REVIEW_MODE` | `changes` | Auto-review trigger: `changes` (turns with file edits), `always`, or `manual` |
-| `--no-review-auto-apply` | `NEON_REVIEW_AUTO_APPLY` | `on` | Automatically hand off Codex `issues`/`suggestions` to Neon so it can evaluate and fix valid feedback (`--review-auto-apply` / `--no-review-auto-apply`) |
-| `--review-max-rounds <n>` | `NEON_REVIEW_MAX_ROUNDS` | `3` | Max automatic Neon ↔ Codex review-and-fix rounds per user turn (`1`–`10`) |
-| `--reviewer-model <id>` | `NEON_REVIEWER_MODEL` | codex default | Optional model override passed to Codex CLI |
+| `--no-review-auto-apply` | `NEON_REVIEW_AUTO_APPLY` | `on` | Automatically hand off reviewer feedback to Neon (`--review-auto-apply` / `--no-review-auto-apply`) |
+| `--review-auto-apply-level <lvl>` | `NEON_REVIEW_AUTO_APPLY_LEVEL` | `issues` | Auto-apply threshold: `issues` (real issues only) or `all` (issues + suggestions) |
+| `--review-max-rounds <n>` | `NEON_REVIEW_MAX_ROUNDS` | `3` | Max automatic Neon ↔ reviewer rounds per user turn (`1`–`10`) |
+| `--reviewer-model <id>` | `NEON_REVIEWER_MODEL` | backend default | Optional model override passed to Codex CLI or API reviewer |
 | `--codex-bin <path>` | `NEON_CODEX_BIN` | `codex` | Optional path to the `codex` CLI binary |
 | `--export-audit <file\|dir>` | — | — | Export raw audit JSONL file(s) to training JSONL and exit (offline) |
 | `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories` or `shell` |
@@ -381,7 +385,7 @@ Slash commands execute immediately—even while a background task is running:
 | `telegram.mjs` | Telegram Bot API long-polling relay, HTML/table/expandable formatting, media handling, inline buttons & pickers |
 | `terminal.mjs` | Chalk Truecolor theme, streaming Markdown/code/diff/table renderer, pinned status bar, live prompt redraw engine |
 | `audit.mjs` | Append-only JSONL audit logger, secret/blob sanitization, OS/Git environment capture, offline dataset exporter |
-| `tools.mjs` | Workspace-sandboxed `list_directory`, `find_files`, `read_file`, `search_files`, `edit_file`, `write_file`, protected-path filtering, parallel batch scheduler |
+| `tools.mjs` | Workspace-sandboxed `list_directory`, `find_files`, `read_file`, `search_files`, `edit_file`, `multi_edit`, `write_file`, `delete_file`, `move_file`, ripgrep acceleration, protected-path filtering, parallel batch scheduler |
 | `context.mjs` | Token accounting, dynamic-threshold context compaction, transcript serialization, background compactor |
 | `queue.mjs` | Non-blocking FIFO turn queue with per-task `AbortController` cancellation |
 | `reviewer.mjs` | Persistent read-only Codex CLI reviewer (`codex exec` / `codex exec resume`), verdict parsing, audit integration |

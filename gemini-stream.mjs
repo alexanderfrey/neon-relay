@@ -36,6 +36,16 @@ export async function readGeminiStream(response, onText, onUsage) {
     if (candidate?.finishReason) finishReason = candidate.finishReason;
   }
   if (!finishReason) throw Error('Gemini stream ended before the response was complete.');
+  if (finishReason === 'MAX_TOKENS') {
+    const hasToolCalls = content.parts.some(p => p?.functionCall);
+    const hasVisibleText = content.parts.some(p => !p?.thought && typeof p?.text === 'string' && p.text);
+    if (hasToolCalls || !hasVisibleText) {
+      throw Error('Gemini stopped with ' + finishReason);
+    }
+    content.finishReason = 'MAX_TOKENS';
+    content.truncated = true;
+    return content;
+  }
   if (finishReason !== 'STOP') throw Error('Gemini stopped with ' + finishReason);
   if (!content.parts.length) throw Error('Gemini returned no content.');
   return content;

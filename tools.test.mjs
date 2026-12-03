@@ -4,7 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { editWorkspaceFile, executeToolCalls, findFiles, globToRegExp, groupToolCalls, readWorkspaceFile, searchFiles, writeWorkspaceFile } from './tools.mjs';
+import {
+  deleteWorkspaceFile,
+  editWorkspaceFile,
+  executeToolCalls,
+  findFiles,
+  globToRegExp,
+  groupToolCalls,
+  moveWorkspaceFile,
+  multiEditWorkspaceFile,
+  readWorkspaceFile,
+  searchFiles,
+  writeWorkspaceFile,
+} from './tools.mjs';
 
 test('groups consecutive read-only calls into parallel batches with shell as a barrier', () => {
   const calls = [
@@ -197,12 +209,19 @@ test('readWorkspaceFile supports full reads, 1-based line ranges, large-file sli
   assert.equal(empty.endLine, null);
   assert.equal(empty.partial, false);
 
-  // Large file (> 128 KiB): rejected without range, readable with targeted range
+  // Large file (> 128 KiB): returns automatic opening preview with totalLines + note, and readable with targeted range
   const bigLines = Array.from({ length: 3000 }, (_, i) => `row-${String(i + 1).padStart(4, '0')}-${'x'.repeat(50)}\n`).join('');
   assert.ok(Buffer.byteLength(bigLines) > 131072);
   await writeFile(join(dir, 'big.log'), bigLines);
 
-  await assert.rejects(readWorkspaceFile(dir, 'big.log'), /128 KiB/);
+  const bigPreview = await readWorkspaceFile(dir, 'big.log');
+  assert.equal(bigPreview.startLine, 1);
+  assert.equal(bigPreview.endLine, 200);
+  assert.equal(bigPreview.totalLines, 3000);
+  assert.equal(bigPreview.partial, true);
+  assert.equal(bigPreview.truncated, true);
+  assert.match(bigPreview.note, /128 KiB.*3,000 lines/);
+  assert.match(bigPreview.text, /^row-0001-/);
   const bigSlice = await readWorkspaceFile(dir, 'big.log', { startLine: 1500, endLine: 1502 });
   assert.equal(bigSlice.startLine, 1500);
   assert.equal(bigSlice.endLine, 1502);
@@ -427,9 +446,89 @@ test('editWorkspaceFile reports exact line numbers on ambiguous matches and near
     /matched 2 times.*at lines 1, 5/i,
   );
 
-  // Indentation drift points directly to line 3
+  // Indentation drift points directly to line 3 AND includes self-healing context snippet
   await assert.rejects(
     editWorkspaceFile(dir, 'diag.js', { oldText: '      return computeValue(42);', newText: '      return 0;' }),
-    /similar line\(s\) found at line 3/i,
+    /similar line\(s\) found at line 3[\s\S]*Context around line 3:[\s\S]*3\|    return computeValue\(42\);/i,
   );
+});
+
+test('multiEditWorkspaceFile applies sequential edits atomically and rolls back on failure', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-multi-edit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const initial = 'const a = 1;\nconst b = 2;\nconst c = 3;\n';
+  await writeFile(join(dir, 'mod.js'), initial);
+
+  // Atomic rollback: edit #2 fails -> file remains completely untouched
+  await assert.rejects(
+    multiEditWorkspaceFile(dir, 'mod.js', {
+      edits: [
+        { oldText: 'const a = 1;', newText: 'const a = 10;' },
+        { oldText: 'const missing = 99;', newText: 'const missing = 0;' },
+      ],
+    }),
+    /Edit #2:.*not found/i,
+  );
+  assert.equal(await readFile(join(dir, 'mod.js'), 'utf8'), initial);
+
+  // All edits succeed atomically in sequence
+  const res = await multiEditWorkspaceFile(dir, 'mod.js', {
+    edits: [
+      { oldText: 'const a = 1;', newText: 'const a = 10;' },
+      { oldText: 'const c = 3;', newText: 'const c = a + b;' },
+    ],
+  });
+  assert.equal(res.editsCount, 2);
+  assert.equal(res.replacements, 2);
+  assert.equal(await readFile(join(dir, 'mod.js'), 'utf8'), 'const a = 10;\nconst b = 2;\nconst c = a + b;\n');
+});
+
+test('deleteWorkspaceFile and moveWorkspaceFile enforce workspace sandboxing, overwrite guards, and protected paths', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-del-move-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(join(dir, 'old.txt'), 'hello\n');
+  await writeFile(join(dir, 'keep.txt'), 'keep\n');
+  await writeFile(join(dir, '.env'), 'SECRET=1\n');
+
+  // Move to nested dir
+  const moved = await moveWorkspaceFile(dir, 'old.txt', 'sub/new.txt');
+  assert.equal(moved.fromPath, 'old.txt');
+  assert.equal(moved.toPath, 'sub/new.txt');
+  assert.equal(moved.overwritten, false);
+  assert.equal(await readFile(join(dir, 'sub/new.txt'), 'utf8'), 'hello\n');
+
+  // Refuse overwrite unless overwrite: true
+  await assert.rejects(moveWorkspaceFile(dir, 'sub/new.txt', 'keep.txt'), /already exists/i);
+  const overwritten = await moveWorkspaceFile(dir, 'sub/new.txt', 'keep.txt', { overwrite: true });
+  assert.equal(overwritten.overwritten, true);
+  assert.equal(await readFile(join(dir, 'keep.txt'), 'utf8'), 'hello\n');
+
+  // Delete file cleanly
+  const deleted = await deleteWorkspaceFile(dir, 'keep.txt');
+  assert.equal(deleted.path, 'keep.txt');
+  assert.equal(deleted.change, 'deleted');
+  assert.equal(deleted.beforeText, 'hello\n');
+
+  // Protected & directory guards
+  await assert.rejects(deleteWorkspaceFile(dir, '.env'), /protected/i);
+  await assert.rejects(deleteWorkspaceFile(dir, 'sub'), /directory/i);
+  await assert.rejects(moveWorkspaceFile(dir, '.env', 'leaked.txt'), /protected/i);
+});
+
+test('groupToolCalls parallelizes distinct-path writes when parallelizeWrites is enabled and serializes overlapping paths', () => {
+  const calls = [
+    { name: 'edit_file', args: { path: 'a.mjs', oldText: '1', newText: '2' } },
+    { name: 'write_file', args: { path: 'b.mjs', content: 'hi' } },
+    { name: 'multi_edit', args: { path: 'a.mjs', edits: [] } },
+    { name: 'delete_file', args: { path: 'c.mjs' } },
+    { name: 'move_file', args: { from: 'c.mjs', to: 'd.mjs' } },
+  ];
+  const parallel = groupToolCalls(calls, { parallelizeWrites: true });
+  assert.deepEqual(parallel.map(b => [b.parallel, b.items.map(i => i.index)]), [
+    [true, [0, 1]],
+    [true, [2, 3]],
+    [true, [4]],
+  ]);
 });

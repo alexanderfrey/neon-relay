@@ -30,8 +30,8 @@ export function normalizeJsonSchema(schema) {
   return out;
 }
 
-export function toOpenAiTools(declarations = []) {
-  return declarations.map(decl => ({
+export function toOpenAiTools(declarations = [], { cacheControl = false } = {}) {
+  const tools = declarations.map(decl => ({
     type: 'function',
     function: {
       name: decl.name,
@@ -39,6 +39,33 @@ export function toOpenAiTools(declarations = []) {
       parameters: normalizeJsonSchema(decl.parameters),
     },
   }));
+  if (cacheControl && tools.length > 0) {
+    tools[tools.length - 1] = {
+      ...tools[tools.length - 1],
+      cache_control: { type: 'ephemeral' },
+    };
+  }
+  return tools;
+}
+
+export function supportsPromptCaching(provider, modelName = '') {
+  if (provider !== 'openrouter') return false;
+  return /^(?:anthropic\/)?claude/i.test(String(modelName || '').trim());
+}
+
+function applyCacheControlToMessage(msg) {
+  if (!msg) return;
+  if (typeof msg.content === 'string') {
+    if (!msg.content) return;
+    msg.content = [{ type: 'text', text: msg.content, cache_control: { type: 'ephemeral' } }];
+  } else if (Array.isArray(msg.content) && msg.content.length > 0) {
+    const lastIdx = msg.content.length - 1;
+    msg.content = msg.content.map((part, idx) =>
+      idx === lastIdx && part && typeof part === 'object'
+        ? { ...part, cache_control: { type: 'ephemeral' } }
+        : part,
+    );
+  }
 }
 
 function inferAudioFormat(mimeType = '') {
@@ -51,10 +78,15 @@ function inferAudioFormat(mimeType = '') {
   return 'ogg';
 }
 
-export function toOpenAiMessages(contents = [], systemInstruction = '') {
+export function toOpenAiMessages(contents = [], systemInstruction = '', { cacheControl = false } = {}) {
   const messages = [];
   if (systemInstruction) {
-    messages.push({ role: 'system', content: systemInstruction });
+    messages.push({
+      role: 'system',
+      content: cacheControl
+        ? [{ type: 'text', text: systemInstruction, cache_control: { type: 'ephemeral' } }]
+        : systemInstruction,
+    });
   }
 
   let fallbackCallCounter = 0;
@@ -156,6 +188,18 @@ export function toOpenAiMessages(contents = [], systemInstruction = '') {
     messages.push({ role: 'user', content: contentParts });
   }
 
+  if (cacheControl && messages.length > 1) {
+    // Place up to 2 ephemeral breakpoints on recent user messages (keeping role:'tool' content as a strict string).
+    let marked = 0;
+    for (let i = messages.length - 1; i >= 1 && marked < 2; i--) {
+      const m = messages[i];
+      if (m.role === 'user') {
+        applyCacheControlToMessage(m);
+        marked++;
+      }
+    }
+  }
+
   return messages;
 }
 
@@ -240,12 +284,18 @@ async function* sseEvents(body) {
 
 function parseToolArguments(rawArgs, toolName) {
   const trimmed = String(rawArgs ?? '').trim();
-  if (!trimmed) return {};
+  if (!trimmed) return { ok: true, args: {} };
   try {
     const parsed = JSON.parse(trimmed);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
+    const args = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
+    return { ok: true, args };
   } catch (error) {
-    throw Error(`Model returned invalid JSON arguments for tool "${toolName}": ${error.message}`);
+    return {
+      ok: false,
+      args: {},
+      error: `Model returned invalid JSON arguments for tool "${toolName}": ${error.message}`,
+      raw: trimmed.slice(0, 500),
+    };
   }
 }
 
@@ -276,16 +326,23 @@ export async function readOpenAiStream(response, onText, onUsage) {
     for (const tc of msg.tool_calls || []) {
       const name = tc?.function?.name;
       if (!name) continue;
+      const parsedArgs = parseToolArguments(tc.function.arguments, name);
       parts.push({
         functionCall: {
           ...(tc.id ? { id: tc.id } : {}),
           name,
-          args: parseToolArguments(tc.function.arguments, name),
+          args: parsedArgs.args,
+          ...(!parsedArgs.ok ? { invalidArgsError: parsedArgs.error, rawArgs: parsedArgs.raw } : {}),
         },
       });
     }
     if (!parts.length) throw Error('Backend returned an empty response.');
-    return { role: 'model', parts };
+    const out = { role: 'model', parts };
+    if (data?.choices?.[0]?.finish_reason === 'length') {
+      out.finishReason = 'length';
+      out.truncated = true;
+    }
+    return out;
   }
 
   if (!response.body) throw Error('Backend returned an empty stream.');
@@ -346,11 +403,13 @@ export async function readOpenAiStream(response, onText, onUsage) {
   for (const idx of sortedIndices) {
     const entry = toolCallsByIndex.get(idx);
     if (!entry.name) continue;
+    const parsedArgs = parseToolArguments(entry.arguments, entry.name);
     parts.push({
       functionCall: {
         ...(entry.id ? { id: entry.id } : {}),
         name: entry.name,
-        args: parseToolArguments(entry.arguments, entry.name),
+        args: parsedArgs.args,
+        ...(!parsedArgs.ok ? { invalidArgsError: parsedArgs.error, rawArgs: parsedArgs.raw } : {}),
       },
     });
   }
@@ -358,7 +417,12 @@ export async function readOpenAiStream(response, onText, onUsage) {
   if (!parts.length) {
     throw Error('Backend returned no content.');
   }
-  return { role: 'model', parts };
+  const out = { role: 'model', parts };
+  if (finishReason === 'length') {
+    out.finishReason = 'length';
+    out.truncated = true;
+  }
+  return out;
 }
 
 export async function discoverOpenAiModel(baseUrl, { key = '', fetchImpl = fetch, signal } = {}) {

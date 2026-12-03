@@ -6,15 +6,16 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { CancelledError, getConfigValue, isCancelled, truncateLabel } from './agent.mjs';
 
-export const reviewerBackends = ['off', 'codex'];
+export const reviewerBackends = ['off', 'codex', 'api'];
 export const reviewModes = ['changes', 'always', 'manual'];
+export const reviewAutoApplyLevels = ['issues', 'all'];
 export const defaultMaxAutoRounds = 3;
 
 export function parseReviewerBackend(value) {
   const normalized = String(value ?? '').trim().toLowerCase();
   if (!normalized || /^(?:0|false|no|off|none)$/.test(normalized)) return 'off';
-  if (normalized === 'codex') return 'codex';
-  throw Error('Invalid reviewer backend. Use codex or off.');
+  if (normalized === 'codex' || normalized === 'api') return normalized;
+  throw Error('Invalid reviewer backend. Use codex, api, or off.');
 }
 
 export function parseReviewMode(value) {
@@ -30,7 +31,14 @@ export function parseReviewAutoApply(value) {
   const normalized = String(value ?? '').trim().toLowerCase();
   if (/^(?:1|true|yes|on)$/.test(normalized)) return true;
   if (/^(?:0|false|no|off)$/.test(normalized)) return false;
-  throw Error('Invalid auto-apply value. Use on or off.');
+  throw Error('Invalid auto-apply value. Use on, off, issues, or all.');
+}
+
+export function parseReviewAutoApplyLevel(value) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (normalized === 'issues' || normalized === 'all') return normalized;
+  if (normalized === 'suggestions' || normalized === 'issues+suggestions') return 'all';
+  throw Error('Invalid auto-apply level. Use issues or all.');
 }
 
 export function parseReviewMaxRounds(value) {
@@ -46,6 +54,7 @@ export function resolveReviewerConfig({
   reviewerModelFlag = undefined,
   reviewModeFlag = undefined,
   autoApplyFlag = undefined,
+  autoApplyLevelFlag = undefined,
   maxAutoRoundsFlag = undefined,
   codexBinFlag = undefined,
   env = process.env,
@@ -68,6 +77,13 @@ export function resolveReviewerConfig({
     ? parseReviewAutoApply(rawAutoApply)
     : true;
 
+  const rawAutoApplyLevel = autoApplyLevelFlag !== undefined
+    ? autoApplyLevelFlag
+    : getConfigValue(['NEON_REVIEW_AUTO_APPLY_LEVEL'], env, localEnv);
+  const autoApplyLevel = rawAutoApplyLevel !== undefined && rawAutoApplyLevel !== ''
+    ? parseReviewAutoApplyLevel(rawAutoApplyLevel)
+    : 'issues';
+
   const rawMaxRounds = maxAutoRoundsFlag !== undefined
     ? maxAutoRoundsFlag
     : getConfigValue(['NEON_REVIEW_MAX_ROUNDS'], env, localEnv);
@@ -83,6 +99,7 @@ export function resolveReviewerConfig({
     enabled: backend !== 'off',
     mode,
     autoApply,
+    autoApplyLevel,
     maxAutoRounds,
     model,
     codexBin,
@@ -219,6 +236,16 @@ function formatTurnForReview(turn, { maxDiffBudget = 40000 } = {}) {
     }
   }
 
+  if (Array.isArray(turn.shellOutputs) && turn.shellOutputs.length) {
+    lines.push('\n**Verification / shell outputs:**');
+    for (const entry of turn.shellOutputs.slice(0, 6)) {
+      lines.push(`Command: \`${truncateLabel(entry.command || '', 120)}\` (exit ${entry.exitCode ?? '?'})`);
+      if (entry.output) {
+        lines.push('```text\n' + truncateBlock(entry.output, 1000).replace(/\n$/, '') + '\n```');
+      }
+    }
+  }
+
   if (turn.finalReply) {
     lines.push(`\n**Agent final reply:**\n${truncateBlock(turn.finalReply, 5000)}`);
   }
@@ -281,6 +308,7 @@ export async function runCodexExec({
   model = '',
   timeoutMs = 180_000,
   signal = null,
+  onProgress = null,
 } = {}) {
   const start = performance.now();
   const outFile = join(tmpdir(), `neon-codex-review-${randomUUID()}.txt`);
@@ -356,8 +384,41 @@ export async function runCodexExec({
 
       child.stdout.setEncoding('utf8');
       child.stderr.setEncoding('utf8');
+      let lineBuf = '';
+      const emitProgressLine = rawLine => {
+        if (!onProgress) return;
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed[0] !== '{') return;
+        let event;
+        try { event = JSON.parse(trimmed); } catch { return; }
+        if (!event || typeof event !== 'object') return;
+        const item = event.item;
+        if (event.type === 'item.started' && item) {
+          const cmd = item.command || item.cmd || item.tool_name || '';
+          if (cmd) {
+            onProgress({ type: 'tool', detail: truncateLabel(String(cmd), 60) });
+          } else if (item.type === 'reasoning') {
+            onProgress({ type: 'reasoning', detail: 'analyzing changes' });
+          }
+        } else if (event.type === 'item.completed' && item) {
+          if (item.type === 'command_execution' && item.command) {
+            onProgress({ type: 'tool', detail: truncateLabel(String(item.command), 60) });
+          } else if (item.type === 'reasoning') {
+            const text = extractItemText(item);
+            if (text) onProgress({ type: 'reasoning', detail: truncateLabel(text, 60) });
+          }
+        }
+      };
       child.stdout.on('data', chunk => {
         if (stdout.length < maxCaptureBytes) stdout += chunk;
+        if (onProgress) {
+          lineBuf += chunk;
+          let nl;
+          while ((nl = lineBuf.indexOf('\n')) !== -1) {
+            emitProgressLine(lineBuf.slice(0, nl));
+            lineBuf = lineBuf.slice(nl + 1);
+          }
+        }
       });
       child.stderr.on('data', chunk => {
         if (stderr.length < maxCaptureBytes) stderr += chunk;
@@ -426,14 +487,17 @@ export function createSessionReviewer({
   backend = 'off',
   mode = 'changes',
   autoApply = true,
+  autoApplyLevel = 'issues',
   maxAutoRounds = defaultMaxAutoRounds,
   model = '',
   codexBin = 'codex',
   audit = null,
   redact = s => s,
   runCodexImpl = runCodexExec,
+  runApiReviewImpl = null,
   onStateChange = null,
   onReviewStart = null,
+  onReviewProgress = null,
   onReviewComplete = null,
   onReviewError = null,
   canAutoApply = null,
@@ -442,9 +506,11 @@ export function createSessionReviewer({
   let activeBackend = parseReviewerBackend(backend);
   let activeMode = parseReviewMode(mode);
   let activeAutoApply = parseReviewAutoApply(autoApply);
+  let activeAutoApplyLevel = parseReviewAutoApplyLevel(autoApplyLevel);
   let activeMaxAutoRounds = parseReviewMaxRounds(maxAutoRounds);
   let activeModel = String(model || '');
   let threadId = null;
+  let apiReviewHistory = [];
   let reviewCounter = 0;
   let autoRound = 0;
   let userEpoch = 0;
@@ -480,7 +546,7 @@ export function createSessionReviewer({
     const hasFileChanges = Number(turnSummary.filesChangedCount) > 0;
     if (fromReviewer) {
       // Only re-review a reviewer-triggered turn when Neon actually edited files.
-      // If Neon evaluated Codex feedback and made no changes, stop the loop cleanly.
+      // If Neon evaluated reviewer feedback and made no changes, stop the loop cleanly.
       if (!hasFileChanges) {
         autoRound = 0;
         return;
@@ -505,10 +571,11 @@ export function createSessionReviewer({
   async function executeReview({ focus = '', trigger = 'manual', chatId = null } = {}) {
     if (trigger === 'auto' && activeBackend === 'off') return null;
 
+    const effectiveBackend = activeBackend === 'api' ? 'api' : 'codex';
     const turnsToSend = pendingTurns.length ? pendingTurns.splice(0, pendingTurns.length) : [];
     const effectiveTurns = turnsToSend.length
       ? turnsToSend
-      : (!threadId ? recentTurns.slice(-3) : []);
+      : (!threadId && !apiReviewHistory.length ? recentTurns.slice(-3) : []);
 
     if (trigger === 'auto' && !effectiveTurns.length) return null;
 
@@ -516,7 +583,7 @@ export function createSessionReviewer({
     const reviewEpoch = userEpoch;
     const turnIds = effectiveTurns.map(t => t.turnId).filter(id => id !== undefined && id !== null);
     const effectiveChatId = chatId ?? effectiveTurns.at(-1)?.chatId ?? null;
-    const wasResumed = Boolean(threadId);
+    const wasResumed = effectiveBackend === 'api' ? apiReviewHistory.length > 0 : Boolean(threadId);
     const reviewStart = performance.now();
 
     const controller = new AbortController();
@@ -527,18 +594,18 @@ export function createSessionReviewer({
     const meta = turnIds.length ? { turnId: turnIds.at(-1) } : {};
     audit?.record('review.request', {
       reviewId,
-      backend: 'codex',
+      backend: effectiveBackend,
       model: activeModel || null,
       trigger,
       turnIds,
       focus: focus || null,
       resumed: wasResumed,
-      threadId,
+      threadId: effectiveBackend === 'codex' ? threadId : null,
     }, meta);
 
     onReviewStart?.({
       reviewId,
-      backend: 'codex',
+      backend: effectiveBackend,
       model: activeModel || null,
       trigger,
       turnIds,
@@ -556,61 +623,90 @@ export function createSessionReviewer({
         primaryModel,
         turns: effectiveTurns,
         focus,
-        isInitial: !wasResumed,
+        isInitial: effectiveBackend === 'api' ? true : !wasResumed,
       });
 
       let res;
       let resumedUsed = wasResumed;
-      try {
-        res = await runCodexImpl({
-          codexBin,
-          workspace,
-          prompt,
-          threadId,
+      if (effectiveBackend === 'api') {
+        if (typeof runApiReviewImpl !== 'function') {
+          throw Error('API reviewer backend is not configured in this session.');
+        }
+        const historySection = apiReviewHistory.length
+          ? '## Previous review verdicts in this session\n' + apiReviewHistory.slice(-4).map(h => `- Review #${h.reviewId} (${h.verdict.toUpperCase()}): ${truncateLabel(h.body, 300)}`).join('\n') + '\n\n'
+          : '';
+        res = await runApiReviewImpl({
+          prompt: historySection + prompt,
           model: activeModel,
           signal: controller.signal,
         });
-      } catch (error) {
-        if (wasResumed && !isCancelled(error, controller.signal) && !controller.signal.aborted) {
-          // If resuming an expired/unavailable Codex thread fails, fall back once to a fresh thread.
-          threadId = null;
-          resumedUsed = false;
-          const fallbackTurns = recentTurns.slice(-5);
-          const freshPrompt = buildReviewPrompt({
-            workspace,
-            primaryModel,
-            turns: fallbackTurns,
-            focus,
-            isInitial: true,
+      } else {
+        const handleProgress = progress => {
+          onReviewProgress?.({
+            reviewId,
+            backend: effectiveBackend,
+            turnIds,
+            chatId: effectiveChatId,
+            ...progress,
           });
+        };
+        try {
           res = await runCodexImpl({
             codexBin,
             workspace,
-            prompt: freshPrompt,
-            threadId: null,
+            prompt,
+            threadId,
             model: activeModel,
             signal: controller.signal,
+            onProgress: handleProgress,
           });
-        } else {
-          throw error;
+        } catch (error) {
+          if (wasResumed && !isCancelled(error, controller.signal) && !controller.signal.aborted) {
+            // If resuming an expired/unavailable Codex thread fails, fall back once to a fresh thread.
+            threadId = null;
+            resumedUsed = false;
+            const fallbackTurns = recentTurns.slice(-5);
+            const freshPrompt = buildReviewPrompt({
+              workspace,
+              primaryModel,
+              turns: fallbackTurns,
+              focus,
+              isInitial: true,
+            });
+            res = await runCodexImpl({
+              codexBin,
+              workspace,
+              prompt: freshPrompt,
+              threadId: null,
+              model: activeModel,
+              signal: controller.signal,
+              onProgress: handleProgress,
+            });
+          } else {
+            throw error;
+          }
         }
       }
 
-      if (res.threadId) threadId = res.threadId;
+      if (effectiveBackend === 'codex' && res.threadId) threadId = res.threadId;
       const safeRaw = redact(res.text);
       const parsed = parseReviewVerdict(safeRaw);
       const durationMs = res.durationMs ?? Math.round(performance.now() - reviewStart);
+      if (effectiveBackend === 'api') {
+        apiReviewHistory.push({ reviewId, verdict: parsed.verdict, body: parsed.body });
+        if (apiReviewHistory.length > 8) apiReviewHistory = apiReviewHistory.slice(-8);
+      }
 
       review = {
         reviewId,
         ts: new Date().toISOString(),
-        backend: 'codex',
+        backend: effectiveBackend,
         model: activeModel || null,
         trigger,
         turnIds,
         focus: focus || null,
         resumed: resumedUsed,
-        threadId,
+        threadId: effectiveBackend === 'codex' ? threadId : null,
         verdict: parsed.verdict,
         body: parsed.body,
         rawText: parsed.raw,
@@ -623,10 +719,14 @@ export function createSessionReviewer({
         autoLimitReached: false,
       };
 
+      const verdictEligibleForAuto =
+        parsed.verdict === 'issues' ||
+        (activeAutoApplyLevel === 'all' && parsed.verdict === 'suggestions');
+
       if (parsed.verdict === 'lgtm') {
         autoRound = 0;
       } else if (
-        (parsed.verdict === 'issues' || parsed.verdict === 'suggestions') &&
+        verdictEligibleForAuto &&
         parsed.body &&
         activeBackend !== 'off' &&
         activeAutoApply &&
@@ -653,13 +753,13 @@ export function createSessionReviewer({
 
       audit?.record('review.result', {
         reviewId,
-        backend: 'codex',
+        backend: effectiveBackend,
         model: activeModel || null,
         trigger,
         turnIds,
         focus: focus || null,
         resumed: resumedUsed,
-        threadId,
+        threadId: effectiveBackend === 'codex' ? threadId : null,
         verdict: review.verdict,
         text: review.rawText,
         usage: review.usage,
@@ -677,7 +777,7 @@ export function createSessionReviewer({
       const durationMs = Math.round(performance.now() - reviewStart);
       audit?.record('review.error', {
         reviewId,
-        backend: 'codex',
+        backend: effectiveBackend,
         model: activeModel || null,
         trigger,
         turnIds,
@@ -730,17 +830,19 @@ export function createSessionReviewer({
       activeBackend = 'off';
     } else if (normalized === 'on' || normalized === 'codex') {
       activeBackend = 'codex';
+    } else if (normalized === 'api') {
+      activeBackend = 'api';
     } else if (reviewModes.includes(normalized)) {
-      activeBackend = 'codex';
+      if (activeBackend === 'off') activeBackend = 'codex';
       activeMode = normalized;
     } else {
-      throw Error('Use on, off, changes, always, or manual.');
+      throw Error('Use on, off, codex, api, changes, always, or manual.');
     }
     if (prevBackend !== activeBackend || prevMode !== activeMode) {
       audit?.record('session.setting', {
         key: 'reviewer',
-        previous: { backend: prevBackend, mode: prevMode, autoApply: activeAutoApply, maxAutoRounds: activeMaxAutoRounds },
-        value: { backend: activeBackend, mode: activeMode, autoApply: activeAutoApply, maxAutoRounds: activeMaxAutoRounds },
+        previous: { backend: prevBackend, mode: prevMode, autoApply: activeAutoApply, autoApplyLevel: activeAutoApplyLevel, maxAutoRounds: activeMaxAutoRounds },
+        value: { backend: activeBackend, mode: activeMode, autoApply: activeAutoApply, autoApplyLevel: activeAutoApplyLevel, maxAutoRounds: activeMaxAutoRounds },
       });
       onStateChange?.();
     }
@@ -748,6 +850,23 @@ export function createSessionReviewer({
   }
 
   function setAutoApply(next) {
+    const normalized = typeof next === 'string' ? next.trim().toLowerCase() : null;
+    if (normalized === 'issues' || normalized === 'all' || normalized === 'suggestions' || normalized === 'issues+suggestions') {
+      const level = parseReviewAutoApplyLevel(normalized);
+      const prevApply = activeAutoApply;
+      const prevLevel = activeAutoApplyLevel;
+      activeAutoApply = true;
+      activeAutoApplyLevel = level;
+      if (prevApply !== activeAutoApply || prevLevel !== activeAutoApplyLevel) {
+        audit?.record('session.setting', {
+          key: 'reviewer.autoApply',
+          previous: { enabled: prevApply, level: prevLevel },
+          value: { enabled: activeAutoApply, level: activeAutoApplyLevel },
+        });
+        onStateChange?.();
+      }
+      return status();
+    }
     const parsed = parseReviewAutoApply(next);
     const prev = activeAutoApply;
     activeAutoApply = parsed;
@@ -756,6 +875,21 @@ export function createSessionReviewer({
         key: 'reviewer.autoApply',
         previous: prev,
         value: activeAutoApply,
+      });
+      onStateChange?.();
+    }
+    return status();
+  }
+
+  function setAutoApplyLevel(next) {
+    const parsed = parseReviewAutoApplyLevel(next);
+    const prev = activeAutoApplyLevel;
+    activeAutoApplyLevel = parsed;
+    if (prev !== activeAutoApplyLevel) {
+      audit?.record('session.setting', {
+        key: 'reviewer.autoApplyLevel',
+        previous: prev,
+        value: activeAutoApplyLevel,
       });
       onStateChange?.();
     }
@@ -780,8 +914,9 @@ export function createSessionReviewer({
   function buildApplyPrompt(review = lastReview, { auto = false, round = null, maxRounds = activeMaxAutoRounds } = {}) {
     if (!review || !review.body) return null;
     const roundTag = auto && round ? `, auto-review round ${round}/${maxRounds}` : '';
+    const reviewerName = review.backend === 'api' ? 'API reviewer' : 'Codex';
     return [
-      `An independent code reviewer (Codex) reviewed our recent changes (verdict: ${review.verdict.toUpperCase()}${roundTag}) and provided the following feedback:`,
+      `An independent code reviewer (${reviewerName}) reviewed our recent changes (verdict: ${review.verdict.toUpperCase()}${roundTag}) and provided the following feedback:`,
       '',
       review.body,
       '',
@@ -804,6 +939,7 @@ export function createSessionReviewer({
   function reset() {
     cancel();
     threadId = null;
+    apiReviewHistory = [];
     autoRound = 0;
     pendingTurns = [];
     recentTurns = [];
@@ -821,6 +957,7 @@ export function createSessionReviewer({
       backend: activeBackend,
       mode: activeMode,
       autoApply: activeAutoApply,
+      autoApplyLevel: activeAutoApplyLevel,
       autoRound,
       maxAutoRounds: activeMaxAutoRounds,
       model: activeModel || null,
@@ -842,6 +979,7 @@ export function createSessionReviewer({
     },
     setMode,
     setAutoApply,
+    setAutoApplyLevel,
     setMaxAutoRounds,
     buildApplyPrompt,
     cancel,

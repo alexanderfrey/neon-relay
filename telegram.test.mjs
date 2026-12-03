@@ -1420,3 +1420,46 @@ test('relay renders edit_file diff approval cards in Telegram HTML and handles A
   assert.ok(finalStatus.text.includes('<blockquote expandable>'));
   assert.ok(finalStatus.text.includes('✓ Edit <code>note.txt</code> (+1/-1)'));
 });
+
+test('relay supports /steer to inject live mid-turn guidance into an active task', async () => {
+  const api = createFakeTelegramApi();
+  const steered = [];
+  const gate = Promise.withResolvers();
+  const session = {
+    model: 'gemini-4-neon',
+    workspace: '/tmp/ws',
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => ({ tokens: 0, estimated: false }),
+    steer(note) { steered.push(note); return steered.length; },
+    async turn(_parts, _signal, _meta, hooks) {
+      await gate.promise;
+      hooks?.onSteerApplied?.(steered.splice(0));
+      return { turnId: 1, replyText: 'Steered done.', rounds: 2, toolCalls: 1, shellCommands: 0, durationMs: 50, context: { tokens: 10, estimated: false } };
+    },
+  };
+
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // Idle /steer tells user there is no active task
+  await relay.handleUpdate({ update_id: 300, message: { chat: { id: 42 }, from: { id: 42 }, text: '/steer focus on tests' } });
+  assert.match(api.sent.at(-1).text, /No active task to steer/i);
+
+  // Start task and steer while active
+  await relay.handleUpdate({ update_id: 301, message: { chat: { id: 42 }, from: { id: 42 }, text: 'Refactor module' } });
+  await relay.handleUpdate({ update_id: 302, message: { chat: { id: 42 }, from: { id: 42 }, text: '/steer focus on tests' } });
+  assert.deepEqual(steered, ['focus on tests']);
+  assert.match(api.sent.at(-1).text, /Steering note queued/i);
+
+  gate.resolve();
+  await relay.turnQueue.waitForIdle();
+  assert.ok(api.edits.some(e => e.text.includes('🧭 Steered: focus on tests')));
+});

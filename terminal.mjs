@@ -573,9 +573,10 @@ export function helpText(output) {
     ['/stats [range]', 'Show usage stats in a GitHub contribution chart'],
     ['/effort [level]', 'Set thinking effort (default, minimal, low, medium, high)'],
     ['/auto [on|off]', 'Toggle auto-approval for shell commands'],
+    ['/steer <msg>', 'Inject live guidance into the currently running turn'],
     ['/queue [clear]', 'Show or clear queued instructions'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
-    ['/review [cmd]', 'Run Codex reviewer, apply feedback, or change review mode'],
+    ['/review [cmd]', 'Run Codex/API reviewer, apply feedback, or change review mode'],
     ['/audit [cmd]', 'Inspect, pause/resume, tag, or export the session audit log'],
     ['/compact [focus]', 'Summarize conversation history to free context space'],
     ['/cancel', 'Cancel the active turn and clear queued instructions'],
@@ -584,7 +585,7 @@ export function helpText(output) {
     ['/exit', 'End the session'],
     ['/help', 'Show commands'],
   ];
-  return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--reviewer codex] [--confirm] ["prompt"]\n' +
+  return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--compact-model MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--reviewer codex|api] [--resume [latest|FILE]] [--confirm] ["prompt"]\n' +
     '  neon --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
     '  neon --export-audit PATH [--export-format trajectories|shell] [--export-out FILE]\n\n' +
     'Type or paste a message, then press Enter. The prompt stays active while instructions run; press Esc to cancel the current request.\n' +
@@ -1378,12 +1379,12 @@ export function createActivityPanel({
     if (step.tool === 'list_directory') {
       return `[list]  ${step.path} · ${step.total ?? 0} entries${dur}`;
     }
-    if (step.tool === 'edit_file') {
+    if (step.tool === 'edit_file' || step.tool === 'multi_edit') {
       if (step.status === 'declined' || step.status === 'cancelled') {
         return `[edit: ${step.status}]  ${step.path}`;
       }
       const delta = `+${step.additions ?? 0}/-${step.deletions ?? 0}`;
-      const reps = step.replacements > 1 ? ` · ${step.replacements} replacements` : '';
+      const reps = step.editsCount ? ` · ${step.editsCount} edits` : step.replacements > 1 ? ` · ${step.replacements} replacements` : '';
       return `[edit]  ${step.path} (${delta}${reps})${dur}`;
     }
     if (step.tool === 'write_file') {
@@ -1396,6 +1397,18 @@ export function createActivityPanel({
           ? 'unchanged'
           : `modified · +${step.additions ?? 0}/-${step.deletions ?? 0}`;
       return `[write]  ${step.path} (${detail})${dur}`;
+    }
+    if (step.tool === 'delete_file') {
+      if (step.status === 'declined' || step.status === 'cancelled') {
+        return `[delete: ${step.status}]  ${step.path}`;
+      }
+      return `[delete]  ${step.path}${dur}`;
+    }
+    if (step.tool === 'move_file') {
+      if (step.status === 'declined' || step.status === 'cancelled') {
+        return `[move: ${step.status}]  ${step.fromPath || ''} -> ${step.toPath || step.path || ''}`;
+      }
+      return `[move]  ${step.fromPath || ''} -> ${step.toPath || step.path || ''}${dur}`;
     }
     if (step.tool === 'shell') {
       const badge = step.status === 'ok'
@@ -1438,7 +1451,7 @@ export function createActivityPanel({
         lists.push(step.pattern || '*');
       } else if (step.tool === 'list_directory') {
         lists.push(step.path || '.');
-      } else if (step.tool === 'edit_file' || step.tool === 'write_file') {
+      } else if (step.tool === 'edit_file' || step.tool === 'multi_edit' || step.tool === 'write_file' || step.tool === 'delete_file' || step.tool === 'move_file') {
         edits.push(step);
       } else if (step.tool === 'shell') {
         shells.push(step);
@@ -1497,15 +1510,25 @@ export function createActivityPanel({
       const declinedEdits = stats.edits.filter(e => e.status === 'declined').length;
       if (stats.edits.length === 1) {
         const e = stats.edits[0];
-        const verb = e.tool === 'write_file' ? 'write' : 'edit';
+        const verb = e.tool === 'write_file'
+          ? 'write'
+          : e.tool === 'delete_file'
+            ? 'delete'
+            : e.tool === 'move_file'
+              ? 'move'
+              : 'edit';
         const mark = e.status === 'ok' ? style.success('✓') : style.muted('–');
         const detail = e.status === 'declined'
           ? 'declined'
-          : e.change === 'added'
-            ? `added, ${e.lines ?? 0} lines`
-            : e.change === 'unchanged'
-              ? 'unchanged'
-              : `+${e.additions ?? 0}/-${e.deletions ?? 0}`;
+          : e.change === 'deleted'
+            ? 'deleted'
+            : e.change === 'moved'
+              ? `from ${e.fromPath || ''}`
+              : e.change === 'added'
+                ? `added, ${e.lines ?? 0} lines`
+                : e.change === 'unchanged'
+                  ? 'unchanged'
+                  : `+${e.additions ?? 0}/-${e.deletions ?? 0}`;
         rows.push(frameRow(`${mark} ${style.muted(fitPlain(`${verb} ${e.path} (${detail})`, innerWidth - 2))}`));
       } else {
         const paths = stats.edits.map(e => e.path || 'file');
@@ -1550,10 +1573,14 @@ export function createActivityPanel({
       const item = activeList[0];
       const activeLabel = item.tool === 'shell'
         ? `Shell · ${item.command}`
-        : item.tool === 'edit_file'
+        : item.tool === 'edit_file' || item.tool === 'multi_edit'
           ? `Edit · ${item.path || ''}`
         : item.tool === 'write_file'
           ? `Write · ${item.path || ''}`
+        : item.tool === 'delete_file'
+          ? `Delete · ${item.path || ''}`
+        : item.tool === 'move_file'
+          ? `Move · ${item.fromPath || ''} -> ${item.toPath || item.path || ''}`
         : item.tool === 'read_file'
           ? `Read · ${item.path}${item.startLine ? `:${item.startLine}-${item.endLine ?? ''}` : ''}`
           : item.tool === 'search_files'
@@ -1658,13 +1685,17 @@ export function createActivityPanel({
     if (stats.searches.length) parts.push(`${stats.searches.length} ${stats.searches.length === 1 ? 'search' : 'searches'}`);
     if (stats.lists.length) parts.push(`${stats.lists.length} ${stats.lists.length === 1 ? 'list' : 'lists'}`);
     if (stats.edits.length) {
-      const editCount = stats.edits.filter(e => e.tool === 'edit_file').length;
+      const editCount = stats.edits.filter(e => e.tool === 'edit_file' || e.tool === 'multi_edit').length;
       const writeCount = stats.edits.filter(e => e.tool === 'write_file').length;
+      const deleteCount = stats.edits.filter(e => e.tool === 'delete_file').length;
+      const moveCount = stats.edits.filter(e => e.tool === 'move_file').length;
       const declinedEdits = stats.edits.filter(e => e.status === 'declined').length;
       const editMeta = [];
       if (declinedEdits) editMeta.push(`${declinedEdits} declined`);
-      if (editCount) parts.push(`edited ${editCount} ${editCount === 1 ? 'file' : 'files'}${!writeCount && editMeta.length ? ` (${editMeta.join(', ')})` : ''}`);
-      if (writeCount) parts.push(`wrote ${writeCount} ${writeCount === 1 ? 'file' : 'files'}${editMeta.length ? ` (${editMeta.join(', ')})` : ''}`);
+      if (editCount) parts.push(`edited ${editCount} ${editCount === 1 ? 'file' : 'files'}${!writeCount && !deleteCount && !moveCount && editMeta.length ? ` (${editMeta.join(', ')})` : ''}`);
+      if (writeCount) parts.push(`wrote ${writeCount} ${writeCount === 1 ? 'file' : 'files'}${!deleteCount && !moveCount && editMeta.length ? ` (${editMeta.join(', ')})` : ''}`);
+      if (deleteCount) parts.push(`deleted ${deleteCount} ${deleteCount === 1 ? 'file' : 'files'}`);
+      if (moveCount) parts.push(`moved ${moveCount} ${moveCount === 1 ? 'file' : 'files'}`);
     }
     if (stats.shells.length) {
       const shellMeta = [];
@@ -1751,7 +1782,8 @@ export function formatReviewCard(review, { width = null, output = process.stderr
     ? (review.turnIds.length === 1 ? `turn #${review.turnIds[0]}` : `turns #${review.turnIds[0]}-#${review.turnIds.at(-1)}`)
     : 'session';
   const secs = formatDurationShort(review.durationMs);
-  const metaPlain = `codex · ${turnTag} · ${secs}`;
+  const backendLabel = review.backend === 'api' ? 'api' : 'codex';
+  const metaPlain = `${backendLabel} · ${turnTag} · ${secs}`;
   const maxHeaderWidth = Math.max(2, boxWidth - 6);
   const titleStyled = style.accent('◆ Reviewer');
   const prefixStyled = `${titleStyled}  ${styledBadge}`;
