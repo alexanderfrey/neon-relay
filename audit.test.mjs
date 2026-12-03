@@ -805,3 +805,93 @@ test('createAgentSession runs find_files, numbered read_file, and regex search_f
   assert.equal(searchResp.totalMatches, 1);
   assert.deepEqual(searchResp.matches[0].before, ['const alpha = 1;']);
 });
+
+test('createAgentSession requests Gemini includeThoughts when auditing is active and falls back cleanly on HTTP 400', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-gemini-thoughts-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const auditPath = join(dir, 'session.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'thoughts-1' });
+
+  const seenBodies = [];
+  const sse = parts => new Response(
+    `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }] })}\n\n`,
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
+
+  const fetchImpl = async (_url, init) => {
+    seenBodies.push(JSON.parse(init.body));
+    return sse([
+      { thought: true, text: 'Consider the answer. ' },
+      { thought: true, text: 'Keep it brief.' },
+      { text: 'Hello!' },
+    ]);
+  };
+
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    audit,
+    fetchImpl,
+  });
+
+  // 1. Default effort with active audit -> sends includeThoughts: true
+  const streamed = [];
+  const res1 = await session.turn([{ text: 'hi' }], undefined, {}, { onStreamText: chunk => streamed.push(chunk) });
+  assert.equal(res1.replyText, 'Hello!');
+  assert.equal(streamed.join(''), 'Hello!\n');
+  assert.deepEqual(seenBodies[0].generationConfig, { thinkingConfig: { includeThoughts: true } });
+
+  // 2. Non-default effort with active audit -> merges includeThoughts and thinkingLevel
+  session.setEffort('high');
+  await session.turn([{ text: 'hi again' }]);
+  assert.deepEqual(seenBodies[1].generationConfig, { thinkingConfig: { includeThoughts: true, thinkingLevel: 'HIGH' } });
+
+  // 3. Paused audit -> omits includeThoughts (keeps thinkingLevel only)
+  audit.pause();
+  await session.turn([{ text: 'paused turn' }]);
+  assert.deepEqual(seenBodies[2].generationConfig, { thinkingConfig: { thinkingLevel: 'HIGH' } });
+
+  session.setEffort('default');
+  await session.turn([{ text: 'paused default' }]);
+  assert.equal(seenBodies[3].generationConfig, undefined);
+
+  await audit.close({ exitReason: 'normal' });
+  const events = parseAuditJsonl(await readFile(auditPath, 'utf8'));
+  const modelResponses = events.filter(e => e.type === 'model.response');
+  assert.equal(modelResponses.length, 2);
+  assert.equal(modelResponses[0].data.thoughts, 'Consider the answer. Keep it brief.');
+  assert.equal(modelResponses[0].data.text, 'Hello!');
+
+  // 4. HTTP 400 fallback when a Gemini model rejects includeThoughts
+  const fallbackAuditPath = join(dir, 'fallback.jsonl');
+  const fallbackAudit = createAuditLogger({ filePath: fallbackAuditPath, sessionId: 'thoughts-2' });
+  const fallbackBodies = [];
+  const fallbackFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    fallbackBodies.push(body);
+    if (body.generationConfig?.thinkingConfig?.includeThoughts) {
+      return new Response(
+        JSON.stringify({ error: { message: 'Thinking is not supported by this model (includeThoughts).' } }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return sse([{ text: 'Fallback ok.' }]);
+  };
+  const fallbackSession = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    audit: fallbackAudit,
+    fetchImpl: fallbackFetch,
+  });
+  const fb1 = await fallbackSession.turn([{ text: 'first' }]);
+  assert.equal(fb1.replyText, 'Fallback ok.');
+  assert.equal(fallbackBodies.length, 2);
+  assert.deepEqual(fallbackBodies[0].generationConfig, { thinkingConfig: { includeThoughts: true } });
+  assert.equal(fallbackBodies[1].generationConfig, undefined);
+
+  // Subsequent turn remembers fallback and does not resend includeThoughts
+  await fallbackSession.turn([{ text: 'second' }]);
+  assert.equal(fallbackBodies.length, 3);
+  assert.equal(fallbackBodies[2].generationConfig, undefined);
+  await fallbackAudit.close({ exitReason: 'normal' });
+});

@@ -950,6 +950,7 @@ export function createAgentSession({
   let autoApprove = Boolean(initialAutoApprove);
   let turnCounter = 0;
   let openAiIncludeUsage = true;
+  let geminiIncludeThoughts = true;
 
   function fetchWithTimeout(url, body, headers, signal) {
     return fetchImpl(url, {
@@ -1667,21 +1668,45 @@ export function createAgentSession({
           };
 
           if (isGemini) {
-            const requestBody = {
-              ...settings,
-              contents: pending.contents,
-              ...(effort !== 'default' && { generationConfig: { thinkingConfig: { thinkingLevel: effort.toUpperCase() } } }),
+            const wantThoughts = Boolean(geminiIncludeThoughts && audit?.enabled && !audit.paused);
+            const buildGeminiRequest = includeThoughts => {
+              const thinkingConfig = {
+                ...(includeThoughts ? { includeThoughts: true } : {}),
+                ...(effort !== 'default' ? { thinkingLevel: effort.toUpperCase() } : {}),
+              };
+              return {
+                ...settings,
+                contents: pending.contents,
+                ...(Object.keys(thinkingConfig).length ? { generationConfig: { thinkingConfig } } : {}),
+              };
             };
-            const response = await postWithRetry(
+            let response = await postWithRetry(
               () => fetchWithTimeout(
                 geminiEndpoint + ':streamGenerateContent?alt=sse',
-                requestBody,
+                buildGeminiRequest(wantThoughts),
                 { 'x-goog-api-key': key },
                 signal,
               ),
               signal,
               onRetryNotice,
             );
+            if (response.status === 400 && wantThoughts) {
+              const clonedText = await response.clone().text().catch(() => '');
+              if (/includeThoughts|thinkingConfig|thinking/i.test(clonedText)) {
+                await response.body?.cancel().catch(() => {});
+                geminiIncludeThoughts = false;
+                response = await postWithRetry(
+                  () => fetchWithTimeout(
+                    geminiEndpoint + ':streamGenerateContent?alt=sse',
+                    buildGeminiRequest(false),
+                    { 'x-goog-api-key': key },
+                    signal,
+                  ),
+                  signal,
+                  onRetryNotice,
+                );
+              }
+            }
             hooks?.onReceiving?.({ turnId, round: rounds });
             content = await readGeminiStream(response, text => reply.append(display(text)), onUsageUpdate);
           } else {
