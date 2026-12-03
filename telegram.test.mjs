@@ -1069,7 +1069,136 @@ test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats be
     update_id: 101,
     message: { chat: { id: 42 }, from: { id: 42 }, text: '/status' },
   });
-  assert.ok(api.sent.at(-1).text.includes('Usage: ↑3k in · ↓900 out (150 thoughts) · 3.9k total · 2 calls · ~$0.0066'));
+  assert.equal(api.sent.at(-1).extra?.format, 'html');
+  assert.ok(api.sent.at(-1).text.includes('<b>Usage:</b> ↑3k in · ↓900 out (150 thoughts) · 3.9k total · 2 calls · ~$0.0066'));
 
   await relay.shutdown();
+});
+
+test('markdownToTelegramHtml formats lists, task lists, dividers, narrow <pre> tables, and wide mobile card tables', () => {
+  const md = [
+    '- Top bullet',
+    '  - Nested bullet',
+    '- [x] Done item',
+    '- [ ] Todo item',
+    '---',
+    '',
+    '| Flag | Default |',
+    '| --- | --- |',
+    '| `--confirm` | off |',
+    '',
+    '| File | Role | Details |',
+    '| --- | --- | --- |',
+    '| `telegram.mjs` | Long-polling bot relay | Handles HTML formatting, photos, and inline buttons |',
+  ].join('\n');
+
+  const html = markdownToTelegramHtml(md);
+  assert.ok(html.includes('• Top bullet'));
+  assert.ok(html.includes('  ◦ Nested bullet'));
+  assert.ok(html.includes('✅ Done item'));
+  assert.ok(html.includes('⬜ Todo item'));
+  assert.ok(html.includes('──────────'));
+  // Narrow table -> aligned <pre>
+  assert.ok(html.includes('<pre>Flag      │ Default\n──────────┼────────\n--confirm │ off</pre>'));
+  // Wide table -> mobile bullet cards with inline HTML formatting
+  assert.ok(html.includes('• <b><code>telegram.mjs</code></b>\n  <b>Role:</b> Long-polling bot relay\n  <b>Details:</b> Handles HTML formatting, photos, and inline buttons'));
+});
+
+test('createTelegramApi disables link previews by default and falls back from HTML to plain text on parse errors', async () => {
+  const calls = [];
+  const api = createTelegramApi('123456:AAFakeTokenValue_1234567890abcdef', {
+    fetchImpl: async (url, opts) => {
+      const method = url.split('/').pop();
+      const body = JSON.parse(opts.body);
+      calls.push({ method, body });
+      if (body.parse_mode === 'HTML') {
+        return new Response(JSON.stringify({ ok: false, description: "Bad Request: can't parse entities" }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: calls.length } }), { status: 200 });
+    },
+  });
+
+  await api.sendMessage(42, '<b>Hello &amp; welcome</b>', { format: 'html' });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].body.link_preview_options, { is_disabled: true });
+  assert.equal(calls[0].body.parse_mode, 'HTML');
+  assert.equal(calls[1].body.parse_mode, undefined);
+  assert.equal(calls[1].body.text, 'Hello & welcome');
+
+  await api.editMessageText(42, 1, '<b>Updated</b> <code>x</code>', { parse_mode: 'HTML' });
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls[2].body.link_preview_options, { is_disabled: true });
+  assert.equal(calls[3].body.parse_mode, undefined);
+  assert.equal(calls[3].body.text, 'Updated x');
+});
+
+test('relay collapses finished tool steps into <blockquote expandable> and formats approvals and questions in HTML', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-html-cards-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  let round = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    initialAutoApprove: false,
+    fetchImpl: async () => {
+      round++;
+      if (round === 1) {
+        return makeSseResponse([{
+          candidates: [{
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { id: 'sh1', name: 'shell', args: { command: 'echo hi' } } }],
+            },
+            finishReason: 'STOP',
+          }],
+        }]);
+      }
+      return makeSseResponse([{
+        candidates: [{
+          content: { role: 'model', parts: [{ text: 'All done.' }] },
+          finishReason: 'STOP',
+        }],
+      }]);
+    },
+  });
+
+  const api = createFakeTelegramApi();
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({
+    update_id: 110,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'Run echo' },
+  });
+  for (let i = 0; i < 50 && relay.pendingApprovals.size === 0; i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+
+  // Shell approval card uses HTML code block
+  const approvalMsg = api.sent.find(m => m.text.includes('Run shell command'));
+  assert.equal(approvalMsg.extra?.format, 'html');
+  assert.ok(approvalMsg.text.includes('<pre><code class="language-sh">echo hi</code></pre>'));
+
+  const runData = approvalMsg.extra.reply_markup.inline_keyboard[0][0].callback_data;
+  await relay.handleUpdate({
+    update_id: 111,
+    callback_query: { id: 'cb-run', from: { id: 42 }, data: runData },
+  });
+  await relay.turnQueue.waitForIdle();
+
+  // Live status edits used <blockquote>, and final completed status edit collapsed steps into <blockquote expandable>
+  const statusMsg = api.sent.find(m => m.text.includes('Task #1 started'));
+  const statusEdits = api.edits.filter(e => e.messageId === statusMsg.message_id);
+  assert.ok(statusEdits.some(e => e.text.includes('<blockquote>') && e.extra?.parse_mode === 'HTML'));
+  const finalStatus = statusEdits.at(-1);
+  assert.ok(finalStatus.text.includes('<b>✓ Task #1 done'));
+  assert.ok(finalStatus.text.includes('<blockquote expandable>'));
+  assert.ok(finalStatus.text.includes('<code>echo hi</code>'));
 });

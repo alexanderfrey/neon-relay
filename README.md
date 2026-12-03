@@ -152,7 +152,7 @@ journalctl --user -u neon-relay -f
 ### What you can do from Telegram
 
 - **Text, voice notes, screenshots & files** — Send text, hold the mic icon for a voice note (`audio/ogg`—no `ffmpeg` needed), attach screenshots/photos, or upload PDFs and UTF-8 code/log files.
-- **Formatted code & Markdown replies** — Replies render with Telegram HTML formatting (`<pre><code>` blocks with Telegram’s built-in Copy button, inline code, bold, links, and blockquotes) with automatic plain-text fallback.
+- **Mobile-optimized HTML formatting** — Replies render with Telegram HTML (`<pre><code>` blocks with Telegram’s Copy button, mobile-friendly tables, `•`/`✅` lists, inline code, links with web previews disabled, and blockquotes), with automatic plain-text fallback. Shell approvals, `ask_user` prompts, `/status`, and `/help` use structured HTML cards, and finished task step logs automatically collapse into native expandable cards (`<blockquote expandable>`).
 - **Interactive questions with buttons** — When Neon needs clarification or a decision (`ask_user`), it sends tappable inline buttons in Telegram (and you can always reply with custom text instead).
 - **Interactive shell approvals** — Start with `--confirm` (or toggle `/auto off` in chat) to review proposed shell commands with **✅ Run / ⚡ Always / ❌ Decline** buttons before execution.
 - **Live step updates, one-tap cancel & queuing** — See typing status and a live progress message with a **⛔ Cancel** button updating on each round, file read, search, and shell exit code. Send follow-up prompts while a task is running to queue them in order.

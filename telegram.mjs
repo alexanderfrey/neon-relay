@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CancelledError, display, effortLevels, formatUsageDetail, formatUsageStats, isCancelled, truncateLabel } from './agent.mjs';
-import { compressionThreshold } from './context.mjs';
 import { defaultExportPath, exportAuditFile } from './audit.mjs';
+import { compressionThreshold } from './context.mjs';
 import { createTurnQueue } from './queue.mjs';
 
 const maxTelegramMessageLength = 4000;
@@ -10,6 +10,7 @@ const maxTelegramHtmlLength = 4096;
 const defaultMaxVoiceBytes = 4 * 1024 * 1024;
 const defaultMaxAttachmentBytes = 10 * 1024 * 1024;
 const maxTextDocumentBytes = 256 * 1024;
+const defaultLinkPreviewOptions = { is_disabled: true };
 
 export const telegramBotCommands = [
   { command: 'status', description: 'Show model, workspace, queue & audit status' },
@@ -71,6 +72,15 @@ function escapeHtmlAttr(text) {
   return escapeHtml(text).replace(/"/g, '&quot;');
 }
 
+function stripTelegramHtml(html) {
+  return String(html)
+    .replace(/<[^>]+>/g, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, '&');
+}
+
 export function splitTelegramMarkdown(text, limit = 3500) {
   const input = String(text ?? '');
   if (!input) return [];
@@ -108,6 +118,107 @@ export function splitTelegramMarkdown(text, limit = 3500) {
   return chunks.filter(Boolean);
 }
 
+function renderInlineMarkdownHtml(input) {
+  const placeholders = [];
+  const stash = html => {
+    const token = `\x00TGIL${placeholders.length}\x00`;
+    placeholders.push(html);
+    return token;
+  };
+
+  let text = String(input ?? '');
+  text = text.replace(/`([^`\n]+)`/g, (_m, code) => stash(`<code>${escapeHtml(code)}</code>`));
+  text = escapeHtml(text);
+  text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
+    stash(`<a href="${url.replace(/"/g, '&quot;')}">${label}</a>`),
+  );
+  text = text.replace(/\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*/g, '<b>$1</b>');
+  text = text.replace(/~~(?=\S)([^~\n]+?)(?<=\S)~~/g, '<s>$1</s>');
+  text = text.replace(/(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)/g, '<i>$1</i>');
+
+  for (let i = placeholders.length - 1; i >= 0; i--) {
+    text = text.replaceAll(`\x00TGIL${i}\x00`, placeholders[i]);
+  }
+  return text;
+}
+
+function parseTableCells(line) {
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
+}
+
+function plainTableCell(cell) {
+  return cell
+    .replace(/`([^`\n]+)`/g, '$1')
+    .replace(/\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*/g, '$1')
+    .replace(/~~(?=\S)([^~\n]+?)(?<=\S)~~/g, '$1')
+    .replace(/(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)/g, '$1')
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1');
+}
+
+function formatTelegramTable(lines) {
+  const parsed = lines.map(parseTableCells);
+  const colCount = Math.max(...parsed.map(r => r.length));
+  const headerRaw = parsed[0];
+  const bodyRaw = parsed.slice(2);
+
+  const plainHeader = Array.from({ length: colCount }, (_, i) => plainTableCell(headerRaw[i] ?? ''));
+  const plainBody = bodyRaw.map(row => Array.from({ length: colCount }, (_, i) => plainTableCell(row[i] ?? '')));
+  const colWidths = Array.from({ length: colCount }, (_, i) => {
+    let w = plainHeader[i].length;
+    for (const row of plainBody) w = Math.max(w, row[i].length);
+    return Math.max(1, w);
+  });
+  const totalWidth = colWidths.reduce((a, b) => a + b, 0) + Math.max(0, colCount - 1) * 3;
+
+  // Compact tables fit comfortably on a phone screen in monospace <pre>.
+  if (totalWidth <= 42) {
+    const pad = (s, w) => s.length < w ? s + ' '.repeat(w - s.length) : s;
+    const out = [
+      plainHeader.map((cell, i) => pad(cell, colWidths[i])).join(' │ '),
+      colWidths.map(w => '─'.repeat(w)).join('─┼─'),
+      ...plainBody.map(row => row.map((cell, i) => pad(cell, colWidths[i])).join(' │ ')),
+    ];
+    return `<pre>${escapeHtml(out.map(line => line.trimEnd()).join('\n'))}</pre>`;
+  }
+
+  // Wider tables render as mobile-friendly bullet cards instead of wrapped pipe soup.
+  const cards = bodyRaw.map(row => {
+    const first = renderInlineMarkdownHtml(row[0] ?? '');
+    const cardLines = [`• <b>${first || '—'}</b>`];
+    for (let i = 1; i < colCount; i++) {
+      const value = row[i] ?? '';
+      if (!value) continue;
+      const label = plainHeader[i] || `Col ${i + 1}`;
+      cardLines.push(`  <b>${escapeHtml(label)}:</b> ${renderInlineMarkdownHtml(value)}`);
+    }
+    return cardLines.join('\n');
+  });
+  return cards.join('\n\n');
+}
+
+function replaceMarkdownTables(text, stash) {
+  const lines = text.split('\n');
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (/^\s*\|.*\|\s*$/.test(lines[i])) {
+      let j = i;
+      while (j < lines.length && /^\s*\|.*\|\s*$/.test(lines[j])) j++;
+      const block = lines.slice(i, j);
+      if (block.length >= 2 && /^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$/.test(block[1])) {
+        out.push(stash(formatTelegramTable(block)));
+      } else {
+        out.push(...block);
+      }
+      i = j;
+    } else {
+      out.push(lines[i]);
+      i++;
+    }
+  }
+  return out.join('\n');
+}
+
 export function markdownToTelegramHtml(markdown) {
   const input = String(markdown ?? '').replace(/\r\n?/g, '\n');
   if (!input) return '';
@@ -128,18 +239,21 @@ export function markdownToTelegramHtml(markdown) {
     return lead + stash(block);
   });
 
-  // 2. Inline code spans
+  // 2. GFM tables (narrow -> <pre>, wide -> mobile bullet cards)
+  text = replaceMarkdownTables(text, stash);
+
+  // 3. Inline code spans
   text = text.replace(/`([^`\n]+)`/g, (_m, code) => stash(`<code>${escapeHtml(code)}</code>`));
 
-  // 3. Escape remaining prose
+  // 4. Escape remaining prose
   text = escapeHtml(text);
 
-  // 4. Markdown links [label](https://...) (text is already HTML-escaped in step 3)
+  // 5. Markdown links [label](https://...) (text is already HTML-escaped in step 4)
   text = text.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) =>
     stash(`<a href="${url.replace(/"/g, '&quot;')}">${label}</a>`),
   );
 
-  // 5. Blockquotes (consecutive lines starting with >)
+  // 6. Blockquotes (consecutive lines starting with >)
   text = text.replace(/(?:^|\n)((?:&gt;[ \t]?.*(?:\n|$))+)/g, (match, block) => {
     const inner = block
       .replace(/\n$/, '')
@@ -151,15 +265,26 @@ export function markdownToTelegramHtml(markdown) {
     return `${prefix}<blockquote>${inner}</blockquote>${suffix}`;
   });
 
-  // 6. Headings (# Heading -> bold)
+  // 7. Horizontal rules
+  text = text.replace(/^[ \t]*(?:---+|\*\*\*+|___+)[ \t]*$/gm, '──────────');
+
+  // 8. Headings (# Heading -> bold)
   text = text.replace(/^#{1,6}[ \t]+(.+)$/gm, '<b>$1</b>');
 
-  // 7. Bold, strikethrough, and italic (skip underscore italics so snake_case stays intact)
+  // 9. Task lists and bullet lists (before italic regex so "* item" is never treated as italic)
+  text = text.replace(/^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+(.*)$/gm, (_m, indent, mark, body) =>
+    `${indent}${mark.toLowerCase() === 'x' ? '✅' : '⬜'} ${body}`,
+  );
+  text = text.replace(/^([ \t]*)[-*+][ \t]+(.*)$/gm, (_m, indent, body) =>
+    `${indent}${indent.length >= 2 ? '◦' : '•'} ${body}`,
+  );
+
+  // 10. Bold, strikethrough, and italic (skip underscore italics so snake_case stays intact)
   text = text.replace(/\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*/g, '<b>$1</b>');
   text = text.replace(/~~(?=\S)([^~\n]+?)(?<=\S)~~/g, '<s>$1</s>');
   text = text.replace(/(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)/g, '<i>$1</i>');
 
-  // 8. Restore placeholders
+  // 11. Restore placeholders
   for (let i = placeholders.length - 1; i >= 0; i--) {
     text = text.replaceAll(`\x00TGPH${i}\x00`, placeholders[i]);
   }
@@ -218,9 +343,37 @@ export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } 
   }
 
   async function sendMessage(chatId, text, extra = {}) {
-    const { format = 'plain', ...apiExtra } = extra || {};
+    const { format = 'plain', link_preview_options = defaultLinkPreviewOptions, ...apiExtra } = extra || {};
     const safeText = redact(String(text ?? ''));
     if (!safeText) return [];
+
+    if (format === 'html') {
+      if (safeText.length <= maxTelegramHtmlLength) {
+        try {
+          return [await call('sendMessage', {
+            chat_id: chatId,
+            text: safeText,
+            parse_mode: 'HTML',
+            link_preview_options,
+            ...apiExtra,
+          })];
+        } catch (error) {
+          if (!/parse entities|HTTP 400/i.test(error.message)) throw error;
+        }
+      }
+      const plainChunks = splitTelegramText(stripTelegramHtml(safeText));
+      const sent = [];
+      for (let i = 0; i < plainChunks.length; i++) {
+        const isLast = i === plainChunks.length - 1;
+        sent.push(await call('sendMessage', {
+          chat_id: chatId,
+          text: plainChunks[i],
+          link_preview_options,
+          ...(isLast ? apiExtra : {}),
+        }));
+      }
+      return sent;
+    }
 
     if (format === 'markdown') {
       const chunks = splitTelegramMarkdown(safeText, 3500);
@@ -235,6 +388,7 @@ export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } 
               chat_id: chatId,
               text: html,
               parse_mode: 'HTML',
+              link_preview_options,
               ...(isLast ? apiExtra : {}),
             }));
             continue;
@@ -248,6 +402,7 @@ export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } 
           sent.push(await call('sendMessage', {
             chat_id: chatId,
             text: fallbackChunks[j],
+            link_preview_options,
             ...(isFallbackLast ? apiExtra : {}),
           }));
         }
@@ -263,6 +418,7 @@ export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } 
       const body = {
         chat_id: chatId,
         text: chunks[i],
+        link_preview_options,
         ...(isLast ? apiExtra : {}),
       };
       sent.push(await call('sendMessage', body));
@@ -271,16 +427,45 @@ export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } 
   }
 
   async function editMessageText(chatId, messageId, text, extra = {}) {
-    const safeText = redact(String(text ?? '')).slice(0, maxTelegramMessageLength);
+    const { link_preview_options = defaultLinkPreviewOptions, ...apiExtra } = extra || {};
+    const safeText = redact(String(text ?? ''));
+    const isHtml = apiExtra.parse_mode === 'HTML';
+    const payloadText = isHtml ? safeText : safeText.slice(0, maxTelegramMessageLength);
     try {
+      if (isHtml && payloadText.length > maxTelegramHtmlLength) {
+        const { parse_mode: _ignored, ...plainExtra } = apiExtra;
+        return await call('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          text: stripTelegramHtml(payloadText).slice(0, maxTelegramMessageLength),
+          link_preview_options,
+          ...plainExtra,
+        });
+      }
       return await call('editMessageText', {
         chat_id: chatId,
         message_id: messageId,
-        text: safeText,
-        ...extra,
+        text: payloadText,
+        link_preview_options,
+        ...apiExtra,
       });
     } catch (error) {
       if (/message is not modified/i.test(error.message)) return null;
+      if (isHtml && /parse entities|HTTP 400/i.test(error.message)) {
+        const { parse_mode: _ignored, ...plainExtra } = apiExtra;
+        try {
+          return await call('editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: stripTelegramHtml(payloadText).slice(0, maxTelegramMessageLength),
+            link_preview_options,
+            ...plainExtra,
+          });
+        } catch (fallbackErr) {
+          if (/message is not modified/i.test(fallbackErr.message)) return null;
+          throw fallbackErr;
+        }
+      }
       throw error;
     }
   }
@@ -349,26 +534,26 @@ export function createTelegramApi(token, { fetchImpl = fetch, redact = s => s } 
 
 function formatToolStepLine(event) {
   if (event.tool === 'shell') {
-    const preview = truncateLabel(display(event.command || ''), 72);
-    if (event.phase === 'start') return `• Shell: ${preview}`;
-    if (event.phase === 'approval_requested') return `• Awaiting approval: ${preview}`;
-    if (event.phase === 'declined') return `• Shell declined: ${preview}`;
-    if (event.phase === 'cancelled') return `• Shell cancelled: ${preview}`;
+    const preview = escapeHtml(truncateLabel(display(event.command || ''), 72));
+    if (event.phase === 'start') return `• Shell: <code>${preview}</code>`;
+    if (event.phase === 'approval_requested') return `• Awaiting approval: <code>${preview}</code>`;
+    if (event.phase === 'declined') return `• Shell declined: <code>${preview}</code>`;
+    if (event.phase === 'cancelled') return `• Shell cancelled: <code>${preview}</code>`;
     if (event.phase === 'done') {
-      const outcome = event.signal || (event.exitCode === null ? 'error' : `exit ${event.exitCode}`);
+      const outcome = escapeHtml(event.signal || (event.exitCode === null ? 'error' : `exit ${event.exitCode}`));
       const mark = event.exitCode === 0 ? '✓' : '!';
-      return `• ${mark} Shell (${outcome}): ${preview}`;
+      return `• ${mark} Shell (${outcome}): <code>${preview}</code>`;
     }
   }
   if (event.tool === 'ask_user') {
-    if (event.phase === 'question_requested') return `• Waiting for your answer: ${truncateLabel(display(event.question || ''), 64)}`;
-    if (event.phase === 'done') return `• ✓ Answered: ${truncateLabel(display(event.answer || ''), 64)}`;
-    if (event.phase === 'cancelled') return `• Question cancelled: ${truncateLabel(display(event.question || ''), 64)}`;
+    if (event.phase === 'question_requested') return `• Waiting for your answer: <i>${escapeHtml(truncateLabel(display(event.question || ''), 64))}</i>`;
+    if (event.phase === 'done') return `• ✓ Answered: ${escapeHtml(truncateLabel(display(event.answer || ''), 64))}`;
+    if (event.phase === 'cancelled') return `• Question cancelled: ${escapeHtml(truncateLabel(display(event.question || ''), 64))}`;
   }
   if (event.phase === 'done') {
-    if (event.tool === 'read_file') return `• Read file: ${display(event.path)} (${event.bytes.toLocaleString('en-US')} B)`;
-    if (event.tool === 'list_directory') return `• List dir: ${display(event.path)} (${event.total} ${event.total === 1 ? 'entry' : 'entries'})`;
-    if (event.tool === 'search_files') return `• Search ${JSON.stringify(display(event.query || ''))}: ${event.totalMatches} ${event.totalMatches === 1 ? 'match' : 'matches'}`;
+    if (event.tool === 'read_file') return `• Read <code>${escapeHtml(display(event.path))}</code> (${event.bytes.toLocaleString('en-US')} B)`;
+    if (event.tool === 'list_directory') return `• List <code>${escapeHtml(display(event.path))}</code> (${event.total} ${event.total === 1 ? 'entry' : 'entries'})`;
+    if (event.tool === 'search_files') return `• Search <code>${escapeHtml(display(event.query || ''))}</code> (${event.totalMatches} ${event.totalMatches === 1 ? 'match' : 'matches'})`;
   }
   return null;
 }
@@ -387,12 +572,12 @@ export function buildQuestionKeyboard(reqId, options = []) {
   };
 }
 
-function formatQuestionMessage(question, options = []) {
-  const lines = [`❓ ${question}`];
+function formatQuestionHtml(question, options = []) {
+  const lines = [`❓ ${markdownToTelegramHtml(question)}`];
   if (options.some(o => o.length > 60)) {
-    lines.push('', ...options.map((o, i) => `${i + 1}. ${o}`));
+    lines.push('', ...options.map((o, i) => `<b>${i + 1}.</b> ${escapeHtml(o)}`));
   }
-  lines.push('', options.length ? 'Tap a button or reply with a message.' : 'Reply with a message.');
+  lines.push('', options.length ? '<i>Tap a button or reply with a message.</i>' : '<i>Reply with a message.</i>');
   return lines.join('\n');
 }
 
@@ -440,31 +625,32 @@ export function createTelegramRelay({
   function helpMessage() {
     const autoText = session.getAutoApprove() ? 'on (auto-approve)' : 'off (confirm shell)';
     return [
-      `Neon Relay (${session.model})`,
-      `Workspace: ${display(session.workspace)}`,
-      `Effort: ${session.getEffort()} · Auto-approve: ${autoText}`,
-      audit?.enabled ? `Audit: active (${audit.sessionId.slice(0, 8)})` : 'Audit: disabled',
+      `<b>Neon Relay</b> (<code>${escapeHtml(session.model)}</code>)`,
+      `<b>Workspace:</b> <code>${escapeHtml(display(session.workspace))}</code>`,
+      `<b>Effort:</b> <code>${escapeHtml(session.getEffort())}</code> · <b>Auto-approve:</b> ${escapeHtml(autoText)}`,
+      audit?.enabled ? `<b>Audit:</b> active (<code>${escapeHtml(audit.sessionId.slice(0, 8))}</code>)` : '<b>Audit:</b> disabled',
       '',
       'Send any text, voice note, screenshot/photo, or file to run a task.',
       '',
-      'Commands:',
-      '/status — show session, queue, context & audit status',
-      '/effort [level] — default | minimal | low | medium | high',
-      '/auto [on|off] — toggle shell auto-approval',
-      '/feedback [on|off] — toggle 👍/👎 training buttons on replies',
-      '/queue [clear] — show or clear queued tasks',
-      '/audit [status|on|off|tag <label> [note]|note <text>|export [trajectories|shell]]',
-      '/cancel — cancel active task and clear queue',
-      '/reset — clear conversation history',
-      '/help — show this message',
+      '<b>Commands:</b>',
+      '<code>/status</code> — session, queue, context, usage &amp; audit status',
+      '<code>/effort</code> [level] — default | minimal | low | medium | high',
+      '<code>/auto</code> [on|off] — toggle shell auto-approval',
+      '<code>/feedback</code> [on|off] — toggle 👍/👎 training buttons on replies',
+      '<code>/queue</code> [clear] — show or clear queued tasks',
+      '<code>/audit</code> [status|on|off|tag|note|export] — manage audit log',
+      '<code>/cancel</code> — cancel active task and clear queue',
+      '<code>/reset</code> — clear conversation history',
+      '<code>/help</code> — show this message',
     ].join('\n');
   }
 
   async function requestShellApproval(chatId, { command, step, signal }) {
     const reqId = randomUUID().slice(0, 8);
     const preview = command.length > 3200 ? command.slice(0, 3200) + '\n…[truncated]' : command;
-    const promptText = `⚠️ Run shell command (${step})?\n\n${preview}`;
-    const sent = await api.sendMessage(chatId, promptText, {
+    const promptHtml = `<b>⚠️ Run shell command (${escapeHtml(step)})?</b>\n\n<pre><code class="language-sh">${escapeHtml(preview)}</code></pre>`;
+    const sent = await api.sendMessage(chatId, promptHtml, {
+      format: 'html',
       reply_markup: {
         inline_keyboard: [[
           { text: '✅ Run', callback_data: `ap:${reqId}:y` },
@@ -483,7 +669,12 @@ export function createTelegramRelay({
       const onAbort = () => {
         cleanup();
         if (messageId) {
-          api.editMessageText(chatId, messageId, `⛔ Cancelled shell command (${step}):\n\n${truncateLabel(preview, 200)}`).catch(() => {});
+          api.editMessageText(
+            chatId,
+            messageId,
+            `<b>⛔ Cancelled shell command (${escapeHtml(step)})</b>\n<pre><code class="language-sh">${escapeHtml(truncateLabel(preview, 200))}</code></pre>`,
+            { parse_mode: 'HTML' },
+          ).catch(() => {});
         }
         rejectApproval(new CancelledError());
       };
@@ -510,9 +701,12 @@ export function createTelegramRelay({
 
   async function requestUserQuestion(chatId, { question, options = [], step, signal }) {
     const reqId = randomUUID().slice(0, 8);
-    const promptText = formatQuestionMessage(question, options);
+    const promptHtml = formatQuestionHtml(question, options);
     const replyMarkup = buildQuestionKeyboard(reqId, options);
-    const sent = await api.sendMessage(chatId, promptText, replyMarkup ? { reply_markup: replyMarkup } : {});
+    const sent = await api.sendMessage(chatId, promptHtml, {
+      format: 'html',
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
     const messageId = sent.at(-1)?.message_id ?? null;
 
     return new Promise((resolveQuestion, rejectQuestion) => {
@@ -523,7 +717,12 @@ export function createTelegramRelay({
       const onAbort = () => {
         cleanup();
         if (messageId) {
-          api.editMessageText(chatId, messageId, `⛔ Question cancelled:\n\n${truncateLabel(question, 300)}`).catch(() => {});
+          api.editMessageText(
+            chatId,
+            messageId,
+            `<b>⛔ Question cancelled</b>\n\n${escapeHtml(truncateLabel(question, 300))}`,
+            { parse_mode: 'HTML' },
+          ).catch(() => {});
         }
         rejectQuestion(new CancelledError());
       };
@@ -567,177 +766,186 @@ export function createTelegramRelay({
   }
 
   async function runTask(item, signal) {
-      const { chatId } = item;
-      if (!externalQueue) {
-        log(`[telegram] Task #${item.id} started (${item.inputSource}): ${truncateLabel(display(item.label), 80)}`);
-      }
+    const { chatId } = item;
+    if (!externalQueue) {
+      log(`[telegram] Task #${item.id} started (${item.inputSource}): ${truncateLabel(display(item.label), 80)}`);
+    }
 
-      let statusMessageId = null;
-      let statusHeader = `⏳ Task #${item.id} started…`;
-      let statusActive = true;
-      const cancelMarkup = {
-        inline_keyboard: [[{ text: '⛔ Cancel', callback_data: `cancel:${item.id}` }]],
+    let statusMessageId = null;
+    let statusHeader = `⏳ Task #${item.id} started…`;
+    let statusActive = true;
+    const cancelMarkup = {
+      inline_keyboard: [[{ text: '⛔ Cancel', callback_data: `cancel:${item.id}` }]],
+    };
+    const stepLines = [];
+    let lastEditAt = 0;
+    let pendingEditTimer = null;
+
+    function formatStatusHtml(header = statusHeader) {
+      const title = `<b>${escapeHtml(header)}</b>`;
+      const recent = stepLines.slice(-12);
+      if (!recent.length) return title;
+      const tag = statusActive ? 'blockquote' : 'blockquote expandable';
+      return `${title}\n<${tag}>${recent.join('\n')}</${tag.split(' ')[0]}>`;
+    }
+
+    async function flushStatus(force = false) {
+      if (pendingEditTimer) {
+        clearTimeout(pendingEditTimer);
+        pendingEditTimer = null;
+      }
+      if (!statusMessageId) return;
+      const now = Date.now();
+      if (!force && now - lastEditAt < statusThrottleMs) {
+        pendingEditTimer = setTimeout(() => {
+          flushStatus(true).catch(() => {});
+        }, statusThrottleMs - (now - lastEditAt));
+        return;
+      }
+      lastEditAt = now;
+      const extra = {
+        parse_mode: 'HTML',
+        ...(statusActive ? { reply_markup: cancelMarkup } : {}),
       };
-      const stepLines = [];
-      let lastEditAt = 0;
-      let pendingEditTimer = null;
+      await api.editMessageText(chatId, statusMessageId, formatStatusHtml(), extra).catch(() => {});
+    }
 
-      function formatStatusText(header = statusHeader) {
-        const recent = stepLines.slice(-12);
-        return recent.length ? `${header}\n\n${recent.join('\n')}` : header;
-      }
+    const initialSent = await api.sendMessage(chatId, formatStatusHtml(), {
+      format: 'html',
+      reply_markup: cancelMarkup,
+    }).catch(() => []);
+    statusMessageId = initialSent.at(-1)?.message_id ?? null;
 
-      async function flushStatus(force = false) {
-        if (pendingEditTimer) {
-          clearTimeout(pendingEditTimer);
-          pendingEditTimer = null;
-        }
-        if (!statusMessageId) return;
-        const now = Date.now();
-        if (!force && now - lastEditAt < statusThrottleMs) {
-          pendingEditTimer = setTimeout(() => {
-            flushStatus(true).catch(() => {});
-          }, statusThrottleMs - (now - lastEditAt));
-          return;
-        }
-        lastEditAt = now;
-        const extra = statusActive ? { reply_markup: cancelMarkup } : {};
-        await api.editMessageText(chatId, statusMessageId, formatStatusText(), extra).catch(() => {});
-      }
+    await api.sendChatAction(chatId, 'typing');
+    const typingTimer = typingIntervalMs > 0
+      ? setInterval(() => {
+          if (pendingApprovals.size > 0 || pendingQuestions.size > 0) return;
+          api.sendChatAction(chatId, 'typing').catch(() => {});
+        }, typingIntervalMs)
+      : null;
 
-      const initialSent = await api.sendMessage(chatId, statusHeader, { reply_markup: cancelMarkup }).catch(() => []);
-      statusMessageId = initialSent.at(-1)?.message_id ?? null;
-
-      await api.sendChatAction(chatId, 'typing');
-      const typingTimer = typingIntervalMs > 0
-        ? setInterval(() => {
-            if (pendingApprovals.size > 0 || pendingQuestions.size > 0) return;
-            api.sendChatAction(chatId, 'typing').catch(() => {});
-          }, typingIntervalMs)
-        : null;
-
-      try {
-        await session.bgCompactor.awaitPending(signal);
-        const result = await session.turn(
-          item.parts,
-          signal,
-          { taskId: item.id, label: item.label, inputSource: item.inputSource },
-          {
-            onRoundStart({ round, context: pending }) {
-              statusHeader = round > 1 ? `⏳ Task #${item.id} · Round ${round}…` : `⏳ Task #${item.id} · Thinking…`;
-              onPhase?.(round > 1 ? `Telegram · r${round}` : 'Telegram', pending, session.getUsage?.());
-              flushStatus(false).catch(() => {});
-            },
-            onUsage(liveContext, _showedReply, liveUsage) {
-              onPhase?.(null, liveContext, liveUsage);
-            },
-            onRetry(msg) {
-              statusHeader = `⏳ Task #${item.id} · ${msg}`;
-              onPhase?.('Telegram · retry', null, session.getUsage?.());
-              flushStatus(false).catch(() => {});
-            },
-            onToolEvent(event) {
-              if (event.tool === 'shell' && event.phase === 'approval_requested') {
-                onPhase?.('Telegram · approval', null, session.getUsage?.());
-              } else if (event.tool === 'ask_user' && event.phase === 'question_requested') {
-                onPhase?.('Telegram · question', null, session.getUsage?.());
-              }
-              const line = formatToolStepLine(event);
-              if (!line) return;
-              if (event.tool === 'shell' && (event.phase === 'done' || event.phase === 'declined' || event.phase === 'cancelled')) {
-                const last = stepLines.at(-1) || '';
-                if (last.startsWith('• Shell:') || last.startsWith('• Awaiting approval:')) {
-                  stepLines[stepLines.length - 1] = line;
-                } else {
-                  stepLines.push(line);
-                }
-              } else if (event.tool === 'ask_user' && (event.phase === 'done' || event.phase === 'cancelled')) {
-                const last = stepLines.at(-1) || '';
-                if (last.startsWith('• Waiting for your answer:')) {
-                  stepLines[stepLines.length - 1] = line;
-                } else {
-                  stepLines.push(line);
-                }
+    try {
+      await session.bgCompactor.awaitPending(signal);
+      const result = await session.turn(
+        item.parts,
+        signal,
+        { taskId: item.id, label: item.label, inputSource: item.inputSource },
+        {
+          onRoundStart({ round, context: pending }) {
+            statusHeader = round > 1 ? `⏳ Task #${item.id} · Round ${round}…` : `⏳ Task #${item.id} · Thinking…`;
+            onPhase?.(round > 1 ? `Telegram · r${round}` : 'Telegram', pending, session.getUsage?.());
+            flushStatus(false).catch(() => {});
+          },
+          onUsage(liveContext, _showedReply, liveUsage) {
+            onPhase?.(null, liveContext, liveUsage);
+          },
+          onRetry(msg) {
+            statusHeader = `⏳ Task #${item.id} · ${msg}`;
+            onPhase?.('Telegram · retry', null, session.getUsage?.());
+            flushStatus(false).catch(() => {});
+          },
+          onToolEvent(event) {
+            if (event.tool === 'shell' && event.phase === 'approval_requested') {
+              onPhase?.('Telegram · approval', null, session.getUsage?.());
+            } else if (event.tool === 'ask_user' && event.phase === 'question_requested') {
+              onPhase?.('Telegram · question', null, session.getUsage?.());
+            }
+            const line = formatToolStepLine(event);
+            if (!line) return;
+            if (event.tool === 'shell' && (event.phase === 'done' || event.phase === 'declined' || event.phase === 'cancelled')) {
+              const last = stepLines.at(-1) || '';
+              if (last.startsWith('• Shell:') || last.startsWith('• Awaiting approval:')) {
+                stepLines[stepLines.length - 1] = line;
               } else {
                 stepLines.push(line);
               }
-              flushStatus(false).catch(() => {});
-            },
-            onToolError(error, call) {
-              stepLines.push(`• ! ${call.name} failed: ${truncateLabel(display(redact(error.message)), 80)}`);
-              flushStatus(false).catch(() => {});
-            },
-            onCompressed(before, after) {
-              log(`[telegram] Context compressed · ${before.toLocaleString('en-US')} → ${after.toLocaleString('en-US')} tokens`);
-            },
-            onBackgroundCompactUpdate(next, notice) {
-              if (notice) log(`[telegram] ${notice}`);
-              onPhase?.(null, next, session.getUsage?.());
-            },
-            requestShellApproval: opts => requestShellApproval(chatId, opts),
-            requestUserQuestion: opts => requestUserQuestion(chatId, opts),
-            shouldStartBackgroundCompact: () => !turnQueue.snapshot().pendingCount,
-          },
-        );
-
-        if (typingTimer) clearInterval(typingTimer);
-        statusActive = false;
-        const secs = (result.durationMs / 1000).toFixed(1);
-        const parts = [
-          `✓ Task #${item.id} done`,
-          `${result.rounds} ${result.rounds === 1 ? 'round' : 'rounds'}`,
-          ...(result.shellCommands ? [`${result.shellCommands} shell`] : []),
-          `${secs}s`,
-        ];
-        statusHeader = parts.join(' · ');
-        await flushStatus(true);
-
-        const replyText = (result.replyText || '').trim() || '(Task completed with no text reply.)';
-        const replyExtra = {
-          format: 'markdown',
-          ...((audit?.enabled && feedbackButtons)
-            ? {
-                reply_markup: {
-                  inline_keyboard: [[
-                    { text: '👍 Good', callback_data: `fb:${result.turnId}:good` },
-                    { text: '👎 Bad', callback_data: `fb:${result.turnId}:bad` },
-                  ]],
-                },
+            } else if (event.tool === 'ask_user' && (event.phase === 'done' || event.phase === 'cancelled')) {
+              const last = stepLines.at(-1) || '';
+              if (last.startsWith('• Waiting for your answer:')) {
+                stepLines[stepLines.length - 1] = line;
+              } else {
+                stepLines.push(line);
               }
-            : {}),
-        };
-        await api.sendMessage(chatId, replyText, replyExtra);
-        const ctxTokens = result.context?.tokens ?? session.getContext().tokens;
-        const ctxPct = Math.floor((100 * ctxTokens) / compressionThreshold);
-        const ctxInfo = `ctx ${ctxTokens.toLocaleString('en-US')}/${compressionThreshold / 1000}k (${ctxPct}%)`;
-        const usageInfo = formatUsageStats(result.usage ?? session.getUsage?.());
-        const summaryMeta = [
-          `${result.rounds} ${result.rounds === 1 ? 'round' : 'rounds'}`,
-          ...(result.shellCommands ? [`${result.shellCommands} shell`] : []),
-          `${secs}s`,
-          ctxInfo,
-          ...(usageInfo ? [usageInfo] : []),
-        ].join(' · ');
-        log(`[telegram] Task #${item.id} completed (${summaryMeta})`);
-      } catch (error) {
-        if (typingTimer) clearInterval(typingTimer);
-        if (pendingEditTimer) {
-          clearTimeout(pendingEditTimer);
-          pendingEditTimer = null;
-        }
-        statusActive = false;
-        if (isCancelled(error, signal)) {
-          statusHeader = `⛔ Task #${item.id} cancelled.`;
-          await flushStatus(true);
-        } else {
-          statusHeader = `❌ Task #${item.id} failed.`;
-          await flushStatus(true);
-        }
-        throw error;
-      } finally {
-        if (typingTimer) clearInterval(typingTimer);
-        if (pendingEditTimer) clearTimeout(pendingEditTimer);
+            } else {
+              stepLines.push(line);
+            }
+            flushStatus(false).catch(() => {});
+          },
+          onToolError(error, call) {
+            stepLines.push(`• ! <code>${escapeHtml(call.name)}</code> failed: ${escapeHtml(truncateLabel(display(redact(error.message)), 80))}`);
+            flushStatus(false).catch(() => {});
+          },
+          onCompressed(before, after) {
+            log(`[telegram] Context compressed · ${before.toLocaleString('en-US')} → ${after.toLocaleString('en-US')} tokens`);
+          },
+          onBackgroundCompactUpdate(next, notice) {
+            if (notice) log(`[telegram] ${notice}`);
+            onPhase?.(null, next, session.getUsage?.());
+          },
+          requestShellApproval: opts => requestShellApproval(chatId, opts),
+          requestUserQuestion: opts => requestUserQuestion(chatId, opts),
+          shouldStartBackgroundCompact: () => !turnQueue.snapshot().pendingCount,
+        },
+      );
+
+      if (typingTimer) clearInterval(typingTimer);
+      statusActive = false;
+      const secs = (result.durationMs / 1000).toFixed(1);
+      const parts = [
+        `✓ Task #${item.id} done`,
+        `${result.rounds} ${result.rounds === 1 ? 'round' : 'rounds'}`,
+        ...(result.shellCommands ? [`${result.shellCommands} shell`] : []),
+        `${secs}s`,
+      ];
+      statusHeader = parts.join(' · ');
+      await flushStatus(true);
+
+      const replyText = (result.replyText || '').trim() || '(Task completed with no text reply.)';
+      const replyExtra = {
+        format: 'markdown',
+        ...((audit?.enabled && feedbackButtons)
+          ? {
+              reply_markup: {
+                inline_keyboard: [[
+                  { text: '👍 Good', callback_data: `fb:${result.turnId}:good` },
+                  { text: '👎 Bad', callback_data: `fb:${result.turnId}:bad` },
+                ]],
+              },
+            }
+          : {}),
+      };
+      await api.sendMessage(chatId, replyText, replyExtra);
+      const ctxTokens = result.context?.tokens ?? session.getContext().tokens;
+      const ctxPct = Math.floor((100 * ctxTokens) / compressionThreshold);
+      const ctxInfo = `ctx ${ctxTokens.toLocaleString('en-US')}/${compressionThreshold / 1000}k (${ctxPct}%)`;
+      const usageInfo = formatUsageStats(result.usage ?? session.getUsage?.());
+      const summaryMeta = [
+        `${result.rounds} ${result.rounds === 1 ? 'round' : 'rounds'}`,
+        ...(result.shellCommands ? [`${result.shellCommands} shell`] : []),
+        `${secs}s`,
+        ctxInfo,
+        ...(usageInfo ? [usageInfo] : []),
+      ].join(' · ');
+      log(`[telegram] Task #${item.id} completed (${summaryMeta})`);
+    } catch (error) {
+      if (typingTimer) clearInterval(typingTimer);
+      if (pendingEditTimer) {
+        clearTimeout(pendingEditTimer);
+        pendingEditTimer = null;
       }
+      statusActive = false;
+      if (isCancelled(error, signal)) {
+        statusHeader = `⛔ Task #${item.id} cancelled.`;
+        await flushStatus(true);
+      } else {
+        statusHeader = `❌ Task #${item.id} failed.`;
+        await flushStatus(true);
+      }
+      throw error;
+    } finally {
+      if (typingTimer) clearInterval(typingTimer);
+      if (pendingEditTimer) clearTimeout(pendingEditTimer);
+    }
   }
 
   const turnQueue = externalQueue || createTurnQueue({
@@ -754,7 +962,7 @@ export function createTelegramRelay({
     const normalized = text.replace(/^(\/[a-zA-Z0-9_]+)@[a-zA-Z0-9_]+(?=\s|$)/, '$1').trim();
 
     if (normalized === '/start' || normalized === '/help') {
-      await api.sendMessage(chatId, helpMessage());
+      await api.sendMessage(chatId, helpMessage(), { format: 'html' });
       return true;
     }
 
@@ -763,22 +971,22 @@ export function createTelegramRelay({
       const ctx = session.getContext();
       const s = audit?.stats();
       const lines = [
-        `Model: ${session.model} · effort: ${session.getEffort()}`,
-        `Workspace: ${display(session.workspace)}`,
-        `Auto-approve: ${session.getAutoApprove() ? 'on' : 'off'} · Feedback buttons: ${feedbackButtons ? 'on' : 'off'}`,
-        `Context: ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / 400,000 tokens`,
-        ...(session.getUsage ? [`Usage: ${formatUsageDetail(session.getUsage())}`] : []),
+        `<b>Model:</b> <code>${escapeHtml(session.model)}</code> · <b>Effort:</b> <code>${escapeHtml(session.getEffort())}</code>`,
+        `<b>Workspace:</b> <code>${escapeHtml(display(session.workspace))}</code>`,
+        `<b>Auto-approve:</b> ${session.getAutoApprove() ? 'on' : 'off'} · <b>Feedback buttons:</b> ${feedbackButtons ? 'on' : 'off'}`,
+        `<b>Context:</b> ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / 400,000 tokens`,
+        ...(session.getUsage ? [`<b>Usage:</b> ${escapeHtml(formatUsageDetail(session.getUsage()))}`] : []),
         q.active
-          ? `Active: Task #${q.active.id} (${truncateLabel(display(q.active.label), 60)})`
-          : 'Active: idle',
-        `Queued: ${q.pendingCount}`,
+          ? `<b>Active:</b> Task #${q.active.id} (${escapeHtml(truncateLabel(display(q.active.label), 60))})`
+          : '<b>Active:</b> idle',
+        `<b>Queued:</b> ${q.pendingCount}`,
       ];
       if (s?.enabled) {
-        lines.push(`Audit: ${s.paused ? 'paused' : 'active'} · ${s.events} events · ${s.turns} turns · ${s.shellCommands} shell (${s.shellSucceeded} ok, ${s.shellFailed} failed) · ${s.annotations} tags`);
+        lines.push(`<b>Audit:</b> ${s.paused ? 'paused' : 'active'} · ${s.events} events · ${s.turns} turns · ${s.shellCommands} shell (${s.shellSucceeded} ok, ${s.shellFailed} failed) · ${s.annotations} tags`);
       } else {
-        lines.push('Audit: disabled');
+        lines.push('<b>Audit:</b> disabled');
       }
-      await api.sendMessage(chatId, lines.join('\n'));
+      await api.sendMessage(chatId, lines.join('\n'), { format: 'html' });
       return true;
     }
 
@@ -975,14 +1183,15 @@ export function createTelegramRelay({
         return;
       }
       const decision = code === 'y' ? 'approved' : code === 'a' ? 'approved_always' : 'declined';
-      const statusText = code === 'y'
-        ? `✅ Approved (${pending.step}):\n\n${pending.commandPreview}`
+      const statusTitle = code === 'y'
+        ? `✅ Approved (${pending.step})`
         : code === 'a'
-          ? `⚡ Approved & auto-approve enabled (${pending.step}):\n\n${pending.commandPreview}`
-          : `❌ Declined (${pending.step}):\n\n${pending.commandPreview}`;
+          ? `⚡ Approved & auto-approve enabled (${pending.step})`
+          : `❌ Declined (${pending.step})`;
+      const statusHtml = `<b>${escapeHtml(statusTitle)}</b>\n<pre><code class="language-sh">${escapeHtml(pending.commandPreview)}</code></pre>`;
       await api.answerCallbackQuery(queryId, code === 'n' ? 'Command declined' : 'Command approved');
       if (pending.messageId) {
-        await api.editMessageText(pending.chatId, pending.messageId, statusText).catch(() => {});
+        await api.editMessageText(pending.chatId, pending.messageId, statusHtml, { parse_mode: 'HTML' }).catch(() => {});
       }
       pending.resolve(decision);
       return;
@@ -1006,7 +1215,8 @@ export function createTelegramRelay({
         await api.editMessageText(
           pending.chatId,
           pending.messageId,
-          `❓ ${truncateLabel(pending.question, 3500)}\n\n✓ ${chosen}`,
+          `❓ ${markdownToTelegramHtml(truncateLabel(pending.question, 3200))}\n\n<b>✓ ${escapeHtml(chosen)}</b>`,
+          { parse_mode: 'HTML' },
         ).catch(() => {});
       }
       pending.resolve(chosen, { source: 'button', selectedOption: chosen });
@@ -1237,7 +1447,8 @@ export function createTelegramRelay({
         await api.editMessageText(
           pendingQuestion.chatId,
           pendingQuestion.messageId,
-          `❓ ${truncateLabel(pendingQuestion.question, 3500)}\n\n💬 ${truncateLabel(text, 300)}`,
+          `❓ ${markdownToTelegramHtml(truncateLabel(pendingQuestion.question, 3200))}\n\n💬 ${escapeHtml(truncateLabel(text, 300))}`,
+          { parse_mode: 'HTML' },
         ).catch(() => {});
       }
       pendingQuestion.resolve(text, { source: 'text', selectedOption: null });
