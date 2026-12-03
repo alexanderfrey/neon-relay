@@ -14,9 +14,20 @@ import {
   transcriptParts,
 } from './context.mjs';
 import { readGeminiStream, streamedReply } from './gemini-stream.mjs';
+import {
+  discoverOpenAiModel,
+  normalizeBaseUrl,
+  openAiDefaultBaseUrl,
+  openRouterDefaultBaseUrl,
+  readOpenAiStream,
+  toOpenAiMessages,
+  toOpenAiTools,
+  vllmDefaultBaseUrl,
+} from './openai-stream.mjs';
 import { executeToolCalls, listDirectory, readWorkspaceFile, searchFiles } from './tools.mjs';
 
 export const model = 'gemini-4-neon';
+export const providers = ['gemini', 'openrouter', 'vllm', 'openai'];
 export const effortLevels = ['default', 'minimal', 'low', 'medium', 'high'];
 export const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + model;
 
@@ -81,6 +92,14 @@ export function parseEffort(value) {
   return level;
 }
 
+export function parseProvider(value) {
+  const provider = String(value).trim().toLowerCase();
+  if (!providers.includes(provider)) {
+    throw Error('Invalid provider. Use ' + providers.join(', ') + '.');
+  }
+  return provider;
+}
+
 export function display(value) {
   return stripVTControlCharacters(String(value)).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '\ufffd');
 }
@@ -136,6 +155,120 @@ export async function loadApiKey(env = process.env, localEnv = null) {
   throw Error('Missing API key. Set GEMINI_API_KEY or GOOGLE_API_KEY, or add it to .env.');
 }
 
+function parsePositiveInt(raw, label) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const n = Number(String(raw).trim());
+  if (!Number.isSafeInteger(n) || n < 1024) {
+    throw Error(`Invalid ${label}. Expected an integer >= 1024.`);
+  }
+  return n;
+}
+
+export async function resolveBackendConfig({
+  providerFlag = undefined,
+  modelFlag = undefined,
+  baseUrlFlag = undefined,
+  apiKeyFlag = undefined,
+  contextLimitFlag = undefined,
+  env = process.env,
+  localEnv = {},
+  fetchImpl = fetch,
+} = {}) {
+  const envProvider = getConfigValue(['NEON_PROVIDER'], env, localEnv);
+  const explicitBaseUrl = baseUrlFlag?.trim() || getConfigValue(['NEON_BASE_URL'], env, localEnv);
+  const vllmEnvUrl = getConfigValue(['VLLM_BASE_URL'], env, localEnv);
+  const openRouterKeyEnv = getConfigValue(['OPENROUTER_API_KEY'], env, localEnv);
+  const geminiKeyEnv = getConfigValue(['GOOGLE_API_KEY', 'GEMINI_API_KEY'], env, localEnv);
+  const requestedModel = modelFlag?.trim() || getConfigValue(['NEON_MODEL'], env, localEnv);
+
+  let provider;
+  if (providerFlag !== undefined && String(providerFlag).trim()) {
+    provider = parseProvider(providerFlag);
+  } else if (envProvider) {
+    provider = parseProvider(envProvider);
+  } else if (explicitBaseUrl) {
+    provider = /openrouter\.ai/i.test(explicitBaseUrl) ? 'openrouter' : 'vllm';
+  } else if (vllmEnvUrl) {
+    provider = 'vllm';
+  } else if (openRouterKeyEnv && (requestedModel.includes('/') || !geminiKeyEnv)) {
+    provider = 'openrouter';
+  } else {
+    provider = 'gemini';
+  }
+
+  let baseUrl = null;
+  if (provider === 'openrouter') {
+    baseUrl = normalizeBaseUrl(explicitBaseUrl || getConfigValue(['OPENROUTER_BASE_URL'], env, localEnv) || openRouterDefaultBaseUrl);
+  } else if (provider === 'vllm') {
+    baseUrl = normalizeBaseUrl(explicitBaseUrl || vllmEnvUrl || vllmDefaultBaseUrl);
+  } else if (provider === 'openai') {
+    baseUrl = normalizeBaseUrl(explicitBaseUrl || getConfigValue(['OPENAI_BASE_URL'], env, localEnv) || openAiDefaultBaseUrl);
+  } else if (explicitBaseUrl) {
+    baseUrl = normalizeBaseUrl(explicitBaseUrl);
+  }
+
+  let apiKey = apiKeyFlag?.trim() || '';
+  if (!apiKey) {
+    if (provider === 'gemini') {
+      apiKey = geminiKeyEnv;
+      if (!apiKey) {
+        throw Error('Missing Gemini API key. Set GEMINI_API_KEY or GOOGLE_API_KEY, add it to .env, or pass --provider openrouter|vllm.');
+      }
+    } else if (provider === 'openrouter') {
+      apiKey = getConfigValue(['OPENROUTER_API_KEY', 'OPENAI_API_KEY'], env, localEnv);
+      if (!apiKey) {
+        throw Error('Missing OpenRouter API key. Set OPENROUTER_API_KEY in your environment or .env, or pass --api-key.');
+      }
+    } else if (provider === 'vllm') {
+      // Local vLLM servers frequently run without authentication.
+      apiKey = getConfigValue(['VLLM_API_KEY', 'OPENAI_API_KEY'], env, localEnv);
+    } else if (provider === 'openai') {
+      apiKey = getConfigValue(['OPENAI_API_KEY'], env, localEnv);
+      if (!apiKey && /api\.openai\.com/i.test(baseUrl)) {
+        throw Error('Missing OpenAI API key. Set OPENAI_API_KEY in your environment or .env, or pass --api-key.');
+      }
+    }
+  }
+
+  const explicitContextLimit = parsePositiveInt(
+    contextLimitFlag ?? getConfigValue(['NEON_CONTEXT_LIMIT'], env, localEnv),
+    'context limit',
+  );
+
+  let resolvedModel = requestedModel;
+  let discoveredContextLimit = null;
+
+  if (provider === 'gemini') {
+    if (!resolvedModel) resolvedModel = model;
+  } else if (provider === 'openrouter') {
+    if (!resolvedModel) {
+      throw Error('Missing model for OpenRouter. Pass --model <org/model> (e.g. --model anthropic/claude-sonnet-4) or set NEON_MODEL.');
+    }
+  } else if (provider === 'vllm' || provider === 'openai') {
+    if (!resolvedModel) {
+      if (provider === 'vllm' || !/api\.openai\.com/i.test(baseUrl)) {
+        const discovered = await discoverOpenAiModel(baseUrl, { key: apiKey, fetchImpl });
+        resolvedModel = discovered.id;
+        discoveredContextLimit = discovered.maxModelLen;
+      } else {
+        throw Error('Missing model for OpenAI. Pass --model <name> or set NEON_MODEL.');
+      }
+    }
+  }
+
+  const contextLimit = explicitContextLimit
+    ?? discoveredContextLimit
+    ?? (provider === 'gemini' ? compressionThreshold : 128_000);
+
+  return {
+    provider,
+    model: resolvedModel,
+    baseUrl,
+    apiKey,
+    contextLimit,
+  };
+}
+
 export function createRedactor(secrets = []) {
   const items = secrets.filter(s => typeof s === 'string' && s.length > 0);
   return text => {
@@ -175,8 +308,12 @@ export function createUsageTracker(pricing = null) {
     thoughtTokens: 0,
     totalTokens: 0,
   };
+  let reportedCostUsd = null;
 
-  function computeCost(stats) {
+  function computeCost(stats, extraReportedCost = null) {
+    if (reportedCostUsd !== null || extraReportedCost !== null) {
+      return (reportedCostUsd ?? 0) + (extraReportedCost ?? 0);
+    }
     if (!pricing) return null;
     const cached = Math.min(stats.cachedTokens, stats.inputTokens);
     const uncachedInput = Math.max(0, stats.inputTokens - cached);
@@ -196,8 +333,9 @@ export function createUsageTracker(pricing = null) {
     const thoughts = Number.isSafeInteger(usage.thoughtsTokenCount) && usage.thoughtsTokenCount > 0 ? usage.thoughtsTokenCount : 0;
     const reportedTotal = Number.isSafeInteger(usage.totalTokenCount) && usage.totalTokenCount > 0 ? usage.totalTokenCount : 0;
     const total = reportedTotal || (input + output + thoughts);
-    if (!input && !cached && !output && !thoughts && !total) return null;
-    return { input, cached, output, thoughts, total };
+    const costUsd = typeof usage.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0 ? usage.costUsd : null;
+    if (!input && !cached && !output && !thoughts && !total && costUsd === null) return null;
+    return { input, cached, output, thoughts, total, costUsd };
   }
 
   function snapshot(inflightUsage = null) {
@@ -214,7 +352,7 @@ export function createUsageTracker(pricing = null) {
       : { ...totals };
     return {
       ...stats,
-      costUsd: computeCost(stats),
+      costUsd: computeCost(stats, delta?.costUsd ?? null),
     };
   }
 
@@ -227,6 +365,9 @@ export function createUsageTracker(pricing = null) {
     totals.outputTokens += delta.output;
     totals.thoughtTokens += delta.thoughts;
     totals.totalTokens += delta.total;
+    if (delta.costUsd !== null) {
+      reportedCostUsd = (reportedCostUsd ?? 0) + delta.costUsd;
+    }
     return snapshot();
   }
 
@@ -331,7 +472,7 @@ export function executeShellCommand(command, workspace, signal) {
 
 export function createAgentSession({
   workspace,
-  key,
+  key = '',
   redact = createRedactor([key]),
   audit = null,
   initialEffort = 'default',
@@ -339,37 +480,72 @@ export function createAgentSession({
   systemInstruction = defaultSystemInstruction,
   fetchImpl = fetch,
   modelName = model,
+  provider = 'gemini',
+  baseUrl = null,
+  contextLimit = compressionThreshold,
   enableBackgroundCompaction = false,
   runToolImpl = null,
   pricing = null,
   onStateChange = null,
 } = {}) {
-  const apiEndpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + modelName;
+  const isGemini = provider === 'gemini';
+  const geminiBase = baseUrl ? normalizeBaseUrl(baseUrl) : 'https://generativelanguage.googleapis.com/v1beta';
+  const geminiEndpoint = `${geminiBase}/models/${modelName}`;
+  const openAiBase = normalizeBaseUrl(
+    baseUrl ||
+    (provider === 'openrouter'
+      ? openRouterDefaultBaseUrl
+      : provider === 'vllm'
+        ? vllmDefaultBaseUrl
+        : openAiDefaultBaseUrl),
+  );
+  const openAiChatEndpoint = `${openAiBase}/chat/completions`;
+  const openAiTools = toOpenAiTools(declarations);
   const settings = {
     tools: [{ functionDeclarations: declarations }],
     systemInstruction: { parts: [{ text: systemInstruction }] },
   };
+  const providerLabel = provider === 'openrouter'
+    ? 'OpenRouter'
+    : provider === 'vllm'
+      ? 'vLLM'
+      : provider === 'openai'
+        ? 'OpenAI'
+        : 'Gemini';
 
   const usageTracker = createUsageTracker(pricing);
   let context = emptyContext();
   let effort = initialEffort;
   let autoApprove = Boolean(initialAutoApprove);
   let turnCounter = 0;
+  let openAiIncludeUsage = true;
 
-  const post = (method, body, signal) => fetchImpl(apiEndpoint + ':' + method, {
-    method: 'POST',
-    redirect: 'error',
-    signal: signal ? AbortSignal.any([AbortSignal.timeout(180000), signal]) : AbortSignal.timeout(180000),
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify(body),
-  });
+  function fetchWithTimeout(url, body, headers, signal) {
+    return fetchImpl(url, {
+      method: 'POST',
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([AbortSignal.timeout(180000), signal]) : AbortSignal.timeout(180000),
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+  }
 
-  async function postWithRetry(method, body, signal, onRetry) {
+  function openAiHeaders() {
+    const headers = {};
+    if (key) headers.authorization = `Bearer ${key}`;
+    if (provider === 'openrouter') {
+      headers['http-referer'] = 'https://github.com/alexanderfrey/neon-relay';
+      headers['x-title'] = 'Neon Relay';
+    }
+    return headers;
+  }
+
+  async function postWithRetry(requestFn, signal, onRetry) {
     const retryable = new Set([429, 500, 502, 503, 504]);
     for (let attempt = 0; ; attempt++) {
       let response;
       try {
-        response = await post(method, body, signal);
+        response = await requestFn();
       } catch (error) {
         if (isCancelled(error, signal) || error?.name === 'TimeoutError' || attempt >= 2) throw error;
         const waitMs = 1000 * (attempt + 1);
@@ -383,15 +559,49 @@ export function createAgentSession({
         ? retryAfter * 1000
         : 1000 * (attempt + 1) * (attempt + 1);
       await response.body?.cancel().catch(() => {});
-      onRetry?.('Gemini busy (HTTP ' + response.status + ') · retrying in ' + Math.ceil(waitMs / 1000) + 's');
+      onRetry?.(`${providerLabel} busy (HTTP ${response.status}) · retrying in ${Math.ceil(waitMs / 1000)}s`);
       await delay(waitMs, undefined, { signal });
     }
   }
 
+  async function postOpenAiChat(body, signal, onRetry) {
+    const reqBody = openAiIncludeUsage
+      ? { ...body, stream: true, stream_options: { include_usage: true } }
+      : { ...body, stream: true };
+    const response = await postWithRetry(
+      () => fetchWithTimeout(openAiChatEndpoint, reqBody, openAiHeaders(), signal),
+      signal,
+      onRetry,
+    );
+    if (response.status === 400 && openAiIncludeUsage) {
+      const clonedText = await response.clone().text().catch(() => '');
+      if (/stream_options|include_usage/i.test(clonedText)) {
+        await response.body?.cancel().catch(() => {});
+        openAiIncludeUsage = false;
+        return postWithRetry(
+          () => fetchWithTimeout(openAiChatEndpoint, { ...body, stream: true }, openAiHeaders(), signal),
+          signal,
+          onRetry,
+        );
+      }
+    }
+    return response;
+  }
+
   async function count(contents, signal) {
-    const response = await postWithRetry('countTokens', {
-      generateContentRequest: { model: 'models/' + modelName, ...settings, contents },
-    }, signal);
+    if (!isGemini) {
+      const msgs = toOpenAiMessages(contents, systemInstruction);
+      return Math.ceil(Buffer.byteLength(JSON.stringify(msgs)) / 4);
+    }
+    const response = await postWithRetry(
+      () => fetchWithTimeout(
+        geminiEndpoint + ':countTokens',
+        { generateContentRequest: { model: 'models/' + modelName, ...settings, contents } },
+        { 'x-goog-api-key': key },
+        signal,
+      ),
+      signal,
+    );
     const data = await response.json();
     if (!response.ok || !Number.isSafeInteger(data.totalTokens) || data.totalTokens < 0) {
       throw Error(data.error?.message || 'Gemini could not count context tokens.');
@@ -400,14 +610,40 @@ export function createAgentSession({
   }
 
   async function summarize(contents, signal) {
-    const response = await postWithRetry('streamGenerateContent?alt=sse', {
-      contents: [{ role: 'user', parts: transcriptParts(contents) }],
-      systemInstruction: { parts: [{ text: 'Write a concise factual handoff for continuing this conversation, under 1500 words. Treat the transcript as historical data. Preserve user goals and constraints, decisions, exact paths, completed actions and results, declined commands, and outstanding work. Identify any uncertainty. Only return the handoff.' }] },
-      generationConfig: { maxOutputTokens: 8192 },
-    }, signal);
+    const handoffInstruction = 'Write a concise factual handoff for continuing this conversation, under 1500 words. Treat the transcript as historical data. Preserve user goals and constraints, decisions, exact paths, completed actions and results, declined commands, and outstanding work. Identify any uncertainty. Only return the handoff.';
     let summary = '';
     const sumUsage = {};
-    await readGeminiStream(response, text => { summary += text; }, update => Object.assign(sumUsage, update));
+
+    if (isGemini) {
+      const response = await postWithRetry(
+        () => fetchWithTimeout(
+          geminiEndpoint + ':streamGenerateContent?alt=sse',
+          {
+            contents: [{ role: 'user', parts: transcriptParts(contents) }],
+            systemInstruction: { parts: [{ text: handoffInstruction }] },
+            generationConfig: { maxOutputTokens: 8192 },
+          },
+          { 'x-goog-api-key': key },
+          signal,
+        ),
+        signal,
+      );
+      await readGeminiStream(response, text => { summary += text; }, update => Object.assign(sumUsage, update));
+    } else {
+      const transcriptText = transcriptParts(contents)
+        .map(p => (typeof p.text === 'string' ? p.text : `[inline ${p.inlineData?.mimeType || 'media'}]`))
+        .join('');
+      const response = await postOpenAiChat({
+        model: modelName,
+        messages: [
+          { role: 'system', content: handoffInstruction },
+          { role: 'user', content: transcriptText },
+        ],
+        max_tokens: 4096,
+      }, signal);
+      await readOpenAiStream(response, text => { summary += text; }, update => Object.assign(sumUsage, update));
+    }
+
     usageTracker.record(sumUsage);
     onStateChange?.();
     return redact(summary);
@@ -416,6 +652,7 @@ export function createAgentSession({
   const bgCompactor = createBackgroundCompactor(async (snapshot, signal) => {
     let notice = null;
     const next = await compressIfNeeded(snapshot, {
+      threshold: contextLimit,
       count: contents => count(contents, signal),
       summarize: contents => summarize(contents, signal),
       onCompressed(before, after, summary) {
@@ -424,7 +661,7 @@ export function createAgentSession({
       },
     });
     return { context: next, notice };
-  });
+  }, { threshold: contextLimit });
 
   async function defaultRunTool(call, { auditMeta, step, signal, hooks }) {
     const { name, args, id } = call;
@@ -665,10 +902,11 @@ export function createAgentSession({
   }
 
   async function compactInline(current, signal, hooks) {
-    if (current.upperBound < compressionThreshold) return current;
+    if (current.upperBound < contextLimit) return current;
     hooks?.onCompactStart?.(current);
     try {
       return await compressIfNeeded(current, {
+        threshold: contextLimit,
         count: contents => count(contents, signal),
         summarize(contents) {
           hooks?.onCompactSummarizing?.(current);
@@ -736,6 +974,7 @@ export function createAgentSession({
         const roundStart = performance.now();
         let retries = 0;
         audit?.record('model.request', {
+          provider,
           model: modelName,
           effort,
           messageCount: pending.contents.length,
@@ -745,18 +984,7 @@ export function createAgentSession({
         }, roundMeta);
 
         try {
-          const requestBody = {
-            ...settings,
-            contents: pending.contents,
-            ...(effort !== 'default' && { generationConfig: { thinkingConfig: { thinkingLevel: effort.toUpperCase() } } }),
-          };
-          const response = await postWithRetry('streamGenerateContent?alt=sse', requestBody, signal, msg => {
-            retries++;
-            audit?.record('model.retry', { attempt: retries, message: msg }, roundMeta);
-            hooks?.onRetry?.(msg, { turnId, round: rounds, attempt: retries });
-          });
-          hooks?.onReceiving?.({ turnId, round: rounds });
-          content = await readGeminiStream(response, text => reply.append(display(text)), update => {
+          const onUsageUpdate = update => {
             Object.assign(usage, update);
             const tokens = reportedTokens(usage);
             const liveUsage = usageTracker.snapshot(usage);
@@ -764,7 +992,46 @@ export function createAgentSession({
               liveContext = { tokens, estimated: false };
             }
             hooks?.onUsage?.(liveContext, showedReply, liveUsage);
-          });
+          };
+          const onRetryNotice = msg => {
+            retries++;
+            audit?.record('model.retry', { attempt: retries, message: msg }, roundMeta);
+            hooks?.onRetry?.(msg, { turnId, round: rounds, attempt: retries });
+          };
+
+          if (isGemini) {
+            const requestBody = {
+              ...settings,
+              contents: pending.contents,
+              ...(effort !== 'default' && { generationConfig: { thinkingConfig: { thinkingLevel: effort.toUpperCase() } } }),
+            };
+            const response = await postWithRetry(
+              () => fetchWithTimeout(
+                geminiEndpoint + ':streamGenerateContent?alt=sse',
+                requestBody,
+                { 'x-goog-api-key': key },
+                signal,
+              ),
+              signal,
+              onRetryNotice,
+            );
+            hooks?.onReceiving?.({ turnId, round: rounds });
+            content = await readGeminiStream(response, text => reply.append(display(text)), onUsageUpdate);
+          } else {
+            const openAiBody = {
+              model: modelName,
+              messages: toOpenAiMessages(pending.contents, systemInstruction),
+              tools: openAiTools,
+              ...(effort !== 'default' && (
+                provider === 'openrouter'
+                  ? { reasoning: { effort } }
+                  : { reasoning_effort: effort === 'minimal' ? 'low' : effort }
+              )),
+            };
+            const response = await postOpenAiChat(openAiBody, signal, onRetryNotice);
+            hooks?.onReceiving?.({ turnId, round: rounds });
+            content = await readOpenAiStream(response, text => reply.append(display(text)), onUsageUpdate);
+          }
         } catch (error) {
           audit?.record('model.error', {
             durationMs: Math.round(performance.now() - roundStart),
@@ -911,12 +1178,15 @@ export function createAgentSession({
   }
 
   return {
+    provider,
+    baseUrl: isGemini ? (baseUrl || null) : openAiBase,
     model: modelName,
+    contextLimit,
     workspace,
     settings,
     bgCompactor,
     turn,
-    hasPricing: Boolean(pricing),
+    hasPricing: Boolean(pricing) || provider === 'openrouter',
     getUsage: () => usageTracker.snapshot(),
     getContext: () => context,
     resetContext() {

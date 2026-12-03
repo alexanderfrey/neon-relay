@@ -38,14 +38,14 @@ export function terminal(output) {
 
 export const ui = terminal(process.stderr);
 
-export function statusLine(context, { phase = '', model = '', effort = '', usage = null, width = 80 } = {}) {
+export function statusLine(context, { phase = '', model = '', effort = '', usage = null, contextLimit = undefined, width = 80 } = {}) {
   if (width <= 0) return '';
   const info = [model, effort ? 'effort: ' + effort : ''].filter(Boolean);
   const usageFull = formatUsageStats(usage);
   const usageCompact = formatUsageStats(usage, { compact: true });
-  const full = contextBar(context, width);
-  const compact = contextBar(context, 40);
-  const minimal = contextBar(context, 0);
+  const full = contextBar(context, width, contextLimit);
+  const compact = contextBar(context, 40, contextLimit);
+  const minimal = contextBar(context, 0, contextLimit);
   const candidates = [];
   const join = (parts, separator) => parts.filter(Boolean).join(separator);
 
@@ -100,6 +100,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   let model = options.model || '';
   let effort = options.effort || '';
   let usage = options.usage || null;
+  let contextLimit = options.contextLimit;
   let rows = 0;
   let rendered;
   let closed = false;
@@ -107,7 +108,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   function draw(force = false) {
     if (!rows) return;
     const width = Math.max(0, output.columns - 1);
-    const line = statusLine(context, { phase, model, effort, usage, width });
+    const line = statusLine(context, { phase, model, effort, usage, contextLimit, width });
     if (force || line !== rendered) {
       output.write(`\x1b7\x1b[${rows};1H\x1b[2K` + style.muted(line) + '\x1b8');
       rendered = line;
@@ -187,6 +188,7 @@ export function createStatusBar(output, initialContext, options = {}) {
       if (nextMeta.model !== undefined) model = nextMeta.model;
       if (nextMeta.effort !== undefined) effort = nextMeta.effort;
       if (nextMeta.usage !== undefined) usage = nextMeta.usage;
+      if (nextMeta.contextLimit !== undefined) contextLimit = nextMeta.contextLimit;
       draw();
     },
   };
@@ -352,9 +354,12 @@ function compactPath(fullPath, maxWidth) {
   return path;
 }
 
-export function welcome(model, workspace, autoApprove = false, effort = '', auditPath = '', telegramInfo = '') {
+export function welcome(model, workspace, autoApprove = false, effort = '', auditPath = '', telegramInfo = '', backendInfo = '') {
   const width = Math.max(1, (process.stderr.columns || 80) - 3);
   const path = compactPath(workspace, width);
+  const backendLine = backendInfo
+    ? '\n  ' + ui.muted('backend · ' + backendInfo)
+    : '';
   const telegramLine = telegramInfo
     ? '\n  ' + ui.muted('telegram · ' + telegramInfo)
     : '';
@@ -363,7 +368,7 @@ export function welcome(model, workspace, autoApprove = false, effort = '', audi
     : '';
   return '\n' + ui.accent('◆ Neon') + '  ' + ui.muted(model + (effort ? ' · effort: ' + effort : '')) +
     (autoApprove ? '  ' + ui.attention('auto-approve') : '') +
-    '\n  ' + path + telegramLine + auditLine + '\n  ' + ui.muted('Enter to send (prompt stays active) · Ctrl-C to cancel · /help for commands');
+    '\n  ' + path + backendLine + telegramLine + auditLine + '\n  ' + ui.muted('Enter to send (prompt stays active) · Ctrl-C to cancel · /help for commands');
 }
 
 export function helpText(output) {
@@ -381,8 +386,8 @@ export function helpText(output) {
     ['/exit', 'End the session'],
     ['/help', 'Show commands'],
   ];
-  return style.accent('Neon') + '\n  neon.mjs [--workspace DIR] [--effort LEVEL] [--confirm] [--audit PATH|--no-audit] ["prompt"]\n' +
-    '  neon.mjs --telegram [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
+  return style.accent('Neon') + '\n  neon.mjs [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--confirm] ["prompt"]\n' +
+    '  neon.mjs --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
     '  neon.mjs --export-audit PATH [--export-format trajectories|shell] [--export-out FILE]\n\n' +
     'Type or paste a message, then press Enter. The prompt stays active while instructions run; follow-ups queue in order.\n' +
     commands.map(([key, description]) => output.columns && output.columns < 52

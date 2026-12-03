@@ -1,0 +1,324 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createAgentSession, declarations, resolveBackendConfig } from './agent.mjs';
+import { createAuditLogger, parseAuditJsonl } from './audit.mjs';
+import {
+  discoverOpenAiModel,
+  normalizeOpenAiUsage,
+  readOpenAiStream,
+  toOpenAiMessages,
+  toOpenAiTools,
+} from './openai-stream.mjs';
+
+function makeOpenAiSse(chunks) {
+  const body = chunks.map(c => `data: ${typeof c === 'string' ? c : JSON.stringify(c)}\n\n`).join('');
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+test('toOpenAiTools normalizes Gemini uppercase schema types to lowercase JSON Schema', () => {
+  const tools = toOpenAiTools(declarations);
+  const askUser = tools.find(t => t.function.name === 'ask_user');
+  assert.ok(askUser);
+  assert.equal(askUser.type, 'function');
+  assert.equal(askUser.function.parameters.type, 'object');
+  assert.equal(askUser.function.parameters.properties.question.type, 'string');
+  assert.equal(askUser.function.parameters.properties.options.type, 'array');
+  assert.equal(askUser.function.parameters.properties.options.items.type, 'string');
+});
+
+test('toOpenAiMessages converts system, multimodal user, assistant tool_calls, and tool responses cleanly', () => {
+  const contents = [
+    {
+      role: 'user',
+      parts: [
+        { text: 'Check this screenshot and audio' },
+        { inlineData: { mimeType: 'image/png', data: 'QUJD' } },
+        { inlineData: { mimeType: 'audio/ogg', data: 'T0dH' } },
+        { inlineData: { mimeType: 'application/pdf', data: 'UERG' } },
+      ],
+    },
+    {
+      role: 'model',
+      parts: [
+        { thought: true, text: 'Internal thought should not be replayed' },
+        { functionCall: { id: 'call_42', name: 'read_file', args: { path: 'README.md' } } },
+      ],
+    },
+    {
+      role: 'user',
+      parts: [
+        { functionResponse: { id: 'call_42', name: 'read_file', response: { text: '# Hi' } } },
+      ],
+    },
+  ];
+
+  const messages = toOpenAiMessages(contents, 'Be concise.');
+  assert.equal(messages[0].role, 'system');
+  assert.equal(messages[0].content, 'Be concise.');
+
+  assert.equal(messages[1].role, 'user');
+  assert.equal(messages[1].content[0].type, 'text');
+  assert.equal(messages[1].content[1].type, 'image_url');
+  assert.equal(messages[1].content[1].image_url.url, 'data:image/png;base64,QUJD');
+  assert.equal(messages[1].content[2].type, 'input_audio');
+  assert.equal(messages[1].content[2].input_audio.format, 'ogg');
+  assert.equal(messages[1].content[3].type, 'file');
+  assert.equal(messages[1].content[3].file.filename, 'attachment.pdf');
+
+  assert.equal(messages[2].role, 'assistant');
+  assert.equal(messages[2].content, null);
+  assert.equal(messages[2].tool_calls[0].id, 'call_42');
+  assert.equal(messages[2].tool_calls[0].function.name, 'read_file');
+  assert.equal(messages[2].tool_calls[0].function.arguments, '{"path":"README.md"}');
+
+  assert.equal(messages[3].role, 'tool');
+  assert.equal(messages[3].tool_call_id, 'call_42');
+  assert.equal(messages[3].content, '{"text":"# Hi"}');
+});
+
+test('readOpenAiStream parses streamed text, reasoning traces, incremental tool_calls, and OpenRouter cost/usage', async () => {
+  const streamedText = [];
+  const usages = [];
+  const res = makeOpenAiSse([
+    { choices: [{ delta: { reasoning_content: 'Thinking about files. ' } }] },
+    { choices: [{ delta: { reasoning: 'Will read package.json.' } }] },
+    { choices: [{ delta: { content: 'Checking ' } }] },
+    { choices: [{ delta: { content: 'now.' } }] },
+    {
+      choices: [{
+        delta: {
+          tool_calls: [
+            { index: 0, id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":' } },
+          ],
+        },
+      }],
+    },
+    {
+      choices: [{
+        delta: {
+          tool_calls: [
+            { index: 0, function: { arguments: '"package.json"}' } },
+          ],
+        },
+        finish_reason: 'tool_calls',
+      }],
+    },
+    {
+      choices: [],
+      usage: {
+        prompt_tokens: 1200,
+        completion_tokens: 300,
+        total_tokens: 1500,
+        prompt_tokens_details: { cached_tokens: 400 },
+        completion_tokens_details: { reasoning_tokens: 100 },
+        cost: 0.0042,
+      },
+    },
+    '[DONE]',
+  ]);
+
+  const content = await readOpenAiStream(res, t => streamedText.push(t), u => usages.push(u));
+  assert.equal(streamedText.join(''), 'Checking now.');
+  assert.deepEqual(content.parts, [
+    { thought: true, text: 'Thinking about files. Will read package.json.' },
+    { text: 'Checking now.' },
+    { functionCall: { id: 'call_1', name: 'read_file', args: { path: 'package.json' } } },
+  ]);
+
+  // completion_tokens (300) minus reasoning_tokens (100) = 200 visible + 100 thoughts = 300 total output (no double count)
+  assert.deepEqual(usages[0], {
+    promptTokenCount: 1200,
+    candidatesTokenCount: 200,
+    thoughtsTokenCount: 100,
+    cachedContentTokenCount: 400,
+    totalTokenCount: 1500,
+    costUsd: 0.0042,
+  });
+
+  // Non-streaming JSON fallback
+  const jsonRes = new Response(JSON.stringify({
+    choices: [{ message: { content: 'Plain JSON reply' } }],
+    usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+  const jsonOut = await readOpenAiStream(jsonRes, () => {}, () => {});
+  assert.deepEqual(jsonOut.parts, [{ text: 'Plain JSON reply' }]);
+});
+
+test('normalizeOpenAiUsage returns null for empty input', () => {
+  assert.equal(normalizeOpenAiUsage(null), null);
+  assert.equal(normalizeOpenAiUsage({}), null);
+});
+
+test('resolveBackendConfig resolves Gemini, OpenRouter, and vLLM with /v1/models auto-discovery', async () => {
+  // 1. Default Gemini
+  const gem = await resolveBackendConfig({
+    env: { GEMINI_API_KEY: 'gem_key' },
+  });
+  assert.equal(gem.provider, 'gemini');
+  assert.equal(gem.model, 'gemini-4-neon');
+  assert.equal(gem.contextLimit, 400_000);
+
+  // 2. Auto-inferred OpenRouter from OPENROUTER_API_KEY + org/model
+  const orAuto = await resolveBackendConfig({
+    modelFlag: 'anthropic/claude-sonnet-4',
+    env: { OPENROUTER_API_KEY: 'sk-or-v1-testkey12345678901234567890' },
+  });
+  assert.equal(orAuto.provider, 'openrouter');
+  assert.equal(orAuto.baseUrl, 'https://openrouter.ai/api/v1');
+  assert.equal(orAuto.model, 'anthropic/claude-sonnet-4');
+  assert.equal(orAuto.contextLimit, 128_000);
+
+  // 3. vLLM auto-discovers served model ID and max_model_len without requiring an API key
+  const vllm = await resolveBackendConfig({
+    providerFlag: 'vllm',
+    baseUrlFlag: 'http://gpu.local:8000/v1/',
+    env: {},
+    fetchImpl: async url => {
+      assert.equal(url, 'http://gpu.local:8000/v1/models');
+      return new Response(JSON.stringify({
+        data: [{ id: 'Qwen/Qwen3-Coder-30B', max_model_len: 65536 }],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  assert.equal(vllm.provider, 'vllm');
+  assert.equal(vllm.baseUrl, 'http://gpu.local:8000/v1');
+  assert.equal(vllm.model, 'Qwen/Qwen3-Coder-30B');
+  assert.equal(vllm.apiKey, '');
+  assert.equal(vllm.contextLimit, 65536);
+
+  // 4. discoverOpenAiModel throws clearly on empty list
+  await assert.rejects(
+    discoverOpenAiModel('http://localhost:8000/v1', {
+      fetchImpl: async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
+    }),
+    /No models returned/,
+  );
+});
+
+test('createAgentSession runs multi-round tool calls on OpenRouter with exact server-reported USD cost', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-or-session-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'hello.txt'), 'world-from-file\n');
+
+  const seenCalls = [];
+  let round = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    key: 'sk-or-v1-secretkey12345678901234567890',
+    initialEffort: 'high',
+    fetchImpl: async (url, opts) => {
+      round++;
+      seenCalls.push({ url, headers: opts.headers, body: JSON.parse(opts.body) });
+      if (round === 1) {
+        return makeOpenAiSse([
+          {
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'call_read_1',
+                  type: 'function',
+                  function: { name: 'read_file', arguments: '{"path":"hello.txt"}' },
+                }],
+              },
+              finish_reason: 'tool_calls',
+            }],
+            usage: { prompt_tokens: 500, completion_tokens: 50, total_tokens: 550, cost: 0.002 },
+          },
+          '[DONE]',
+        ]);
+      }
+      return makeOpenAiSse([
+        { choices: [{ delta: { content: 'The file contains world-from-file.' }, finish_reason: 'stop' }] },
+        {
+          choices: [],
+          usage: { prompt_tokens: 600, completion_tokens: 40, total_tokens: 640, cost: 0.003 },
+        },
+        '[DONE]',
+      ]);
+    },
+  });
+
+  const result = await session.turn([{ text: 'Read hello.txt' }]);
+  assert.equal(result.rounds, 2);
+  assert.equal(result.toolCalls, 1);
+  assert.equal(result.replyText, 'The file contains world-from-file.');
+
+  // Verify OpenRouter headers, reasoning effort, and tool result replay
+  assert.equal(seenCalls[0].url, 'https://openrouter.ai/api/v1/chat/completions');
+  assert.equal(seenCalls[0].headers['x-title'], 'Neon Relay');
+  assert.equal(seenCalls[0].headers.authorization, 'Bearer sk-or-v1-secretkey12345678901234567890');
+  assert.deepEqual(seenCalls[0].body.reasoning, { effort: 'high' });
+  const toolMsg = seenCalls[1].body.messages.find(m => m.role === 'tool');
+  assert.equal(toolMsg.tool_call_id, 'call_read_1');
+  assert.match(toolMsg.content, /world-from-file/);
+
+  // Exact USD cost accumulated from OpenRouter without needing manual pricing env vars
+  const usage = session.getUsage();
+  assert.equal(usage.requests, 2);
+  assert.equal(usage.inputTokens, 1100);
+  assert.equal(usage.outputTokens, 90);
+  assert.ok(Math.abs(usage.costUsd - 0.005) < 1e-9);
+});
+
+test('createAgentSession works with unauthenticated local vLLM, handles stream_options fallback, and audits reasoning', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-vllm-session-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const auditPath = join(dir, 'audit.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'vllm-sess-1' });
+
+  let attempts = 0;
+  const seenHeaders = [];
+  const seenBodies = [];
+  const session = createAgentSession({
+    workspace: dir,
+    provider: 'vllm',
+    modelName: 'Qwen/Qwen3-Coder',
+    baseUrl: 'http://localhost:8000/v1',
+    key: '',
+    contextLimit: 32768,
+    audit,
+    fetchImpl: async (_url, opts) => {
+      attempts++;
+      seenHeaders.push(opts.headers);
+      const body = JSON.parse(opts.body);
+      seenBodies.push(body);
+      // Simulate an older vLLM server rejecting stream_options on first attempt
+      if (attempts === 1 && body.stream_options) {
+        return new Response(JSON.stringify({ error: { message: 'Unknown field: stream_options' } }), { status: 400 });
+      }
+      return makeOpenAiSse([
+        { choices: [{ delta: { reasoning_content: 'Inspecting prompt.' } }] },
+        { choices: [{ delta: { content: 'Hello from local vLLM!' }, finish_reason: 'stop' }] },
+        '[DONE]',
+      ]);
+    },
+  });
+
+  const streamed = [];
+  const result = await session.turn([{ text: 'Say hi' }], undefined, {}, {
+    onStreamText: chunk => streamed.push(chunk),
+  });
+  assert.equal(attempts, 2);
+  assert.equal(seenHeaders[0].authorization, undefined);
+  assert.equal(seenBodies[1].stream_options, undefined);
+  assert.equal(result.replyText, 'Hello from local vLLM!');
+  assert.equal(streamed.join(''), 'Hello from local vLLM!\n');
+  assert.equal(session.contextLimit, 32768);
+
+  await audit.close({ exitReason: 'normal' });
+  const events = parseAuditJsonl(await readFile(auditPath, 'utf8'));
+  const modelResp = events.find(e => e.type === 'model.response');
+  assert.equal(modelResp.data.thoughts, 'Inspecting prompt.');
+  assert.equal(modelResp.data.text, 'Hello from local vLLM!');
+});

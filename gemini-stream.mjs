@@ -52,6 +52,7 @@ export function streamedReply(key, write) {
   }
   return {
     append(text) {
+      if (!key) { emit(text); return; }
       const safe = (pending + text).replaceAll(key, '[redacted]');
       let held = Math.min(key.length - 1, safe.length);
       while (held && !safe.endsWith(key.slice(0, held))) held--;

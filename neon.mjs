@@ -18,12 +18,11 @@ import {
   formatUsageDetail,
   getConfigValue,
   isCancelled,
-  loadApiKey,
-  model,
   normalizeQuestionArgs,
   parseEffort,
   parseUsagePricing,
   readLocalEnv,
+  resolveBackendConfig,
   truncateLabel,
 } from './agent.mjs';
 import { captureEnvironment, createAuditLogger, defaultExportPath, exportAuditFile, resolveAuditTarget, truncateAuditStream } from './audit.mjs';
@@ -35,6 +34,11 @@ import { listDirectory, readWorkspaceFile, searchFiles } from './tools.mjs';
 const { values, positionals } = parseArgs({
   options: {
     workspace: { type: 'string', short: 'C' },
+    provider: { type: 'string' },
+    model: { type: 'string', short: 'm' },
+    'base-url': { type: 'string' },
+    'api-key': { type: 'string' },
+    'context-limit': { type: 'string' },
     effort: { type: 'string' },
     yes: { type: 'boolean', short: 'y' },
     confirm: { type: 'boolean' },
@@ -54,10 +58,10 @@ const { values, positionals } = parseArgs({
 if (values.help) { console.log(helpText(process.stdout)); process.exit(0); }
 
 function compactPhaseLabel(label) {
-  if (label.startsWith('Waiting for Gemini')) return 'Waiting';
+  if (label.startsWith('Waiting for ')) return 'Waiting';
   const toolRound = label.match(/^Awaiting reply to tool results · round (\d+)/);
   if (toolRound) return 'Round ' + toolRound[1];
-  const recvRound = label.match(/^Receiving Gemini response · round (\d+)/);
+  const recvRound = label.match(/^Receiving .* response · round (\d+)/);
   if (recvRound) return Number(recvRound[1]) > 1 ? 'Receiving · r' + recvRound[1] : 'Receiving';
   if (label.startsWith('Running approved command')) return 'Running shell';
   if (label.startsWith('Checking context')) return 'Checking context';
@@ -587,13 +591,32 @@ async function main() {
   }
 
   const localEnv = await readLocalEnv(import.meta.url);
-  const [workspace, key] = await Promise.all([
+  const [workspace, backend] = await Promise.all([
     realpath(values.workspace || '.').then(async dir => {
       if (!(await stat(dir)).isDirectory()) throw Error('Workspace must be a directory.');
       return dir;
     }),
-    loadApiKey(process.env, localEnv),
+    resolveBackendConfig({
+      providerFlag: values.provider,
+      modelFlag: values.model,
+      baseUrlFlag: values['base-url'],
+      apiKeyFlag: values['api-key'],
+      contextLimitFlag: values['context-limit'],
+      env: process.env,
+      localEnv,
+    }),
   ]);
+  const { provider, model: activeModel, baseUrl, apiKey: key, contextLimit } = backend;
+  const providerLabel = provider === 'openrouter'
+    ? 'OpenRouter'
+    : provider === 'vllm'
+      ? 'vLLM'
+      : provider === 'openai'
+        ? 'OpenAI'
+        : 'Gemini';
+  const backendInfo = provider !== 'gemini'
+    ? `${provider}${baseUrl ? ` (${baseUrl})` : ''} · ctx ${Math.round(contextLimit / 1000)}k`
+    : (baseUrl ? baseUrl : '');
   const envEffort = getConfigValue(['NEON_EFFORT'], process.env, localEnv);
   const initialEffort = values.effort !== undefined
     ? parseEffort(values.effort)
@@ -637,7 +660,10 @@ async function main() {
     });
     const environment = audit.enabled ? await captureEnvironment(workspace) : null;
     audit.record('session.start', {
-      model,
+      provider,
+      baseUrl,
+      model: activeModel,
+      contextLimit,
       effort: initialEffort,
       autoApprove: initialAutoApprove,
       interactive: false,
@@ -650,6 +676,10 @@ async function main() {
     const session = createAgentSession({
       workspace,
       key,
+      provider,
+      baseUrl,
+      modelName: activeModel,
+      contextLimit,
       redact,
       audit,
       initialEffort,
@@ -684,6 +714,7 @@ async function main() {
     process.on('SIGINT', onStop);
     process.on('SIGTERM', onStop);
     try {
+      if (backendInfo) console.error(`  backend · ${display(activeModel)} · ${display(backendInfo)}`);
       await runTelegramPolling({
         api,
         relay,
@@ -798,6 +829,10 @@ async function main() {
   session = createAgentSession({
     workspace,
     key,
+    provider,
+    baseUrl,
+    modelName: activeModel,
+    contextLimit,
     redact,
     audit,
     initialEffort,
@@ -823,9 +858,10 @@ async function main() {
 
   footer = interactiveChat
     ? createStatusBar(process.stderr, statusContext, {
-        model,
+        model: activeModel,
         effort: session.getEffort(),
         usage: statusUsage,
+        contextLimit,
         handleSigint: false,
         onClose: () => rl?.close(),
         onSuspend: () => rl?.suspendPaste?.(),
@@ -850,7 +886,10 @@ async function main() {
   let exitReason = 'normal';
   const environment = audit.enabled ? await captureEnvironment(workspace) : null;
   audit.record('session.start', {
-    model,
+    provider,
+    baseUrl,
+    model: activeModel,
+    contextLimit,
     effort: session.getEffort(),
     autoApprove: session.getAutoApprove(),
     interactive: chat,
@@ -1026,14 +1065,14 @@ async function main() {
             mdRenderer = null;
             latestStreamContext = pending;
             refreshFooter(pending, 'Waiting');
-            const stage = round > 1 ? 'Awaiting reply to tool results · round ' + round : 'Waiting for Gemini to respond';
+            const stage = round > 1 ? 'Awaiting reply to tool results · round ' + round : `Waiting for ${providerLabel} to respond`;
             roundProgress = beginProgress(stage, pending);
           },
           onRetry(msg) {
             roundProgress?.update(msg);
           },
           onReceiving({ round }) {
-            roundProgress?.update('Receiving Gemini response · round ' + round);
+            roundProgress?.update(`Receiving ${providerLabel} response · round ` + round);
           },
           onUsage(liveContext, showedReply, liveUsage) {
             statusContext = liveContext;
@@ -1259,7 +1298,7 @@ async function main() {
       await runLocalTurn([{ text: prompt }], undefined, { inputSource, label: truncateLabel(prompt, 120) });
       return;
     }
-    log(welcome(model, display(workspace), session.getAutoApprove(), session.getEffort(), audit.enabled ? display(audit.filePath) : '', telegramBanner));
+    log(welcome(activeModel, display(workspace), session.getAutoApprove(), session.getEffort(), audit.enabled ? display(audit.filePath) : '', telegramBanner, backendInfo));
     if (process.stderr.isTTY && footer?.pinned) log('');
 
     if (telegramEnabled && telegramRelay) {
@@ -1293,9 +1332,10 @@ async function main() {
       if (process.stderr.isTTY && !footer?.pinned) {
         const phase = formatPhase(turnQueue.snapshot().busy ? currentPhase : idlePhase());
         log('\n' + ui.muted(statusLine(session.getContext(), {
-          model,
+          model: activeModel,
           effort: session.getEffort(),
           usage: session.getUsage(),
+          contextLimit,
           phase,
           width: process.stderr.columns || 80,
         })));
@@ -1363,10 +1403,11 @@ async function main() {
         const q = turnQueue.snapshot();
         const ctx = session.getContext();
         const s = audit.stats();
-        log('  ' + ui.accent('Session') + '  ' + ui.muted(`${model} · effort: ${session.getEffort()} · auto-approve: ${session.getAutoApprove() ? 'on' : 'off'}`));
+        log('  ' + ui.accent('Session') + '  ' + ui.muted(`${activeModel}${provider !== 'gemini' ? ` (${provider})` : ''} · effort: ${session.getEffort()} · auto-approve: ${session.getAutoApprove() ? 'on' : 'off'}`));
+        if (baseUrl) log('  ' + ui.muted(`Backend: ${display(baseUrl)}`));
         log('  ' + ui.muted(`Workspace: ${display(workspace)}`));
         if (telegramEnabled) log('  ' + ui.muted(`Telegram: ${telegramBanner}`));
-        log('  ' + ui.muted(`Context: ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / 400,000 tokens`));
+        log('  ' + ui.muted(`Context: ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / ${contextLimit.toLocaleString('en-US')} tokens`));
         log('  ' + ui.muted(`Usage: ${formatUsageDetail(session.getUsage())}` + (session.hasPricing ? '' : '  (set NEON_INPUT_COST_PER_M / NEON_OUTPUT_COST_PER_M for USD cost)')));
         log('  ' + ui.muted(q.active
           ? `Queue: running #${q.active.id} (${truncateLabel(display(q.active.label), 50)}) · ${q.pendingCount} queued`

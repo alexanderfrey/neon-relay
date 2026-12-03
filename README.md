@@ -1,24 +1,48 @@
-# Neon Relay
+<div align="center">
+
+# ◆ Neon Relay
+
+### Control your coding agent from your terminal *and* your phone — on Gemini, OpenRouter, or your own vLLM GPUs.
 
 [![Node.js 22+](https://img.shields.io/badge/node-%3E%3D22-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Chalk Colors](https://img.shields.io/badge/terminal-Chalk%20Truecolor-0ea5e9)](#architecture)
+[![Backends](https://img.shields.io/badge/backends-Gemini%20%C2%B7%20OpenRouter%20%C2%B7%20vLLM-8b5cf6)](#attach-any-backend-gemini-openrouter-vllm)
 [![Telegram Remote](https://img.shields.io/badge/remote-Telegram%20Bot-26A5E4?logo=telegram&logoColor=white)](#remote-control-via-telegram-iphone--mobile)
+[![Truecolor Markdown](https://img.shields.io/badge/terminal-Chalk%20Truecolor-0ea5e9)](#why-neon-relay)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A lightweight terminal coding agent for Gemini 4 Neon—controllable locally in your terminal or remotely from your phone via Telegram, with rich Chalk terminal Markdown rendering, full step-by-step audit protocoling, and ready-to-train Linux/shell dataset export.**
+[Features](#why-neon-relay) · [Quick Start](#quick-start) · [Backends](#attach-any-backend-gemini-openrouter-vllm) · [Telegram Mobile](#remote-control-via-telegram-iphone--mobile) · [Audit & Training Export](#audit-protocol--training-data-export) · [CLI Reference](#cli-options--environment-variables)
 
-Neon Relay runs straight from Node.js 22+ with no build step and just one tiny dependency (`chalk`) for rich Truecolor/256-color terminal rendering. Start it on your laptop or on a remote Linux server, control it from your iPhone via Telegram with **no public IP or open firewall ports**, and automatically capture secret-redacted JSONL trajectories of every reasoning trace, tool call, shell command, approval decision, and exit code for training command-line agents.
+</div>
 
 ---
 
-## Highlights
+## Why Neon Relay?
 
-- **Remote control from your phone via Telegram** — Start `neon-relay --telegram` on any remote Linux/macOS box and control it from Telegram on iPhone/Android (text + voice notes, live step updates, inline question & shell-approval buttons, optional 👍/👎 training tags) using outbound long-polling—no open ports, no webhooks, no ngrok.
-- **Rich terminal Markdown & Truecolor styling** — Powered by `chalk` with automatic 24-bit/256-color/16-color detection, streaming Markdown headings/tables/lists/links, and syntax-colored code blocks & diffs (automatically raw Markdown when piped or with `NO_COLOR=1`).
-- **Step-by-step audit protocol (`neon.audit.v1`)** — Every local and Telegram session is automatically logged to append-only JSONL (`~/.neon/audit/`) with monotonic sequence numbers, latencies, token usage, reasoning traces, shell outputs, and Git/OS environment snapshots.
-- **Offline training dataset export** — Convert any audit file or directory into SFT/RL/RLHF datasets in two built-in formats (`trajectories` and `shell`) with zero API calls required.
-- **Dual-control terminal + Telegram & live usage stats** — Starting `--telegram` in an interactive terminal keeps the local `you ›` prompt active alongside Telegram on the same shared session and FIFO queue (and falls back cleanly to headless relay mode under `systemd`/non-TTY). The pinned status bar displays live cumulative token usage (`↑in ↓out`) plus optional USD cost estimates.
-- **Smart tool execution & 400k compaction** — Parallel read-only tool batching (`list_directory`, `read_file`, `search_files`), sequential `shell` execution with optional approval (`--confirm`), and automatic inline/background history summarization at 400,000 tokens.
+Neon Relay is a fast, lightweight Node.js 22+ coding agent with **no build step** and just **one dependency** (`chalk`). Start it locally or on a remote GPU/Linux box, control the **same live session** from both your terminal and Telegram on your phone (with **no public IP or open firewall ports**), switch freely between **Gemini**, **OpenRouter**, and **vLLM**, and automatically record secret-redacted JSONL trajectories ready for SFT/RL training.
+
+| | Feature | What You Get |
+| :-: | --- | --- |
+| 📱 | **Dual-Control Terminal + Telegram** | Run `--telegram` in a terminal to type locally at `you ›` **and** control the exact same conversation & FIFO queue from your phone. Runs headless automatically under `systemd` / non-TTY. |
+| 🔌 | **Any Model Backend** | Works out of the box with **Gemini** (`gemini-4-neon`), **OpenRouter** (hundreds of models with automatic live USD cost), **vLLM** (auto-discovers model & `max_model_len`, no key needed), or any OpenAI-compatible API. |
+| 💬 | **Native Mobile Controls** | Send text, iPhone voice notes, screenshots, PDFs, or log files. Answer Neon’s `ask_user` questions and `--confirm` shell approvals with tappable inline buttons, cancel live tasks with one tap, and read formatted code blocks + collapsible task logs. |
+| 🎨 | **Truecolor Terminal UX** | Chalk-powered streaming Markdown with syntax-highlighted code blocks & diffs, aligned tables, non-blocking live prompt, collapsible shell commands (`/expand`), and a pinned status bar showing **context size + token usage + USD cost**. |
+| 🧾 | **Audit Log & Dataset Export** | Every session is automatically logged to `~/.neon/audit/` (`neon.audit.v1`) with reasoning traces, tool calls, shell outputs, exit codes, Git/OS snapshots, and 👍/👎 labels—exportable offline to `trajectories` or `shell` JSONL datasets. |
+| ⚡ | **Built for Real Coding Work** | Unlimited tool rounds, parallel read-only tool batching (`list_directory`, `read_file`, `search_files`), automatic context compaction, and strict secret redaction across output, tool results, and logs. |
+
+```text
+◆ Neon  anthropic/claude-sonnet-4 · effort: default  auto-approve
+  ~/Projects/my-app
+  backend · openrouter (https://openrouter.ai/api/v1) · ctx 128k
+  telegram · @my_neon_bot (allowed: 123456789)
+  audit · ~/.neon/audit/2026-04-12_18-30-00Z_a1b2c3d4.jsonl
+
+▸ Background task #1 started · [tg] Run the test suite and fix the failing parser test
+[telegram] Task #1 completed (3 rounds · 2 shell · 6.4s · ctx 14,200/128k (11%) · ↑24.8k ↓3.1k · $0.084)
+
+you › Now add a regression test for empty input and commit
+────────────────────────────────────────────────────────────────────────────────────────────────────
+anthropic/claude-sonnet-4 · ctx 14,200 / 128k · ↑24.8k ↓3.1k · $0.084 · Ready · auto · tg
+```
 
 ---
 
@@ -27,9 +51,9 @@ Neon Relay runs straight from Node.js 22+ with no build step and just one tiny d
 ### Requirements
 
 - **Node.js 22+**
-- A Gemini API key (`GEMINI_API_KEY` or `GOOGLE_API_KEY`)
+- Credentials for your chosen backend: **Gemini** (`GEMINI_API_KEY`), **OpenRouter** (`OPENROUTER_API_KEY`), or a local/remote **vLLM** server (no key required)
 - *(Optional)* A Telegram bot token from `@BotFather` for [remote mobile control](#remote-control-via-telegram-iphone--mobile)
-- *(Optional)* `ffmpeg` on your `PATH` for local `/voice` recording on macOS *(not needed for Telegram voice notes)*
+- *(Optional)* `ffmpeg` on `PATH` for local macOS `/voice` recording *(not needed for Telegram voice notes)*
 
 ### Install
 
@@ -39,90 +63,104 @@ cd neon-relay
 npm install
 cp .env.example .env
 chmod 600 .env
-# Add your GEMINI_API_KEY to .env (or export GEMINI_API_KEY=...)
+# Add your GEMINI_API_KEY or OPENROUTER_API_KEY to .env
 ```
 
-*(Optional)* Link it globally as `neon-relay`:
+*(Optional)* Link globally as `neon-relay`:
 
 ```sh
 npm link
 ```
 
-### Run Locally in Your Terminal
+### Run
 
 ```sh
-cd ~/Projects/my-project
-neon-relay
-# or without npm link: ~/Projects/neon-relay/neon.mjs
-```
+# 1. Interactive terminal session (default: Gemini)
+neon-relay -C ~/Projects/my-project
 
-Single-shot or piped usage (progress logs go to `stderr`, streamed reply goes to `stdout`):
+# 2. Hybrid terminal + Telegram session (control from desk AND phone!)
+neon-relay --telegram -C ~/Projects/my-project
 
-```sh
-neon-relay -C ~/Projects/my-project "Inspect the repository and explain how tests are structured."
+# 3. Single-shot or piped CLI (raw Markdown when piped/redirected)
+neon-relay -C ~/Projects/my-project "Inspect the repo and explain how tests are structured."
 git diff | neon-relay --confirm "Review this diff for potential bugs."
 ```
 
 ---
 
+## Attach Any Backend (Gemini, OpenRouter, vLLM)
+
+Switch models or providers per command without changing code—all features (tools, streaming Markdown, Telegram remote, audit logs, compaction) work identically across backends.
+
+```sh
+# Gemini (default: gemini-4-neon, 400k context)
+neon-relay -C ~/Projects/my-project
+neon-relay -m gemini-2.5-pro -C ~/Projects/my-project
+
+# OpenRouter (automatic live USD cost tracking from OpenRouter usage metadata)
+OPENROUTER_API_KEY=sk-or-v1-... neon-relay --provider openrouter -m anthropic/claude-sonnet-4
+neon-relay --provider openrouter -m qwen/qwen3-coder --telegram -C ~/Projects/my-project
+
+# Local or remote vLLM (auto-discovers served model & max_model_len if -m is omitted; no API key required)
+neon-relay --provider vllm -C ~/Projects/my-project
+neon-relay --provider vllm --base-url http://gpu-box:8000/v1 -m Qwen/Qwen3-32B --telegram
+
+# Any other OpenAI-compatible server (Ollama, LiteLLM, LM Studio, OpenAI)
+neon-relay --provider openai --base-url http://localhost:11434/v1 -m qwen2.5-coder:32b
+```
+
+**Smart auto-detection:**
+- Passing `--base-url http://my-gpu:8000/v1` (or setting `VLLM_BASE_URL`) automatically selects `vllm` (or `openrouter` if the URL contains `openrouter.ai`).
+- Setting `OPENROUTER_API_KEY` with an `org/model` name (e.g. `-m anthropic/claude-sonnet-4`) automatically selects `openrouter`.
+- On **OpenRouter**, exact per-request USD cost is read straight from the API response. On **Gemini** or **vLLM**, you can optionally set `NEON_INPUT_COST_PER_M` and `NEON_OUTPUT_COST_PER_M` to display estimated USD costs in the status bar and `/status`.
+
+---
+
 ## Remote Control via Telegram (iPhone / Mobile)
 
-Run `neon-relay` on a remote Linux server (or your workstation at home) and control it directly from Telegram on your phone. Because Neon Relay uses **outbound HTTPS long-polling**, your machine does **not** need a public IP, domain, SSL cert, or open firewall ports.
+Run `neon-relay --telegram` on your laptop or a remote Linux/GPU server and control it straight from Telegram on your phone. Because it uses **outbound HTTPS long-polling**, you need **no public IP, no domain, no webhooks, and no open firewall ports**.
 
-### Step 1: Create a Telegram bot & copy the token (~1 minute)
+### Mobile Experience Highlights
 
-1. Open Telegram and message **`@BotFather`**.
-2. Send `/newbot`, choose a display name and username (e.g. `my_neon_bot`).
-3. `@BotFather` replies with your **HTTP API token** (looks like `1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`). Tap to copy it.
-   - *(Need to find it again later? Send `/mybots` to `@BotFather` → pick your bot → **API Token**.)*
+- **Text, voice notes, screenshots & files** — Type instructions, hold the mic icon for native voice notes (`audio/ogg`, no `ffmpeg` needed), send UI bug screenshots/photos, or upload PDFs and UTF-8 code/log files.
+- **Mobile-optimized HTML formatting** — Code blocks render in `<pre><code>` with Telegram’s built-in **Copy** button; narrow tables render in aligned monospace and wide tables automatically become scannable mobile cards; noisy web link previews are disabled.
+- **Collapsible live progress cards & one-tap cancel** — Watch tool steps live with a **⛔ Cancel** button; once finished, tool steps collapse automatically into a native expandable card (`<blockquote expandable>`).
+- **Interactive questions & shell approval buttons** — When Neon needs a decision (`ask_user`), tap an inline button (or reply with custom text). Start with `--confirm` (or `/auto off`) to approve shell commands with **✅ Run / ⚡ Always / ❌ Decline** buttons above a syntax-formatted command block.
+- **Native `/` command menu & button pickers** — Commands auto-register in Telegram’s `/` menu on startup; `/effort` and `/auto` open clickable button pickers.
+- **Shared terminal + phone session** — When launched in an interactive terminal, both your local `you ›` prompt and Telegram share the same session, memory, settings, and FIFO queue.
 
-### Step 2: Add your keys to `.env` on the remote machine
+### Setup in 3 Steps
 
-```sh
-cat <<'EOF' > ~/neon-relay/.env
-GEMINI_API_KEY=your_gemini_api_key
-TELEGRAM_BOT_TOKEN=1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-EOF
-chmod 600 ~/neon-relay/.env
-```
+1. **Create a bot:** Message **`@BotFather`** on Telegram → `/newbot` → copy the HTTP API token.
+2. **Add keys to `.env`:**
+   ```sh
+   cat <<'EOF' > ~/neon-relay/.env
+   GEMINI_API_KEY=your_gemini_api_key
+   TELEGRAM_BOT_TOKEN=1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+   EOF
+   chmod 600 ~/neon-relay/.env
+   ```
+3. **Pair & lock to your Telegram account (fail-closed):**
+   ```sh
+   ~/neon-relay/neon.mjs --telegram --confirm -C ~/Projects/my-project
+   ```
+   Message your bot once in Telegram—in setup mode it safely blocks execution and replies with your numeric user ID. Add it to `.env` and restart:
+   ```sh
+   echo "TELEGRAM_ALLOWED_USERS=123456789" >> ~/neon-relay/.env
+   ```
+   From then on, **only** your allowlisted user ID(s) can talk to the bot.
 
-### Step 3: Pair & lock the bot to your Telegram account
+<details>
+<summary><strong>Running persistently on a remote server (<code>tmux</code> or <code>systemd</code>)</strong></summary>
 
-Start Neon Relay once without `TELEGRAM_ALLOWED_USERS` set:
-
-```sh
-~/neon-relay/neon.mjs --telegram --confirm -C ~/Projects/my-project
-```
-
-You'll see:
-
-```text
-◆ Neon Relay (Telegram)  @your_bot_name
-  workspace · ~/Projects/my-project
-  audit · ~/.neon/audit/...
-  ⚠ Setup mode: TELEGRAM_ALLOWED_USERS is empty. Message your bot to get your user ID; commands are blocked until allowlisted.
-```
-
-1. Open your bot in Telegram and tap **Start** (or send `hi`).
-2. It safely **refuses to run anything** and replies with your numeric Telegram user ID (e.g. `123456789`).
-3. Press `Ctrl-C` in the terminal, add your user ID to `.env`, and restart:
+**Option A — `tmux` (keeps hybrid interactive prompt available when you reattach):**
 
 ```sh
-echo "TELEGRAM_ALLOWED_USERS=123456789" >> ~/neon-relay/.env
+tmux new -s neon '~/neon-relay/neon.mjs --telegram -C ~/Projects/my-project'
+# Detach: Ctrl-B then D · Reattach: tmux attach -t neon
 ```
 
-From now on, **only** your allowlisted Telegram user ID(s) can interact with the bot—everyone else is ignored.
-
-### Step 4: Keep it running persistently on a remote server
-
-**Option A — `tmux` (fastest):**
-
-```sh
-tmux new -s neon '~/neon-relay/neon.mjs --telegram --confirm -C ~/Projects/my-project'
-# Detach with Ctrl-B then D; reattach later with: tmux attach -t neon
-```
-
-**Option B — `systemd` user service (auto-restarts & survives reboots on Linux):**
+**Option B — `systemd` user service (headless daemon, auto-restarts on boot):**
 
 ```ini
 # ~/.config/systemd/user/neon-relay.service
@@ -141,113 +179,48 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-Enable and start it:
-
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now neon-relay
 journalctl --user -u neon-relay -f
 ```
 
-### What you can do from Telegram
-
-- **Text, voice notes, screenshots & files** — Send text, hold the mic icon for a voice note (`audio/ogg`—no `ffmpeg` needed), attach screenshots/photos, or upload PDFs and UTF-8 code/log files.
-- **Mobile-optimized HTML formatting** — Replies render with Telegram HTML (`<pre><code>` blocks with Telegram’s Copy button, mobile-friendly tables, `•`/`✅` lists, inline code, links with web previews disabled, and blockquotes), with automatic plain-text fallback. Shell approvals, `ask_user` prompts, `/status`, and `/help` use structured HTML cards, and finished task step logs automatically collapse into native expandable cards (`<blockquote expandable>`).
-- **Interactive questions with buttons** — When Neon needs clarification or a decision (`ask_user`), it sends tappable inline buttons in Telegram (and you can always reply with custom text instead).
-- **Interactive shell approvals** — Start with `--confirm` (or toggle `/auto off` in chat) to review proposed shell commands with **✅ Run / ⚡ Always / ❌ Decline** buttons before execution.
-- **Live step updates, one-tap cancel & queuing** — See typing status and a live progress message with a **⛔ Cancel** button updating on each round, file read, search, and shell exit code. Send follow-up prompts while a task is running to queue them in order.
-- **Optional 👍/👎 training tags** — Completed replies include **👍 Good / 👎 Bad** buttons that write `turn.annotation` labels directly into your audit JSONL log. Toggle them off/on anytime with `/feedback off` / `/feedback on` (or start with `--no-feedback-buttons` / `TELEGRAM_FEEDBACK_BUTTONS=0`).
-- **Native `/` command menu & button pickers** — Commands auto-populate Telegram’s `/` menu on startup (`setMyCommands`); `/effort` and `/auto` open tappable inline button pickers.
-
----
-
-## CLI Options & Environment Variables
-
-| Flag | Environment Variable | Default | Description |
-| --- | --- | --- | --- |
-| `-C, --workspace <dir>` | — | `.` | Target workspace directory |
-| `--effort <level>` | `NEON_EFFORT` | `default` | Thinking effort: `default`, `minimal`, `low`, `medium`, `high` |
-| `-y, --yes` | `NEON_AUTO_APPROVE=1` | enabled | Auto-approve shell commands without prompting |
-| `--confirm` | `NEON_AUTO_APPROVE=0` | — | Prompt before running each shell command (`y`/`N`/`a`/`v` in CLI, buttons in Telegram); declines in non-interactive runs |
-| `--telegram` | — | off | Enable Telegram remote control (hybrid terminal + Telegram in a TTY, headless relay when non-TTY) |
-| `--telegram-token <tok>` | `TELEGRAM_BOT_TOKEN` | — | Bot token from `@BotFather` |
-| `--telegram-user <id>` | `TELEGRAM_ALLOWED_USERS` | — | Allowlisted numeric Telegram user ID(s) (repeatable or comma-separated) |
-| `--no-feedback-buttons` | `TELEGRAM_FEEDBACK_BUTTONS=0` | on | Hide 👍/👎 training feedback buttons on Telegram replies (also toggleable via `/feedback`) |
-| `--audit <file\|dir\|off>` | `NEON_AUDIT_FILE` / `NEON_AUDIT_DIR` | `~/.neon/audit` | Audit log destination (`.jsonl` file or directory) or `off` |
-| `--no-audit` | `NEON_AUDIT=0` | — | Disable session audit logging |
-| `--export-audit <file\|dir>` | — | — | Export raw audit JSONL file(s) to training JSONL and exit (offline) |
-| `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories` or `shell` |
-| `--export-out <file>` | — | `stdout` | Output file for `--export-audit` |
-| `-h, --help` | — | — | Show CLI usage and slash commands |
-| — | `NEON_INPUT_COST_PER_M` / `NEON_OUTPUT_COST_PER_M` | — | Optional USD per 1M input/output tokens to display estimated session cost in status bar and `/status` |
-| — | `NEON_CACHED_INPUT_COST_PER_M` | input rate | Optional USD per 1M cached input tokens |
-| — | `NO_COLOR=1` | — | Disable ANSI colors for monochrome output |
-
----
-
-## Interactive Commands
-
-Slash commands take effect immediately even while a background task is running:
-
-| Command | CLI | Telegram | Description |
-| --- | :-: | :-: | --- |
-| `/status` | ✓ | ✓ | Show model, workspace, context tokens, cumulative token usage/cost, queue, and audit counters |
-| `/effort [level]` | ✓ | ✓ | Show or change thinking effort (`default`, `minimal`, `low`, `medium`, `high`) |
-| `/auto [on\|off]` | ✓ | ✓ | Toggle shell command auto-approval |
-| `/feedback [on\|off]` | — | ✓ | Toggle 👍/👎 training feedback buttons on completed replies |
-| `/queue [clear]` | ✓ | ✓ | Inspect or clear queued follow-up instructions |
-| `/expand [id\|list]` | ✓ | — | Show the full text of collapsed multiline or long shell commands |
-| `/audit [status]` | ✓ | ✓ | Show audit log path, session ID, and live event/shell counters |
-| `/audit off` / `/audit on` | ✓ | ✓ | Pause or resume audit logging mid-session |
-| `/audit tag <label> [note]` | ✓ | ✓ | Tag the last turn (e.g. `/audit tag good` or `/audit tag bad wrong flags`) |
-| `/audit note <text>` | ✓ | ✓ | Attach a free-form note to the last turn |
-| `/audit export [trajectories\|shell] [file]` | ✓ | ✓ | Flush and export the current session log to a training dataset |
-| `/voice [seconds]` | ✓ | — | Record audio from the default macOS mic (1–60s, default 10s; Enter/Space to send) |
-| `/cancel` | ✓ | ✓ | Cancel the active turn and clear queued instructions |
-| `/reset` | ✓ | ✓ | Cancel active work, clear conversation history, and start a fresh trajectory segment |
-| `/exit` | ✓ | — | Flush the audit log and end the session |
-| `/help` | ✓ | ✓ | Show available commands |
-
-**Terminal keyboard shortcuts:**
-- **Ctrl-C with text in prompt** — clears your current draft without interrupting running background work
-- **Ctrl-C on empty prompt** — cancels the active turn and clears queued instructions
-- **Ctrl-C twice while idle** (or **Ctrl-D**) — exits cleanly
+</details>
 
 ---
 
 ## Audit Protocol & Training Data Export
 
-Every session (local CLI or Telegram) is recorded step-by-step as an append-only JSONL stream (`neon.audit.v1`) under `~/.neon/audit/<timestamp>_<sessionId>.jsonl`.
+Every session (local, hybrid, or headless Telegram—across Gemini, OpenRouter, and vLLM) is logged step-by-step as an append-only JSONL stream (`neon.audit.v1`) under `~/.neon/audit/<timestamp>_<sessionId>.jsonl` with `0700`/`0600` permissions and automatic secret/blob sanitization.
 
-### Captured Events
-
-| Event | What It Records |
-| --- | --- |
-| `session.start` / `session.end` | Model, effort, interface (`cli`/`telegram`), OS/arch/kernel/Node version, shell, workspace, Git branch/commit/dirty state, system prompt, tool declarations, session totals |
-| `turn.start` / `turn.end` | Input source (`interactive`, `voice`, `telegram`, `telegram_voice`, `cli`, `stdin`), user prompt parts, round/tool/shell counts, duration, final status (`completed`, `cancelled`, `error`) |
-| `model.request` / `model.retry` / `model.response` / `model.error` | Context size, retry attempts, thinking trace (`thoughts`), visible text, tool calls, token usage metadata, latency |
-| `tool.call` / `tool.approval` / `tool.result` | Tool arguments, parallel flag, approval decision (`auto_approved`, `approved`, `approved_always`, `declined`, `cancelled`) & wait time, exact shell command, `cwd`, `exitCode`, `signal`, `timedOut`, `stdout`/`stderr` (up to 64 KiB each with byte counts), and workspace tool outputs |
-| `context.compressed` | Inline or background compaction before/after token counts and summary |
-| `session.setting` / `session.reset` | Mid-session `/effort`, `/auto`, `/feedback`, and `/reset` boundaries |
-| `turn.annotation` | Human labels and notes added via Telegram 👍/👎 buttons, `/audit tag`, or `/audit note` |
-
-### Exporting Datasets (Offline)
-
-No API key is required to export saved logs:
+Export saved logs offline (no API key required) into ready-to-train **multi-turn tool-calling trajectories** or **per-command Linux/shell steps**:
 
 ```sh
-# 1. Multi-turn chat + tool-calling trajectories (OpenAI / HuggingFace style)
+# 1. Multi-turn chat + reasoning + tool-calling trajectories (SFT / RLHF)
 neon-relay --export-audit ~/.neon/audit \
   --export-format trajectories \
   --export-out trajectories.jsonl
 
-# 2. Per-shell-command steps (for Linux command SFT / RL / filtering)
+# 2. Per-shell-command steps (Linux command SFT / RL / filtering)
 neon-relay --export-audit ~/.neon/audit \
   --export-format shell \
   --export-out shell-steps.jsonl
 ```
 
-#### Example: `trajectories` record (`neon.training.trajectory.v1`)
+<details>
+<summary><strong>Captured event types & example exported JSONL records</strong></summary>
+
+| Event | What It Records |
+| --- | --- |
+| `session.start` / `session.end` | Provider, model, base URL, context limit, effort, interface, OS/arch/kernel/Node version, workspace, Git branch/commit/dirty state, system prompt, tool schemas, totals |
+| `turn.start` / `turn.end` | Input source (`interactive`, `voice`, `telegram`, `telegram_voice`, `telegram_photo`, `telegram_document`, `cli`, `stdin`), prompt parts, round/tool/shell counts, duration, status |
+| `model.request` / `model.retry` / `model.response` / `model.error` | Context size, retries, reasoning trace (`thoughts`), visible text, tool calls, token usage metadata, latency |
+| `tool.call` / `tool.approval` / `tool.result` | Tool arguments, parallel flag, approval decision & wait time, shell command, `cwd`, `exitCode`, `signal`, `timedOut`, `stdout`/`stderr` (up to 64 KiB each), `ask_user` answers |
+| `context.compressed` | Inline or background compaction token counts and summary |
+| `session.setting` / `session.reset` | Mid-session `/effort`, `/auto`, `/feedback`, and `/reset` boundaries |
+| `turn.annotation` | Human labels/notes from Telegram 👍/👎 buttons, `/audit tag`, or `/audit note` |
+
+**`trajectories` record (`neon.training.trajectory.v1`):**
 
 ```json
 {
@@ -277,7 +250,7 @@ neon-relay --export-audit ~/.neon/audit \
 }
 ```
 
-#### Example: `shell` record (`neon.training.shell-step.v1`)
+**`shell` record (`neon.training.shell-step.v1`):**
 
 ```json
 {
@@ -306,52 +279,96 @@ neon-relay --export-audit ~/.neon/audit \
 }
 ```
 
+</details>
+
 ---
 
-## Architecture
+## Interactive Commands
+
+Slash commands execute immediately—even while a background task is running:
+
+| Command | CLI | Telegram | Description |
+| --- | :-: | :-: | --- |
+| `/status` | ✓ | ✓ | Model, backend, workspace, context tokens, cumulative token usage/cost, queue & audit stats |
+| `/effort [level]` | ✓ | ✓ | Show/pick thinking effort (`default`, `minimal`, `low`, `medium`, `high`; opens button picker in Telegram) |
+| `/auto [on\|off]` | ✓ | ✓ | Toggle shell auto-approval (opens button picker in Telegram when called without args) |
+| `/feedback [on\|off]` | — | ✓ | Toggle 👍/👎 training feedback buttons on completed Telegram replies |
+| `/queue [clear]` | ✓ | ✓ | Inspect or clear queued follow-up instructions |
+| `/expand [id\|list]` | ✓ | — | Show full text of collapsed multiline or long shell commands |
+| `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |
+| `/voice [seconds]` | ✓ | — | Record audio from default macOS mic (1–60s, default 10s; Enter/Space to send) |
+| `/cancel` | ✓ | ✓ | Cancel the active turn and clear queued instructions |
+| `/reset` | ✓ | ✓ | Cancel active work, clear conversation history, and start a new trajectory segment |
+| `/exit` | ✓ | — | Flush audit log, stop Telegram polling, and exit cleanly |
+| `/help` | ✓ | ✓ | Show available commands |
+
+**Terminal shortcuts:** `Ctrl-C` with text clears your draft without interrupting background tasks · `Ctrl-C` on an empty prompt cancels the active task & queue · `Ctrl-C` twice while idle (or `Ctrl-D`) exits cleanly.
+
+---
+
+## CLI Options & Environment Variables
+
+| Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--provider <name>` | `NEON_PROVIDER` | `gemini` | Backend: `gemini`, `openrouter`, `vllm`, or `openai` (auto-inferred when unambiguous) |
+| `-m, --model <id>` | `NEON_MODEL` | `gemini-4-neon` | Model ID (auto-discovered from `/v1/models` on vLLM if omitted) |
+| `--base-url <url>` | `NEON_BASE_URL` / `VLLM_BASE_URL` | provider default | Custom API base URL (e.g. `http://localhost:8000/v1`) |
+| `--api-key <key>` | `GEMINI_API_KEY` / `OPENROUTER_API_KEY` / `VLLM_API_KEY` / `OPENAI_API_KEY` | — | Backend API key (optional for unauthenticated local vLLM) |
+| `--context-limit <n>` | `NEON_CONTEXT_LIMIT` | `400000` / `128000` / vLLM `max_model_len` | Context compaction threshold in tokens |
+| `-C, --workspace <dir>` | — | `.` | Target workspace directory |
+| `--effort <level>` | `NEON_EFFORT` | `default` | Thinking effort: `default`, `minimal`, `low`, `medium`, `high` |
+| `-y, --yes` | `NEON_AUTO_APPROVE=1` | enabled | Auto-approve shell commands without prompting |
+| `--confirm` | `NEON_AUTO_APPROVE=0` | — | Prompt before running each shell command (`y`/`N`/`a`/`v` in CLI, inline buttons in Telegram) |
+| `--telegram` | — | off | Enable Telegram remote control (hybrid terminal + Telegram in TTY, headless when non-TTY) |
+| `--telegram-token <tok>` | `TELEGRAM_BOT_TOKEN` | — | Bot token from `@BotFather` |
+| `--telegram-user <id>` | `TELEGRAM_ALLOWED_USERS` | — | Allowlisted numeric Telegram user ID(s) (repeatable or comma-separated) |
+| `--no-feedback-buttons` | `TELEGRAM_FEEDBACK_BUTTONS=0` | on | Hide 👍/👎 training feedback buttons on Telegram replies |
+| `--audit <file\|dir\|off>` | `NEON_AUDIT_FILE` / `NEON_AUDIT_DIR` | `~/.neon/audit` | Audit log destination (`.jsonl` file or directory) or `off` |
+| `--no-audit` | `NEON_AUDIT=0` | — | Disable session audit logging |
+| `--export-audit <file\|dir>` | — | — | Export raw audit JSONL file(s) to training JSONL and exit (offline) |
+| `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories` or `shell` |
+| `--export-out <file>` | — | `stdout` | Output file for `--export-audit` |
+| — | `NEON_INPUT_COST_PER_M` / `NEON_OUTPUT_COST_PER_M` | — | Optional USD per 1M input/output tokens for cost estimation in status bar & `/status` |
+| — | `NEON_CACHED_INPUT_COST_PER_M` | input rate | Optional USD per 1M cached input tokens |
+| — | `NO_COLOR=1` | — | Disable ANSI colors and render plain text |
+| `-h, --help` | — | — | Show CLI usage and slash commands |
+
+---
+
+## Architecture & Security
+
+<details>
+<summary><strong>Module map</strong></summary>
 
 | File | Responsibility |
 | --- | --- |
-| `neon.mjs` | CLI entrypoint, interactive terminal UI, voice capture, flag routing (`--telegram`, `--export-audit`) |
-| `agent.mjs` | Shared Gemini streaming client, retry/backoff, tool loop, shell execution, context compaction |
-| `telegram.mjs` | Zero-dependency Telegram Bot API long-polling relay, allowlist auth, voice download, inline approval & feedback buttons |
-| `audit.mjs` | Append-only JSONL audit logger, secret/blob sanitization, OS/Git environment capture, offline trajectory & shell dataset exporter |
+| `neon.mjs` | CLI entrypoint, hybrid terminal + Telegram orchestration, voice capture, flag routing |
+| `agent.mjs` | Multi-provider agent engine (`gemini`, `openrouter`, `vllm`, `openai`), retries, tool loop, usage/cost tracker, compaction |
+| `gemini-stream.mjs` | UTF-8/SSE parser for Gemini streams and chunk-safe secret redaction |
+| `openai-stream.mjs` | OpenAI-compatible Chat Completions SSE client (tool calls, reasoning traces, multimodal parts, `/v1/models` discovery) |
+| `telegram.mjs` | Telegram Bot API long-polling relay, HTML/table/expandable formatting, media handling, inline buttons & pickers |
+| `terminal.mjs` | Chalk Truecolor theme, streaming Markdown/code/diff/table renderer, pinned status bar, live prompt redraw engine |
+| `audit.mjs` | Append-only JSONL audit logger, secret/blob sanitization, OS/Git environment capture, offline dataset exporter |
 | `tools.mjs` | Workspace-sandboxed `list_directory`, `read_file`, `search_files`, protected-path filtering, parallel batch scheduler |
-| `context.mjs` | Token accounting, 400k-token compression planning, transcript serialization, background compactor |
-| `gemini-stream.mjs` | UTF-8/SSE parser for Gemini streams and chunk-safe API key redaction |
-| `terminal.mjs` | Chalk-powered Truecolor theme, streaming Markdown/code/table renderer, pinned status bar, live prompt redraw engine |
+| `context.mjs` | Token accounting, dynamic-threshold context compaction, transcript serialization, background compactor |
 | `queue.mjs` | Non-blocking FIFO turn queue with per-task `AbortController` cancellation |
 | `*.test.mjs` | Native `node:test` test suites covering every module |
 
----
+</details>
 
-## Security & Privacy
-
-- **Strict Telegram allowlist (fail-closed)**: If `TELEGRAM_ALLOWED_USERS` is unset, `--telegram` runs in setup mode and refuses to execute any prompt or command until your numeric user ID is explicitly allowlisted.
-- **Secret redaction**: Gemini API keys and Telegram bot tokens are redacted from streamed output, Telegram messages, error logs, tool results sent back to Gemini, and audit files. The audit logger also scrubs common token formats (`AIza...`, `ghp_...`, `github_pat_...`, `sk-...`, `Bearer ...`, `x-goog-api-key`, Telegram bot tokens) and replaces binary audio / opaque thought signatures with SHA-256 digests and byte lengths.
-- **Owner-only audit files**: Audit directories are created with mode `0700` and JSONL files with mode `0600`.
-- **Workspace path protection**: Built-in file tools block traversal outside the workspace and skip sensitive paths (`.env*`, `.git`, `.ssh`, `.npmrc`, `id_rsa`, `id_ed25519`, `*.pem`, `*.key`, `*.p12`).
-- **Shell execution permissions**: Shell commands execute under your local user permissions with a 60-second timeout. Use `--confirm` or `/auto off` whenever you want to review commands before execution.
-- **External APIs**: Prompts, voice recordings, read file contents, and tool outputs are sent to the Gemini API (and in `--telegram` mode, messages and command summaries pass through the Telegram Bot API). Chat history stays in memory until `/reset` or `/exit`.
-
----
-
-## Working with Neon from Codex
-
-You can launch and reuse an interactive Neon session from Codex (`./neon.mjs -C .`), send follow-up tasks at the `you ›` prompt, review shell approvals when running with `--confirm`, and keep conversation history (plus automatic context summaries) alive across tasks until the process exits.
+- **Strict Telegram allowlist (fail-closed):** Without `TELEGRAM_ALLOWED_USERS`, `--telegram` refuses to run any prompt until your numeric user ID is explicitly allowlisted.
+- **Secret redaction:** API keys (`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `VLLM_API_KEY`, `OPENAI_API_KEY`, `TELEGRAM_BOT_TOKEN`) and common token patterns (`AIza…`, `sk-…`, `ghp_…`, `Bearer …`) are scrubbed from output, tool results, and audit logs; binary media and opaque signatures are stored as SHA-256 digests.
+- **Workspace sandboxing & owner-only logs:** Built-in file tools block workspace traversal and skip sensitive files (`.env*`, `.git`, `.ssh`, `.npmrc`, `id_rsa`, `*.pem`, `*.key`, `*.p12`). Audit directories/files are created with modes `0700`/`0600`.
+- **Shell safety:** Shell commands run with your local user permissions and a 60-second timeout; pass `--confirm` or run `/auto off` anytime to review commands before execution.
 
 ---
 
 ## Development & Testing
 
-Run the full test suite and syntax checks:
-
 ```sh
-npm test
-npm run check
+npm test        # Run all unit & integration tests (node --test)
+npm run check   # Syntax-check all ES modules
 ```
-
----
 
 ## License
 

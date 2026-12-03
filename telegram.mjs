@@ -625,7 +625,7 @@ export function createTelegramRelay({
   function helpMessage() {
     const autoText = session.getAutoApprove() ? 'on (auto-approve)' : 'off (confirm shell)';
     return [
-      `<b>Neon Relay</b> (<code>${escapeHtml(session.model)}</code>)`,
+      `<b>Neon Relay</b> (<code>${escapeHtml(session.model)}</code>${session.provider && session.provider !== 'gemini' ? ` · ${escapeHtml(session.provider)}` : ''})`,
       `<b>Workspace:</b> <code>${escapeHtml(display(session.workspace))}</code>`,
       `<b>Effort:</b> <code>${escapeHtml(session.getEffort())}</code> · <b>Auto-approve:</b> ${escapeHtml(autoText)}`,
       audit?.enabled ? `<b>Audit:</b> active (<code>${escapeHtml(audit.sessionId.slice(0, 8))}</code>)` : '<b>Audit:</b> disabled',
@@ -915,9 +915,10 @@ export function createTelegramRelay({
           : {}),
       };
       await api.sendMessage(chatId, replyText, replyExtra);
+      const ctxLimit = session.contextLimit || compressionThreshold;
       const ctxTokens = result.context?.tokens ?? session.getContext().tokens;
-      const ctxPct = Math.floor((100 * ctxTokens) / compressionThreshold);
-      const ctxInfo = `ctx ${ctxTokens.toLocaleString('en-US')}/${compressionThreshold / 1000}k (${ctxPct}%)`;
+      const ctxPct = Math.floor((100 * ctxTokens) / ctxLimit);
+      const ctxInfo = `ctx ${ctxTokens.toLocaleString('en-US')}/${Math.round(ctxLimit / 1000)}k (${ctxPct}%)`;
       const usageInfo = formatUsageStats(result.usage ?? session.getUsage?.());
       const summaryMeta = [
         `${result.rounds} ${result.rounds === 1 ? 'round' : 'rounds'}`,
@@ -970,11 +971,12 @@ export function createTelegramRelay({
       const q = turnQueue.snapshot();
       const ctx = session.getContext();
       const s = audit?.stats();
+      const ctxLimit = session.contextLimit || compressionThreshold;
       const lines = [
-        `<b>Model:</b> <code>${escapeHtml(session.model)}</code> · <b>Effort:</b> <code>${escapeHtml(session.getEffort())}</code>`,
+        `<b>Model:</b> <code>${escapeHtml(session.model)}</code>${session.provider && session.provider !== 'gemini' ? ` (${escapeHtml(session.provider)})` : ''} · <b>Effort:</b> <code>${escapeHtml(session.getEffort())}</code>`,
         `<b>Workspace:</b> <code>${escapeHtml(display(session.workspace))}</code>`,
         `<b>Auto-approve:</b> ${session.getAutoApprove() ? 'on' : 'off'} · <b>Feedback buttons:</b> ${feedbackButtons ? 'on' : 'off'}`,
-        `<b>Context:</b> ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / 400,000 tokens`,
+        `<b>Context:</b> ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / ${ctxLimit.toLocaleString('en-US')} tokens`,
         ...(session.getUsage ? [`<b>Usage:</b> ${escapeHtml(formatUsageDetail(session.getUsage()))}`] : []),
         q.active
           ? `<b>Active:</b> Task #${q.active.id} (${escapeHtml(truncateLabel(display(q.active.label), 60))})`

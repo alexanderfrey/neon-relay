@@ -26,12 +26,14 @@ export function appendMessage(context, message, usage = {}) {
     upperBound: context.upperBound + bytes, estimated: true };
 }
 
-export function contextBar({ tokens, estimated }, columns = 80) {
-  const filled = Math.min(10, Math.floor(10 * tokens / compressionThreshold));
-  const amount = (estimated ? '~' : '') + counts.format(tokens) + ' / ' + (compressionThreshold / 1000) + 'k';
+export function contextBar({ tokens, estimated }, columns = 80, threshold = compressionThreshold) {
+  const limit = Number.isFinite(threshold) && threshold > 0 ? threshold : compressionThreshold;
+  const filled = Math.min(10, Math.floor(10 * tokens / limit));
+  const limitLabel = limit >= 1000 ? Math.round(limit / 1000) + 'k' : String(limit);
+  const amount = (estimated ? '~' : '') + counts.format(tokens) + ' / ' + limitLabel;
   if (columns < amount.length + 9) return amount;
   if (columns < 52) return 'Context  ' + amount;
-  const percent = tokens > 0 && tokens < compressionThreshold / 100 ? '<1' : Math.floor(100 * tokens / compressionThreshold);
+  const percent = tokens > 0 && tokens < limit / 100 ? '<1' : Math.floor(100 * tokens / limit);
   return 'Context  ' + '━'.repeat(filled) + '─'.repeat(10 - filled) + '  ' + amount + ' tokens · ' + percent + '%';
 }
 
@@ -57,13 +59,14 @@ function summaryPlan({ contents, hasSummary }) {
   return { prefix: contents, keep: [contents[request]] };
 }
 
-export async function compressIfNeeded(context, { count, summarize, onCompressed }) {
-  if (context.upperBound < compressionThreshold) return context;
+export async function compressIfNeeded(context, { count, summarize, onCompressed, threshold = compressionThreshold }) {
+  const limit = Number.isFinite(threshold) && threshold > 0 ? threshold : compressionThreshold;
+  if (context.upperBound < limit) return context;
   if (context.estimated) {
     const tokens = await count(context.contents);
     context = { ...context, tokens, upperBound: tokens, estimated: false };
   }
-  if (context.tokens < compressionThreshold) return context;
+  if (context.tokens < limit) return context;
   const plan = summaryPlan(context);
   if (!plan) return context;
   const summary = (await summarize(plan.prefix)).trim();
@@ -99,7 +102,8 @@ export function transcriptParts(contents) {
   return transcript;
 }
 
-export function createBackgroundCompactor(run) {
+export function createBackgroundCompactor(run, { threshold = compressionThreshold } = {}) {
+  const limit = Number.isFinite(threshold) && threshold > 0 ? threshold : compressionThreshold;
   let active = null;
   let generation = 0;
 
@@ -112,7 +116,7 @@ export function createBackgroundCompactor(run) {
   }
 
   function start(current, { onUpdate, onSettled } = {}) {
-    if (current.upperBound < compressionThreshold) return false;
+    if (current.upperBound < limit) return false;
     cancel();
     const gen = generation;
     const controller = new AbortController();
