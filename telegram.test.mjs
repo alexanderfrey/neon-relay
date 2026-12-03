@@ -985,6 +985,7 @@ test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats be
   const seenRequests = [];
   const stateChanges = [];
   const phases = [];
+  const logs = [];
   let callNum = 0;
 
   const session = createAgentSession({
@@ -1031,7 +1032,7 @@ test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats be
     allowedUsers: new Set(['42']),
     externalQueue: sharedQueue,
     onPhase: (phase, _ctx, usage) => phases.push({ phase, tokens: usage?.totalTokens || 0 }),
-    log: () => {},
+    log: line => logs.push(line),
     statusThrottleMs: 0,
     typingIntervalMs: 0,
   });
@@ -1061,6 +1062,7 @@ test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats be
   assert.ok(usage.costUsd > 0);
   assert.ok(stateChanges.length >= 2);
   assert.ok(phases.some(p => p.phase === 'Telegram'));
+  assert.ok(logs.some(line => line.includes('Task #2 completed') && line.includes('ctx 2,500/400k') && line.includes('↑3k ↓900')));
 
   // /status in Telegram reports cumulative usage and estimated cost
   await relay.handleUpdate({

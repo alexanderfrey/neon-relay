@@ -33,22 +33,26 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
   const join = (parts, separator) => parts.filter(Boolean).join(separator);
 
   if (usageFull) {
+    const labeled = 'ctx ' + minimal;
     if (info.length || phase) {
       candidates.push(join([...info, full, usageFull, phase], '  ·  '));
       candidates.push(join([...info, full, usageFull, phase], ' · '));
       candidates.push(join([...info, compact, usageFull, phase], ' · '));
-      candidates.push(join([...info, minimal, usageFull, phase], ' · '));
+      candidates.push(join([...info, labeled, usageFull, phase], ' · '));
       if (usageCompact && usageCompact !== usageFull) {
         candidates.push(join([...info, compact, usageCompact, phase], ' · '));
-        candidates.push(join([...info, minimal, usageCompact, phase], ' · '));
+        candidates.push(join([...info, labeled, usageCompact, phase], ' · '));
       }
-      candidates.push(join([model, minimal, usageFull, phase], ' · '));
+      candidates.push(join([model, labeled, usageFull, phase], ' · '));
+      candidates.push(join([labeled, usageFull, phase], ' · '));
       candidates.push(join([minimal, usageFull, phase], ' · '));
     }
     if (info.length && phase) {
+      candidates.push(join([...info, labeled, usageCompact || usageFull], ' · '));
       candidates.push(join([...info, minimal, usageCompact || usageFull], ' · '));
     }
     candidates.push(join([compact, usageFull], ' · '));
+    candidates.push(join([labeled, usageCompact || usageFull], ' · '));
     candidates.push(join([minimal, usageCompact || usageFull], ' · '));
   }
 

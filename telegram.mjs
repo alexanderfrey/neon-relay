@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CancelledError, display, effortLevels, formatUsageDetail, isCancelled, truncateLabel } from './agent.mjs';
+import { CancelledError, display, effortLevels, formatUsageDetail, formatUsageStats, isCancelled, truncateLabel } from './agent.mjs';
+import { compressionThreshold } from './context.mjs';
 import { defaultExportPath, exportAuditFile } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 
@@ -567,7 +568,9 @@ export function createTelegramRelay({
 
   async function runTask(item, signal) {
       const { chatId } = item;
-      log(`[telegram] Task #${item.id} started (${item.inputSource}): ${truncateLabel(display(item.label), 80)}`);
+      if (!externalQueue) {
+        log(`[telegram] Task #${item.id} started (${item.inputSource}): ${truncateLabel(display(item.label), 80)}`);
+      }
 
       let statusMessageId = null;
       let statusHeader = `⏳ Task #${item.id} started…`;
@@ -664,6 +667,13 @@ export function createTelegramRelay({
               stepLines.push(`• ! ${call.name} failed: ${truncateLabel(display(redact(error.message)), 80)}`);
               flushStatus(false).catch(() => {});
             },
+            onCompressed(before, after) {
+              log(`[telegram] Context compressed · ${before.toLocaleString('en-US')} → ${after.toLocaleString('en-US')} tokens`);
+            },
+            onBackgroundCompactUpdate(next, notice) {
+              if (notice) log(`[telegram] ${notice}`);
+              onPhase?.(null, next, session.getUsage?.());
+            },
             requestShellApproval: opts => requestShellApproval(chatId, opts),
             requestUserQuestion: opts => requestUserQuestion(chatId, opts),
             shouldStartBackgroundCompact: () => !turnQueue.snapshot().pendingCount,
@@ -697,7 +707,18 @@ export function createTelegramRelay({
             : {}),
         };
         await api.sendMessage(chatId, replyText, replyExtra);
-        log(`[telegram] Task #${item.id} completed (${result.rounds} rounds, ${result.shellCommands} shell, ${secs}s)`);
+        const ctxTokens = result.context?.tokens ?? session.getContext().tokens;
+        const ctxPct = Math.floor((100 * ctxTokens) / compressionThreshold);
+        const ctxInfo = `ctx ${ctxTokens.toLocaleString('en-US')}/${compressionThreshold / 1000}k (${ctxPct}%)`;
+        const usageInfo = formatUsageStats(result.usage ?? session.getUsage?.());
+        const summaryMeta = [
+          `${result.rounds} ${result.rounds === 1 ? 'round' : 'rounds'}`,
+          ...(result.shellCommands ? [`${result.shellCommands} shell`] : []),
+          `${secs}s`,
+          ctxInfo,
+          ...(usageInfo ? [usageInfo] : []),
+        ].join(' · ');
+        log(`[telegram] Task #${item.id} completed (${summaryMeta})`);
       } catch (error) {
         if (typingTimer) clearInterval(typingTimer);
         if (pendingEditTimer) {

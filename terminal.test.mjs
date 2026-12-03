@@ -263,6 +263,12 @@ test('statusLine and createStatusBar show cumulative token usage and optional US
 
   const midWithTokens = statusLine(ctx, { model: 'gemini-4-neon', effort: 'default', usage: tokOnly, phase: 'Ready', width: 95 });
   assert.ok(midWithTokens.length <= 95);
+  assert.ok(midWithTokens.includes('Context  12,400 / 400k'));
+
+  const eightyWithTokens = statusLine(ctx, { model: 'gemini-4-neon', effort: 'default', usage: tokOnly, phase: 'Ready · auto · tg', width: 79 });
+  assert.ok(eightyWithTokens.length <= 79);
+  assert.ok(eightyWithTokens.includes('ctx 12,400 / 400k'));
+  assert.ok(eightyWithTokens.includes('↑12.4k ↓3.1k'));
   assert.match(midWithTokens, /↑12.4k ↓3.1k/);
 
   const term = process.env.TERM;
