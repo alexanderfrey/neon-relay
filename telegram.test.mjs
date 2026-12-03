@@ -1294,3 +1294,59 @@ test('relay supports /compact [focus] on demand and logs manual compaction to au
   assert.equal(comp.data.tokensBefore, 5000);
   assert.equal(comp.data.tokensAfter, 180);
 });
+
+test('relay supports /stats [range] [metric] and renders a GitHub chart from audit logs', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-stats-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const auditPath = join(dir, 'audit.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'tg-stats-1' });
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'TEST_KEY',
+    audit,
+    fetchImpl: async () => makeSseResponse([{
+      candidates: [{
+        content: { role: 'model', parts: [{ text: 'Done!' }] },
+        finishReason: 'STOP',
+      }],
+      usageMetadata: { promptTokenCount: 2500, candidatesTokenCount: 500 },
+    }]),
+  });
+
+  const api = createFakeTelegramApi();
+  const relay = createTelegramRelay({
+    api,
+    session,
+    audit,
+    auditDirs: [dir],
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({
+    update_id: 130,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: 'hi' },
+  });
+  await relay.turnQueue.waitForIdle();
+
+  await relay.handleUpdate({
+    update_id: 131,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/stats 12w' },
+  });
+  const statsMsg = api.sent.at(-1);
+  assert.equal(statsMsg.extra?.format, 'html');
+  assert.match(statsMsg.text, /<b>Usage<\/b> \(Last 12w · 1 active day · 1 session\)/);
+  assert.match(statsMsg.text, /<pre>[\s\S]*Mon [\s\S]*Less ·░▒▓█ More<\/pre>/);
+  assert.match(statsMsg.text, /3k total/);
+
+  await relay.handleUpdate({
+    update_id: 132,
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/stats invalid-arg' },
+  });
+  assert.match(api.sent.at(-1).text, /Use \/stats/);
+
+  await audit.close({ exitReason: 'normal' });
+});

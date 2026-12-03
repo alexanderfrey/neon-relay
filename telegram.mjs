@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CancelledError, display, effortLevels, formatUsageDetail, formatUsageStats, isCancelled, truncateLabel } from './agent.mjs';
-import { defaultExportPath, exportAuditFile } from './audit.mjs';
+import { defaultAuditDir, defaultExportPath, exportAuditFile } from './audit.mjs';
 import { compressionThreshold } from './context.mjs';
 import { createTurnQueue } from './queue.mjs';
+import { collectUsageStats, parseStatsArgs, renderTelegramUsageStats } from './stats.mjs';
 
 const maxTelegramMessageLength = 4000;
 const maxTelegramHtmlLength = 4096;
@@ -14,10 +16,12 @@ const defaultLinkPreviewOptions = { is_disabled: true };
 
 export const telegramBotCommands = [
   { command: 'status', description: 'Show model, workspace, queue & audit status' },
+  { command: 'stats', description: 'Show usage stats in a GitHub activity chart' },
   { command: 'effort', description: 'Choose thinking effort level' },
   { command: 'auto', description: 'Toggle shell command auto-approval' },
   { command: 'feedback', description: 'Toggle 👍/👎 training buttons on replies' },
   { command: 'queue', description: 'Show or clear queued tasks' },
+  { command: 'review', description: 'Run or manage Codex code reviewer' },
   { command: 'audit', description: 'Audit log status, pause/resume, tag or export' },
   { command: 'compact', description: 'Summarize history to free context space' },
   { command: 'cancel', description: 'Cancel active task and clear queue' },
@@ -552,7 +556,10 @@ function formatToolStepLine(event) {
     if (event.phase === 'cancelled') return `• Question cancelled: ${escapeHtml(truncateLabel(display(event.question || ''), 64))}`;
   }
   if (event.phase === 'done') {
-    if (event.tool === 'read_file') return `• Read <code>${escapeHtml(display(event.path))}</code> (${event.bytes.toLocaleString('en-US')} B)`;
+    if (event.tool === 'read_file') {
+      const range = event.partial && event.startLine !== null ? `:${event.startLine}-${event.endLine}` : '';
+      return `• Read <code>${escapeHtml(display(event.path) + range)}</code> (${event.bytes.toLocaleString('en-US')} B)`;
+    }
     if (event.tool === 'list_directory') return `• List <code>${escapeHtml(display(event.path))}</code> (${event.total} ${event.total === 1 ? 'entry' : 'entries'})`;
     if (event.tool === 'search_files') return `• Search <code>${escapeHtml(display(event.query || ''))}</code> (${event.totalMatches} ${event.totalMatches === 1 ? 'match' : 'matches'})`;
   }
@@ -608,6 +615,7 @@ export function createTelegramRelay({
   api,
   session,
   audit = null,
+  reviewer = null,
   allowedUsers = new Set(),
   redact = s => s,
   log = console.error,
@@ -618,6 +626,8 @@ export function createTelegramRelay({
   initialFeedbackButtons = true,
   externalQueue = null,
   onPhase = null,
+  auditDirs = null,
+  pricing = null,
 } = {}) {
   const pendingApprovals = new Map();
   const pendingQuestions = new Map();
@@ -635,10 +645,12 @@ export function createTelegramRelay({
       '',
       '<b>Commands:</b>',
       '<code>/status</code> — session, queue, context, usage &amp; audit status',
+      '<code>/stats</code> [range] [metric] — usage stats in a GitHub chart',
       '<code>/effort</code> [level] — default | minimal | low | medium | high',
       '<code>/auto</code> [on|off] — toggle shell auto-approval',
       '<code>/feedback</code> [on|off] — toggle 👍/👎 training buttons on replies',
       '<code>/queue</code> [clear] — show or clear queued tasks',
+      '<code>/review</code> [focus|apply|on|off|changes|always|manual|status|reset] — Codex code reviewer',
       '<code>/audit</code> [status|on|off|tag|note|export] — manage audit log',
       '<code>/compact</code> [focus] — summarize history to free context space',
       '<code>/cancel</code> — cancel active task and clear queue',
@@ -647,7 +659,45 @@ export function createTelegramRelay({
     ].join('\n');
   }
 
-  async function requestShellApproval(chatId, { command, step, signal }) {
+  async function sendReviewResult(chatId, review) {
+    if (!chatId || !review) return;
+    const icon = review.verdict === 'lgtm'
+      ? '✅'
+      : review.verdict === 'issues'
+        ? '⚠️'
+        : review.verdict === 'suggestions'
+          ? '💡'
+          : '🔎';
+    const verdictLabel = review.verdict === 'lgtm'
+      ? 'LGTM'
+      : review.verdict === 'issues'
+        ? 'Issues found'
+        : review.verdict === 'suggestions'
+          ? 'Suggestions'
+          : 'Comment';
+    const turnTag = review.turnIds?.length
+      ? (review.turnIds.length === 1 ? `turn #${review.turnIds[0]}` : `turns #${review.turnIds[0]}-#${review.turnIds.at(-1)}`)
+      : 'session';
+    const secs = typeof review.durationMs === 'number' ? ` · ${(review.durationMs / 1000).toFixed(1)}s` : '';
+    const header = `**${icon} Reviewer (Codex): ${verdictLabel}** (${turnTag}${secs})`;
+    const body = review.body ? `${header}\n\n${review.body}` : header;
+    const canApply = review.verdict === 'issues' || review.verdict === 'suggestions';
+    const extra = {
+      format: 'markdown',
+      ...(canApply
+        ? {
+            reply_markup: {
+              inline_keyboard: [[
+                { text: '🔧 Apply review feedback', callback_data: `rev:apply:${review.reviewId}` },
+              ]],
+            },
+          }
+        : {}),
+    };
+    await api.sendMessage(chatId, body, extra);
+  }
+
+    async function requestShellApproval(chatId, { command, step, signal }) {
     const reqId = randomUUID().slice(0, 8);
     const preview = command.length > 3200 ? command.slice(0, 3200) + '\n…[truncated]' : command;
     const promptHtml = `<b>⚠️ Run shell command (${escapeHtml(step)})?</b>\n\n<pre><code class="language-sh">${escapeHtml(preview)}</code></pre>`;
@@ -930,6 +980,7 @@ export function createTelegramRelay({
         ...(usageInfo ? [usageInfo] : []),
       ].join(' · ');
       log(`[telegram] Task #${item.id} completed (${summaryMeta})`);
+      if (result.turnSummary) reviewer?.recordTurn(result.turnSummary, { chatId, inputSource: item.inputSource });
     } catch (error) {
       if (typingTimer) clearInterval(typingTimer);
       if (pendingEditTimer) {
@@ -985,12 +1036,40 @@ export function createTelegramRelay({
           : '<b>Active:</b> idle',
         `<b>Queued:</b> ${q.pendingCount}`,
       ];
+      if (reviewer) {
+        const rs = reviewer.status();
+        lines.push(`<b>Reviewer:</b> ${rs.enabled ? `${escapeHtml(rs.backend)} (${escapeHtml(rs.mode)}${rs.model ? `, ${escapeHtml(rs.model)}` : ''})${rs.running ? ' · reviewing' : ''}` : 'off'}`);
+      }
       if (s?.enabled) {
         lines.push(`<b>Audit:</b> ${s.paused ? 'paused' : 'active'} · ${s.events} events · ${s.turns} turns · ${s.shellCommands} shell (${s.shellSucceeded} ok, ${s.shellFailed} failed) · ${s.annotations} tags`);
       } else {
         lines.push('<b>Audit:</b> disabled');
       }
       await api.sendMessage(chatId, lines.join('\n'), { format: 'html' });
+      return true;
+    }
+
+    const statsCmd = normalized.match(/^\/stats(?:\s+([\s\S]+))?$/i);
+    if (statsCmd) {
+      let parsed;
+      try {
+        parsed = parseStatsArgs(statsCmd[1] || '');
+      } catch (error) {
+        await api.sendMessage(chatId, error.message);
+        return true;
+      }
+      if (audit?.enabled) await audit.flush();
+      const dirs = Array.isArray(auditDirs)
+        ? auditDirs
+        : [...new Set([audit?.filePath ? dirname(audit.filePath) : null, defaultAuditDir()].filter(Boolean))];
+      const stats = await collectUsageStats({
+        auditDirs: dirs,
+        liveUsage: session.getUsage?.() ?? null,
+        liveModel: session.model,
+        includeLiveUsage: !audit?.enabled || Boolean(audit?.paused),
+        pricing,
+      });
+      await api.sendMessage(chatId, renderTelegramUsageStats(stats, parsed), { format: 'html' });
       return true;
     }
 
@@ -1039,6 +1118,7 @@ export function createTelegramRelay({
       turnQueue.cancelActive({ clearQueue: true });
       await turnQueue.waitForIdle();
       session.resetContext();
+      reviewer?.reset();
       await api.sendMessage(chatId, '✓ Conversation cleared.');
       return true;
     }
@@ -1128,6 +1208,64 @@ export function createTelegramRelay({
       await api.sendMessage(chatId, feedbackButtons
         ? '✓ Feedback buttons enabled (👍/👎 will appear on completed replies).'
         : '✓ Feedback buttons disabled (you can still tag turns with /audit tag <label>).');
+      return true;
+    }
+
+    const reviewCmd = normalized.match(/^\/review(?:\s+([\s\S]+))?$/i);
+    if (reviewCmd) {
+      if (!reviewer) {
+        await api.sendMessage(chatId, 'Code reviewer is not configured in this session.');
+        return true;
+      }
+      const rest = (reviewCmd[1] || '').trim();
+      const [subRaw] = rest ? rest.split(/\s+/) : [];
+      const sub = (subRaw || '').toLowerCase();
+      if (sub === 'status') {
+        const rs = reviewer.status();
+        const lines = [
+          `<b>Reviewer:</b> ${rs.enabled ? `${escapeHtml(rs.backend)} (${escapeHtml(rs.mode)})` : 'off'}${rs.model ? ` · model: <code>${escapeHtml(rs.model)}</code>` : ''}`,
+          `<b>State:</b> ${rs.running ? 'reviewing…' : 'idle'} · ${rs.reviewCount} ${rs.reviewCount === 1 ? 'review' : 'reviews'} · ${rs.pendingTurns} unreviewed ${rs.pendingTurns === 1 ? 'turn' : 'turns'}`,
+          ...(rs.threadId ? [`<b>Codex thread:</b> <code>${escapeHtml(rs.threadId)}</code>`] : []),
+          ...(rs.lastReview ? [`<b>Last verdict:</b> ${escapeHtml(rs.lastReview.verdict.toUpperCase())}`] : []),
+        ];
+        await api.sendMessage(chatId, lines.join('\n'), { format: 'html' });
+        return true;
+      }
+      if (sub === 'on' || sub === 'off' || sub === 'changes' || sub === 'always' || sub === 'manual') {
+        const next = reviewer.setMode(sub);
+        await api.sendMessage(chatId, next.enabled
+          ? `✓ Codex reviewer enabled (mode: ${next.mode}).`
+          : '✓ Codex reviewer disabled (you can still run /review manually anytime).');
+        return true;
+      }
+      if (sub === 'reset') {
+        reviewer.reset();
+        await api.sendMessage(chatId, '✓ Reviewer thread reset.');
+        return true;
+      }
+      if (sub === 'apply') {
+        const prompt = reviewer.buildApplyPrompt();
+        if (!prompt) {
+          await api.sendMessage(chatId, 'No reviewer feedback available to apply yet. Run /review first.');
+          return true;
+        }
+        turnQueue.enqueue({
+          chatId,
+          label: 'Apply Codex reviewer feedback',
+          parts: [{ text: prompt }],
+          inputSource: 'telegram',
+        });
+        await api.sendMessage(chatId, '🔧 Sent Codex reviewer feedback to Neon.');
+        return true;
+      }
+      await api.sendMessage(chatId, rest
+        ? `🔎 Asking Codex reviewer (${truncateLabel(display(rest), 80)})…`
+        : '🔎 Asking Codex reviewer to examine recent work…');
+      reviewer.reviewNow({ focus: rest, chatId }).catch(error => {
+        if (!isCancelled(error)) {
+          api.sendMessage(chatId, `❌ Review failed: ${display(redact(error.message))}`).catch(() => {});
+        }
+      });
       return true;
     }
 
@@ -1324,6 +1462,37 @@ export function createTelegramRelay({
       return;
     }
 
+    const revApplyMatch = data.match(/^rev:apply:(\d+)$/);
+    if (revApplyMatch) {
+      const prompt = reviewer?.buildApplyPrompt();
+      if (!prompt) {
+        await api.answerCallbackQuery(queryId, 'No reviewer feedback available.');
+        return;
+      }
+      const chatId = query.message?.chat?.id;
+      const messageId = query.message?.message_id;
+      if (chatId) {
+        turnQueue.enqueue({
+          chatId,
+          label: 'Apply Codex reviewer feedback',
+          parts: [{ text: prompt }],
+          inputSource: 'telegram',
+        });
+      }
+      await api.answerCallbackQuery(queryId, 'Sent reviewer feedback to Neon');
+      if (chatId && messageId) {
+        await api.editMessageReplyMarkup(chatId, messageId, {
+          inline_keyboard: [[{ text: '✓ Sent to Neon', callback_data: 'noop' }]],
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    if (data === 'noop') {
+      await api.answerCallbackQuery(queryId);
+      return;
+    }
+
     await api.answerCallbackQuery(queryId, 'Unknown action.');
   }
 
@@ -1514,12 +1683,14 @@ export function createTelegramRelay({
       turnQueue.cancelActive({ clearQueue: true });
       await turnQueue.waitForIdle();
       session.bgCompactor.cancel();
+      reviewer?.cancel();
     }
   }
 
   return {
     handleUpdate,
     runTask,
+    sendReviewResult,
     onTaskQueued,
     onTaskCancelled,
     onTaskError,

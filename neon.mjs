@@ -1,10 +1,8 @@
 #!/usr/bin/env node
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { emitKeypressEvents } from 'node:readline';
-import { createInterface } from 'node:readline/promises';
-import { PassThrough } from 'node:stream';
 import { text as readStreamText } from 'node:stream/consumers';
 import { parseArgs } from 'node:util';
 import {
@@ -15,6 +13,7 @@ import {
   defaultSystemInstruction,
   display,
   effortLevels,
+  executeAuditedShellCommand,
   formatUsageDetail,
   getConfigValue,
   isCancelled,
@@ -22,13 +21,16 @@ import {
   parseEffort,
   parseUsagePricing,
   readLocalEnv,
+  recordShellFileChanges,
   resolveBackendConfig,
   truncateLabel,
 } from './agent.mjs';
-import { captureEnvironment, createAuditLogger, defaultExportPath, exportAuditFile, resolveAuditTarget, truncateAuditStream } from './audit.mjs';
+import { captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, resolveAuditTarget } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
+import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
+import { collectUsageStats, parseStatsArgs, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatShellCommand, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
+import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatReviewCard, formatShellCommand, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
 import { listDirectory, readWorkspaceFile, searchFiles } from './tools.mjs';
 
 const { values, positionals } = parseArgs({
@@ -51,6 +53,10 @@ const { values, positionals } = parseArgs({
     'telegram-token': { type: 'string' },
     'telegram-user': { type: 'string', multiple: true },
     'no-feedback-buttons': { type: 'boolean' },
+    reviewer: { type: 'string' },
+    'reviewer-model': { type: 'string' },
+    'review-mode': { type: 'string' },
+    'codex-bin': { type: 'string' },
     help: { type: 'boolean', short: 'h' },
   },
   allowPositionals: true,
@@ -69,70 +75,10 @@ function compactPhaseLabel(label) {
   return truncateLabel(label, 28);
 }
 
-function chatInput(input, output, editorOutput = output) {
-  if (!input.isTTY) return null;
-  if (!output.isTTY || process.env.TERM === 'dumb') return createInterface({ input, output });
-
-  // Route keystrokes to readline only after distinguishing a paste from a typed Enter.
-  const editorInput = new PassThrough();
-  editorInput.setRawMode = mode => input.setRawMode(mode);
-  const rl = createInterface({ input: editorInput, output: editorOutput, terminal: true });
-  let paste = null;
-  let pasteEnabled = false;
-  let capturing = true;
-  function enablePaste() {
-    if (pasteEnabled) return;
-    pasteEnabled = true;
-    output.write('\x1b[?2004h');
-  }
-  function disablePaste() {
-    if (!pasteEnabled) return;
-    pasteEnabled = false;
-    output.write('\x1b[?2004l');
-  }
-  function onKey(text, key) {
-    if (!capturing) return;
-    if (paste !== null) {
-      if (key?.name === 'paste-end') {
-        const inserted = display(paste.replace(/\r\n?/g, '\n'));
-        rl.line = rl.line.slice(0, rl.cursor) + inserted + rl.line.slice(rl.cursor);
-        rl.cursor += inserted.length;
-        rl.prompt(true);
-        paste = null;
-      } else {
-        paste += key?.sequence ?? text ?? '';
-      }
-    } else if (key?.name === 'paste-start') {
-      paste = '';
-    } else {
-      rl.write(text, key);
-    }
-  }
-  emitKeypressEvents(input);
-  input.on('keypress', onKey);
-  const close = () => rl.close();
-  input.once('end', close);
-  process.once('exit', disablePaste);
-  enablePaste();
-  rl.suspendPaste = disablePaste;
-  rl.resumePaste = enablePaste;
-  rl.clearPaste = () => { paste = null; };
-  rl.pauseInput = () => { capturing = false; paste = null; };
-  rl.resumeInput = () => { capturing = true; };
-  rl.once('close', () => {
-    disablePaste();
-    process.off('exit', disablePaste);
-    input.off('keypress', onKey);
-    input.off('end', close);
-    input.pause();
-  });
-  return rl;
-}
-
 async function runTool(
   { name, args, id },
   workspace,
-  { ask, autoApprove, emit = console.error, enableAutoApprove, beginProgress = startProgress, rememberCollapsed, audit = null, auditMeta = null },
+  { ask, autoApprove, emit = console.error, enableAutoApprove, beginProgress = startProgress, rememberCollapsed, audit = null, auditMeta = null, reportFileChanges = null, panel = null },
   step,
   signal,
 ) {
@@ -151,14 +97,16 @@ async function runTool(
     const command = args?.command;
     if (typeof command !== 'string' || !command.trim()) throw Error('Expected a shell command.');
     if (display(command) !== command) throw Error('Command contains terminal control characters.');
-    activity('Shell', autoApprove ? 'Auto-approved' : 'Command for review', step, emit);
     const maxLength = Math.min(96, Math.max(40, (process.stderr.columns || 80) - 4));
     const formatted = formatShellCommand(command, {
       maxLength,
-      getExpandId: rememberCollapsed ? () => rememberCollapsed('Shell command', command) : null,
+      getExpandId: (!panel && rememberCollapsed) ? () => rememberCollapsed('Shell command', command) : null,
     });
-    emit(formatted.text);
     if (autoApprove) {
+      if (!panel) {
+        activity('Shell', 'Auto-approved', step, emit);
+        emit(formatted.text);
+      }
       audit?.record('tool.approval', {
         tool: 'shell',
         callId,
@@ -168,6 +116,9 @@ async function runTool(
         durationMs: 0,
       }, callMeta);
     } else {
+      panel?.pause();
+      activity('Shell', 'Command for review', step, emit);
+      emit(formatted.text);
       const approvalStart = performance.now();
       if (!ask) {
         const declinedError = 'User declined the command. Do not retry it without new instructions.';
@@ -189,6 +140,8 @@ async function runTool(
           durationMs: 0,
           error: declinedError,
         }, callMeta);
+        panel?.finishTool(null, { tool: 'shell', status: 'declined', command, durationMs: 0 });
+        panel?.resume();
         return { error: declinedError };
       }
       let revealed = !formatted.collapsed;
@@ -219,6 +172,7 @@ async function runTool(
               durationMs: 0,
               error: 'Command cancelled during approval.',
             }, callMeta);
+            panel?.finishTool(null, { tool: 'shell', status: 'cancelled', command, durationMs: 0 });
             throw new CancelledError();
           }
           throw error;
@@ -261,6 +215,8 @@ async function runTool(
             durationMs: 0,
             error: declinedError,
           }, callMeta);
+          panel?.finishTool(null, { tool: 'shell', status: 'declined', command, durationMs: 0 });
+          panel?.resume();
           return { error: declinedError };
         } else {
           audit?.record('tool.approval', {
@@ -274,52 +230,16 @@ async function runTool(
         }
         break;
       }
+      panel?.resume();
     }
-    const progress = beginProgress('Running approved command · 60s timeout');
-    const execStart = performance.now();
+    const toolKey = panel?.startTool({ tool: 'shell', command }) ?? null;
+    const progress = panel ? null : beginProgress('Running approved command · 60s timeout');
     try {
-      const { modelResult, auditDetail } = await new Promise(resolveResult => {
-        const child = execFile('/bin/sh', ['-c', command], {
-          cwd: workspace, encoding: 'utf8', timeout: 60000, killSignal: 'SIGKILL',
-          maxBuffer: 1024 * 1024, signal,
-          env: Object.fromEntries(['HOME', 'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'USER'].filter(k => process.env[k]).map(k => [k, process.env[k]])),
-        }, (error, stdout, stderr) => {
-          const out = stdout || '';
-          const err = stderr || '';
-          const exitCode = error ? (typeof error.code === 'number' ? error.code : null) : 0;
-          const sig = error?.signal || null;
-          const errMessage = typeof error?.code === 'string' ? error.message : undefined;
-          const timedOut = Boolean(error?.killed && error?.signal === 'SIGKILL' && !signal?.aborted);
-          const auditOut = truncateAuditStream(out);
-          const auditErr = truncateAuditStream(err);
-          resolveResult({
-            modelResult: {
-              exitCode,
-              signal: sig,
-              error: errMessage,
-              stdout: out.length > 16000 ? '[truncated, showing last 16,000 chars]\n' + out.slice(-16000) : out,
-              stderr: err.length > 8000 ? '[truncated, showing last 8,000 chars]\n' + err.slice(-8000) : err,
-            },
-            auditDetail: {
-              exitCode,
-              signal: sig,
-              timedOut,
-              error: errMessage,
-              stdout: auditOut.text,
-              stderr: auditErr.text,
-              stdoutBytes: auditOut.bytes,
-              stderrBytes: auditErr.bytes,
-              stdoutTruncated: auditOut.truncated,
-              stderrTruncated: auditErr.truncated,
-            },
-          });
-        });
-        child.stdin.end();
-      });
-      const durationMs = Math.round(performance.now() - execStart);
-      progress.stop();
+      const { modelResult, auditDetail, durationMs, fileChanges } = await executeAuditedShellCommand(command, workspace, signal, { audit });
+      progress?.stop();
+      const changedCount = fileChanges?.hasChanges ? fileChanges.summary.total : 0;
       if (signal?.aborted) {
-        emit('  ' + ui.attention('! Command cancelled'));
+        if (!panel) emit('  ' + ui.attention('! Command cancelled'));
         audit?.record('tool.result', {
           tool: 'shell',
           callId,
@@ -327,12 +247,16 @@ async function runTool(
           cwd: workspace,
           status: 'cancelled',
           durationMs,
+          ...(changedCount ? { filesChanged: changedCount } : {}),
           ...auditDetail,
         }, callMeta);
+        recordShellFileChanges(audit, { callId, command, workspace, fileChanges, callMeta });
+        if (fileChanges?.hasChanges) reportFileChanges?.({ command, ...fileChanges });
+        panel?.finishTool(toolKey, { tool: 'shell', status: 'cancelled', command, exitCode: modelResult.exitCode, signal: modelResult.signal, durationMs, filesChanged: changedCount });
         throw new CancelledError();
       }
       const outcome = modelResult.signal || (modelResult.exitCode === null ? 'execution error' : 'exit ' + modelResult.exitCode);
-      emit('  ' + (modelResult.exitCode === 0 ? ui.success('✓ Completed') : ui.attention('! Command ended')) + '  ' + display(outcome));
+      if (!panel) emit('  ' + (modelResult.exitCode === 0 ? ui.success('✓ Completed') : ui.attention('! Command ended')) + '  ' + display(outcome));
       audit?.record('tool.result', {
         tool: 'shell',
         callId,
@@ -340,15 +264,28 @@ async function runTool(
         cwd: workspace,
         status: modelResult.exitCode === 0 ? 'ok' : 'error',
         durationMs,
+        ...(changedCount ? { filesChanged: changedCount } : {}),
         ...auditDetail,
       }, callMeta);
+      recordShellFileChanges(audit, { callId, command, workspace, fileChanges, callMeta });
+      if (fileChanges?.hasChanges) reportFileChanges?.({ command, ...fileChanges });
+      panel?.finishTool(toolKey, {
+        tool: 'shell',
+        status: modelResult.exitCode === 0 ? 'ok' : 'error',
+        command,
+        exitCode: modelResult.exitCode,
+        signal: modelResult.signal,
+        durationMs,
+        filesChanged: changedCount,
+      });
       return modelResult;
-    } finally { progress.stop(); }
+    } finally { progress?.stop(); }
   }
 
   if (name === 'ask_user') {
     const { question, options } = normalizeQuestionArgs(args);
     const askStart = performance.now();
+    panel?.pause();
     activity('Question', truncateLabel(question, 72), step, emit);
     emit('  ' + question);
     for (const [i, opt] of options.entries()) {
@@ -366,6 +303,7 @@ async function runTool(
         options,
         error: unavailableError,
       }, callMeta);
+      panel?.resume();
       return { error: unavailableError };
     }
     const prompt = options.length
@@ -415,59 +353,124 @@ async function runTool(
       options,
       result: payload,
     }, callMeta);
+    panel?.finishTool(null, { tool: 'ask_user', status: 'ok', question, answer, durationMs });
+    panel?.resume();
     return payload;
   }
 
   const toolStart = performance.now();
   if (name === 'list_directory') {
-    const result = await listDirectory(workspace, args?.path);
-    const durationMs = Math.round(performance.now() - toolStart);
-    activity('List directory', display(result.path), step, emit);
-    emit('  ' + ui.muted(result.total + (result.total === 1 ? ' entry' : ' entries') + (result.total > 500 ? ' · first 500 returned' : '')));
-    const payload = { entries: result.entries, total: result.total };
-    audit?.record('tool.result', {
-      tool: name,
-      callId,
-      status: 'ok',
-      durationMs,
-      path: result.path,
-      result: payload,
-    }, callMeta);
-    return payload;
+    const toolKey = panel?.startTool({ tool: name, path: args?.path || '.' }) ?? null;
+    try {
+      const result = await listDirectory(workspace, args?.path);
+      const durationMs = Math.round(performance.now() - toolStart);
+      if (!panel) {
+        activity('List directory', display(result.path), step, emit);
+        emit('  ' + ui.muted(result.total + (result.total === 1 ? ' entry' : ' entries') + (result.total > 500 ? ' · first 500 returned' : '')));
+      }
+      const payload = { entries: result.entries, total: result.total };
+      audit?.record('tool.result', {
+        tool: name,
+        callId,
+        status: 'ok',
+        durationMs,
+        path: result.path,
+        result: payload,
+      }, callMeta);
+      panel?.finishTool(toolKey, { tool: name, status: 'ok', path: result.path, total: result.total, durationMs });
+      return payload;
+    } catch (error) {
+      panel?.finishTool(toolKey, { tool: name, status: 'error', path: args?.path || '.', error: error.message });
+      throw error;
+    }
   }
   if (name === 'read_file') {
-    const result = await readWorkspaceFile(workspace, args?.path, { signal });
-    const durationMs = Math.round(performance.now() - toolStart);
-    activity('Read file', display(result.path), step, emit);
-    emit('  ' + ui.muted(result.bytes.toLocaleString('en-US') + ' bytes read'));
-    const payload = { text: result.text };
-    audit?.record('tool.result', {
-      tool: name,
-      callId,
-      status: 'ok',
-      durationMs,
-      path: result.path,
-      bytes: result.bytes,
-      result: payload,
-    }, callMeta);
-    return payload;
+    const toolKey = panel?.startTool({ tool: name, path: args?.path || '', startLine: args?.startLine, endLine: args?.endLine }) ?? null;
+    try {
+      const result = await readWorkspaceFile(workspace, args?.path, {
+        startLine: args?.startLine,
+        endLine: args?.endLine,
+        signal,
+      });
+      const durationMs = Math.round(performance.now() - toolStart);
+      if (!panel) {
+        const rangeLabel = result.partial && result.startLine !== null ? `:${result.startLine}-${result.endLine}` : '';
+        activity('Read file', display(result.path) + rangeLabel, step, emit);
+        const lineSummary = result.partial
+          ? (result.startLine !== null ? `lines ${result.startLine}-${result.endLine} of ${result.totalLines} · ` : `past EOF (${result.totalLines} lines) · `)
+          : (result.totalLines ? `${result.totalLines.toLocaleString('en-US')} lines · ` : '');
+        emit('  ' + ui.muted(lineSummary + result.bytes.toLocaleString('en-US') + ' bytes read'));
+      }
+      const payload = {
+        text: result.text,
+        totalLines: result.totalLines,
+        ...(result.startLine !== null ? { startLine: result.startLine, endLine: result.endLine } : {}),
+        ...(result.partial ? { partial: true } : {}),
+      };
+      audit?.record('tool.result', {
+        tool: name,
+        callId,
+        status: 'ok',
+        durationMs,
+        path: result.path,
+        bytes: result.bytes,
+        fileBytes: result.fileBytes,
+        startLine: result.startLine,
+        endLine: result.endLine,
+        totalLines: result.totalLines,
+        partial: result.partial,
+        result: payload,
+      }, callMeta);
+      panel?.finishTool(toolKey, {
+        tool: name,
+        status: 'ok',
+        path: result.path,
+        bytes: result.bytes,
+        startLine: result.startLine,
+        endLine: result.endLine,
+        totalLines: result.totalLines,
+        partial: result.partial,
+        durationMs,
+      });
+      return payload;
+    } catch (error) {
+      panel?.finishTool(toolKey, { tool: name, status: 'error', path: args?.path || '', error: error.message });
+      throw error;
+    }
   }
   if (name === 'search_files') {
-    const result = await searchFiles(workspace, args, { signal });
-    const durationMs = Math.round(performance.now() - toolStart);
-    const detail = JSON.stringify(display(args?.query || '')) + (result.path !== '.' ? ' in ' + display(result.path) : '');
-    activity('Search files', detail, step, emit);
-    emit('  ' + ui.muted(result.totalMatches + (result.totalMatches === 1 ? ' match' : ' matches') + ' across ' + result.filesScanned + (result.filesScanned === 1 ? ' file' : ' files') + (result.truncated ? ' · truncated' : '')));
-    const payload = { matches: result.matches, totalMatches: result.totalMatches, filesScanned: result.filesScanned, truncated: result.truncated };
-    audit?.record('tool.result', {
-      tool: name,
-      callId,
-      status: 'ok',
-      durationMs,
-      path: result.path,
-      result: payload,
-    }, callMeta);
-    return payload;
+    const toolKey = panel?.startTool({ tool: name, query: args?.query || '', path: args?.path || '.' }) ?? null;
+    try {
+      const result = await searchFiles(workspace, args, { signal });
+      const durationMs = Math.round(performance.now() - toolStart);
+      if (!panel) {
+        const detail = JSON.stringify(display(args?.query || '')) + (result.path !== '.' ? ' in ' + display(result.path) : '');
+        activity('Search files', detail, step, emit);
+        emit('  ' + ui.muted(result.totalMatches + (result.totalMatches === 1 ? ' match' : ' matches') + ' across ' + result.filesScanned + (result.filesScanned === 1 ? ' file' : ' files') + (result.truncated ? ' · truncated' : '')));
+      }
+      const payload = { matches: result.matches, totalMatches: result.totalMatches, filesScanned: result.filesScanned, truncated: result.truncated };
+      audit?.record('tool.result', {
+        tool: name,
+        callId,
+        status: 'ok',
+        durationMs,
+        path: result.path,
+        result: payload,
+      }, callMeta);
+      panel?.finishTool(toolKey, {
+        tool: name,
+        status: 'ok',
+        path: result.path,
+        query: args?.query || '',
+        totalMatches: result.totalMatches,
+        filesScanned: result.filesScanned,
+        durationMs,
+      });
+      return payload;
+    } catch (error) {
+      panel?.finishTool(toolKey, { tool: name, status: 'error', query: args?.query || '', error: error.message });
+      throw error;
+    }
   }
   throw Error('Unknown tool.');
 }
@@ -475,7 +478,7 @@ async function runTool(
 async function microphone(seconds, { rl, signal, emit = console.error } = {}) {
   if (!Number.isInteger(seconds) || seconds < 1 || seconds > 60) throw Error('Use /voice with 1 to 60 seconds.');
   const interactive = process.stdin.isTTY && process.stderr.isTTY;
-  activity('Record voice', seconds + 's max · default microphone' + (interactive ? ' · Enter to send · Ctrl-C to cancel' : ''), '', emit);
+  activity('Record voice', seconds + 's max · default microphone' + (interactive ? ' · Enter to send · Esc/Ctrl-C to cancel' : ''), '', emit);
   const progress = startProgress('Recording voice · up to ' + seconds + 's');
   const maxBuffer = 4 * 1024 * 1024;
   const child = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error',
@@ -632,6 +635,20 @@ async function main() {
         ? true
         : !/^(?:0|false|no)$/i.test(envAuto);
   const pricing = parseUsagePricing(process.env, localEnv);
+  const reviewerConfig = resolveReviewerConfig({
+    reviewerFlag: values.reviewer,
+    reviewerModelFlag: values['reviewer-model'],
+    reviewModeFlag: values['review-mode'],
+    codexBinFlag: values['codex-bin'],
+    env: process.env,
+    localEnv,
+  });
+  function formatReviewerSummary(cfg) {
+    if (!cfg?.enabled) return '';
+    const modeDesc = cfg.mode === 'changes' ? 'auto on file changes' : cfg.mode === 'always' ? 'auto every turn' : 'manual /review';
+    return `${cfg.backend} (${modeDesc})${cfg.model ? ` · ${cfg.model}` : ''}`;
+  }
+  const reviewerBanner = formatReviewerSummary(reviewerConfig);
 
   const telegramEnabled = Boolean(values.telegram);
   const interactiveChat = !positionals.length && process.stdin.isTTY;
@@ -658,7 +675,9 @@ async function main() {
         console.error(ui.attention('Audit warning') + '  ' + display(redact(error.message)));
       },
     });
-    const environment = audit.enabled ? await captureEnvironment(workspace) : null;
+    const [environment, baseline] = audit.enabled
+      ? await Promise.all([captureEnvironment(workspace), captureWorkspaceBaseline(workspace).catch(() => null)])
+      : [null, null];
     audit.record('session.start', {
       provider,
       baseUrl,
@@ -672,6 +691,7 @@ async function main() {
       systemInstruction: defaultSystemInstruction,
       tools: declarations,
     });
+    if (baseline) audit.record('workspace.baseline', baseline);
 
     const session = createAgentSession({
       workspace,
@@ -694,13 +714,39 @@ async function main() {
       : !envFeedback
         ? true
         : !/^(?:0|false|no|off)$/i.test(envFeedback);
-    const relay = createTelegramRelay({
+    let relay = null;
+    const reviewer = createSessionReviewer({
+      workspace,
+      primaryModel: activeModel,
+      ...reviewerConfig,
+      audit,
+      redact,
+      onReviewStart({ turnIds, trigger }) {
+        const tag = turnIds.length ? `turn #${turnIds.at(-1)}` : 'session';
+        console.error(`[reviewer] Codex examining ${tag} (${trigger})…`);
+      },
+      onReviewComplete(review) {
+        console.error(`[reviewer] Codex verdict: ${review.verdict.toUpperCase()} (${(review.durationMs / 1000).toFixed(1)}s)`);
+        if (review.chatId) {
+          relay?.sendReviewResult(review.chatId, review).catch(err => {
+            console.error(`[reviewer] Telegram send error: ${display(redact(err.message))}`);
+          });
+        }
+      },
+      onReviewError(error, { cancelled }) {
+        if (!cancelled) console.error(`[reviewer] Error: ${display(redact(error.message))}`);
+      },
+    });
+    relay = createTelegramRelay({
       api,
       session,
       audit,
+      reviewer,
       allowedUsers,
       redact,
       initialFeedbackButtons,
+      auditDirs: [...new Set([audit.filePath ? dirname(audit.filePath) : null, defaultAuditDir({ ...localEnv, ...process.env })].filter(Boolean))],
+      pricing,
       log: line => console.error(line),
     });
 
@@ -715,6 +761,7 @@ async function main() {
     process.on('SIGTERM', onStop);
     try {
       if (backendInfo) console.error(`  backend · ${display(activeModel)} · ${display(backendInfo)}`);
+      if (reviewerBanner) console.error(`  reviewer · ${display(reviewerBanner)}`);
       await runTelegramPolling({
         api,
         relay,
@@ -731,6 +778,8 @@ async function main() {
       process.off('SIGINT', onStop);
       process.off('SIGTERM', onStop);
       await relay.shutdown();
+      reviewer.cancel();
+      await reviewer.waitForIdle();
       await audit.close({ exitReason });
     }
     return;
@@ -778,6 +827,33 @@ async function main() {
   let statusContext = null;
   let statusUsage = null;
   let approvalActive = false;
+  let voiceCancel = null;
+  let voiceDone = null;
+  let compactCancel = null;
+  let singleShotCancel = null;
+  let lastIdleInterrupt = 0;
+
+  function onEscape() {
+    if (voiceCancel) {
+      lastIdleInterrupt = 0;
+      voiceCancel();
+      return;
+    }
+    if (compactCancel) {
+      lastIdleInterrupt = 0;
+      compactCancel();
+      return;
+    }
+    if (singleShotCancel) {
+      lastIdleInterrupt = 0;
+      singleShotCancel();
+      return;
+    }
+    if (approvalActive || turnQueue?.snapshot().busy) {
+      lastIdleInterrupt = 0;
+      turnQueue.cancelActive({ clearQueue: false });
+    }
+  }
 
   const auditTarget = resolveAuditTarget({
     auditFlag: values.audit,
@@ -797,11 +873,13 @@ async function main() {
 
   let footer = null;
   let session = null;
+  let reviewer = null;
 
   function idlePhase() {
     const parts = ['Ready'];
     if (session?.getAutoApprove()) parts.push('auto');
     if (telegramEnabled) parts.push('tg');
+    if (reviewer?.running) parts.push('reviewing');
     if (session?.bgCompactor.running) parts.push('compressing');
     return parts.join(' · ');
   }
@@ -868,7 +946,7 @@ async function main() {
         onResume: () => rl?.resumePaste?.(),
       })
     : null;
-  rl = chatInput(process.stdin, process.stderr, footer?.editorOutput);
+  rl = createChatInput(process.stdin, process.stderr, { editorOutput: footer?.editorOutput, onEscape });
   const live = createLiveTerminal({ stdout: process.stdout, stderr: process.stderr, footer, rl });
   log = line => live.writeLog(line);
   if (rl) {
@@ -884,7 +962,9 @@ async function main() {
   const chat = interactiveChat && Boolean(rl);
 
   let exitReason = 'normal';
-  const environment = audit.enabled ? await captureEnvironment(workspace) : null;
+  const [environment, baseline] = audit.enabled
+    ? await Promise.all([captureEnvironment(workspace), captureWorkspaceBaseline(workspace).catch(() => null)])
+    : [null, null];
   audit.record('session.start', {
     provider,
     baseUrl,
@@ -898,6 +978,7 @@ async function main() {
     systemInstruction: defaultSystemInstruction,
     tools: declarations,
   });
+  if (baseline) audit.record('workspace.baseline', baseline);
 
   let compressionNotice = null;
   const collapsedStore = [];
@@ -974,9 +1055,6 @@ async function main() {
 
   let promptController = null;
   let savedDraft = null;
-  let voiceCancel = null;
-  let voiceDone = null;
-  let lastIdleInterrupt = 0;
 
   async function askApproval(promptText, signal, phaseLabel = 'Approval needed') {
     if (!chat) return ask ? ask(promptText, signal) : '';
@@ -1026,10 +1104,28 @@ async function main() {
   const formatTerminalMarkdown = Boolean(process.stdout.isTTY && process.env.TERM !== 'dumb' && !process.env.NO_COLOR);
 
   async function runLocalTurn(parts, signal, turnMeta = {}) {
-    let compactProgress = null;
-    let roundProgress = null;
     let mdRenderer = null;
     let latestStreamContext = statusContext;
+    const usePanel = Boolean(process.stderr.isTTY && process.env.TERM !== 'dumb');
+    let compactProgress = null;
+    let roundProgress = null;
+    let panel = null;
+
+    function ensurePanel() {
+      if (!usePanel) return null;
+      if (!panel || panel.collapsed) {
+        panel = createActivityPanel({
+          live,
+          output: process.stderr,
+          style: ui,
+          rememberCollapsed: chat ? rememberCollapsed : null,
+          taskId: turnMeta.taskId ?? null,
+          label: turnMeta.showPanelLabel ? (turnMeta.label || '') : '',
+        });
+      }
+      return panel;
+    }
+
     try {
       const result = await session.turn(
         parts,
@@ -1040,21 +1136,23 @@ async function main() {
           isCancelled: (error, sig) => isCancelled(error, sig) || rlClosed,
           onCompactStart(current) {
             refreshFooter(current, 'Checking context');
-            compactProgress = beginProgress('Checking context size', current);
+            if (usePanel) ensurePanel().setPhase('Checking context');
+            else compactProgress = beginProgress('Checking context size', current);
           },
           onCompactSummarizing(current) {
             refreshFooter(current, 'Compressing');
-            compactProgress?.update('Summarizing earlier messages');
+            if (usePanel) ensurePanel().setPhase('Compressing context');
+            else compactProgress?.update('Summarizing earlier messages');
           },
           onCompressed(before, after) {
             compactProgress?.stop();
             compactProgress = null;
-            log('Context compressed · ' + before.toLocaleString('en-US') + ' → ' + after.toLocaleString('en-US') + ' tokens');
+            log('  ' + ui.muted('Context compressed · ' + before.toLocaleString('en-US') + ' → ' + after.toLocaleString('en-US') + ' tokens'));
           },
           onCompactDeferred(error) {
             compactProgress?.stop();
             compactProgress = null;
-            log('Context compression deferred · ' + display(redact(error.message)));
+            log('  ' + ui.muted('Context compression deferred · ' + display(redact(error.message))));
           },
           onCompactEnd() {
             compactProgress?.stop();
@@ -1064,15 +1162,21 @@ async function main() {
             roundProgress?.stop();
             mdRenderer = null;
             latestStreamContext = pending;
-            refreshFooter(pending, 'Waiting');
-            const stage = round > 1 ? 'Awaiting reply to tool results · round ' + round : `Waiting for ${providerLabel} to respond`;
-            roundProgress = beginProgress(stage, pending);
+            refreshFooter(pending, round > 1 ? `Round ${round}` : 'Thinking');
+            if (usePanel) {
+              ensurePanel().setPhase(round > 1 ? `Thinking · round ${round}` : 'Thinking', { round });
+            } else {
+              const stage = round > 1 ? 'Awaiting reply to tool results · round ' + round : `Waiting for ${providerLabel} to respond`;
+              roundProgress = beginProgress(stage, pending);
+            }
           },
           onRetry(msg) {
-            roundProgress?.update(msg);
+            if (usePanel) ensurePanel().setPhase(msg);
+            else roundProgress?.update(msg);
           },
           onReceiving({ round }) {
-            roundProgress?.update(`Receiving ${providerLabel} response · round ` + round);
+            if (usePanel) ensurePanel().setPhase('Receiving', { round });
+            else roundProgress?.update(`Receiving ${providerLabel} response · round ` + round);
           },
           onUsage(liveContext, showedReply, liveUsage) {
             statusContext = liveContext;
@@ -1087,13 +1191,13 @@ async function main() {
           },
           onStreamStart({ context: liveContext }) {
             roundProgress?.stop();
+            panel?.collapse({ status: 'ok' });
             latestStreamContext = liveContext;
             refreshFooter(liveContext, 'Replying');
-            if (chat && process.stdout.isTTY && process.stderr.isTTY) log('\n' + ui.accent('neon ›'));
+            if (chat && process.stdout.isTTY && process.stderr.isTTY) log('\n' + ui.accent('◆ neon'));
             if (formatTerminalMarkdown) {
               mdRenderer = createMarkdownTerminalRenderer({
                 output: process.stdout,
-                width: process.stdout.columns || 80,
                 write(chunk) {
                   live.writeReply(chunk);
                   if (chunk.endsWith('\n')) refreshFooter(latestStreamContext, currentPhase);
@@ -1127,11 +1231,16 @@ async function main() {
               ? 'Tools ' + first + '-' + last + '/' + total
               : 'Tool ' + first + '/' + total;
             refreshFooter(pending, label);
+            if (usePanel) {
+              ensurePanel().setPhase(batch.items.length > 1 ? `Running ${batch.items.length} tools` : 'Running tool');
+            }
           },
           onToolError(error, call, index, total, emit) {
-            emit('  ' + ui.muted((index + 1) + '/' + total + '  ') + ui.attention('Tool failed') + '  ' + display(call.name + ': ' + redact(error.message)));
+            if (!usePanel) {
+              emit('  ' + ui.muted((index + 1) + '/' + total + '  ') + ui.attention('Tool failed') + '  ' + display(call.name + ': ' + redact(error.message)));
+            }
           },
-          runTool(call, { step, emit, auditMeta, pending, signal: toolSignal, autoApprove: currentAuto, enableAutoApprove }) {
+          runTool(call, { step, emit, auditMeta, pending, signal: toolSignal, autoApprove: currentAuto, enableAutoApprove, reportFileChanges }) {
             return runTool(call, workspace, {
               ask: ask ? askApproval : null,
               autoApprove: currentAuto,
@@ -1141,6 +1250,8 @@ async function main() {
               rememberCollapsed: chat ? rememberCollapsed : null,
               audit,
               auditMeta,
+              reportFileChanges,
+              panel: usePanel ? ensurePanel() : null,
             }, step, toolSignal);
           },
           shouldStartBackgroundCompact: () => chat && !turnQueue?.snapshot().pendingCount,
@@ -1155,18 +1266,77 @@ async function main() {
           },
         },
       );
+      panel?.collapse({ status: 'ok' });
       statusContext = result.context;
       statusUsage = result.usage;
+      if (result.turnSummary) {
+        reviewer?.recordTurn(result.turnSummary, { inputSource: chat ? 'interactive' : 'cli' });
+      }
       return result.repliedAny;
+    } catch (error) {
+      panel?.collapse({ status: isCancelled(error, signal) ? 'cancelled' : 'error' });
+      throw error;
     } finally {
       compactProgress?.stop();
       roundProgress?.stop();
+      if (panel && !panel.collapsed) panel.collapse({ status: 'ok' });
     }
   }
 
   let telegramRelay = null;
   let telegramController = null;
   let pollingPromise = null;
+
+  reviewer = createSessionReviewer({
+    workspace,
+    primaryModel: activeModel,
+    ...reviewerConfig,
+    audit,
+    redact,
+    onStateChange() {
+      if (!turnQueue?.snapshot().busy && !approvalActive) {
+        refreshFooter(session.getContext(), idlePhase(), session.getUsage());
+      }
+    },
+    onReviewStart({ turnIds, trigger, focus }) {
+      const target = turnIds.length
+        ? (turnIds.length === 1 ? `turn #${turnIds[0]}` : `turns #${turnIds[0]}-#${turnIds.at(-1)}`)
+        : 'session';
+      const focusPart = focus ? ` · ${truncateLabel(display(focus), 50)}` : '';
+      const notice = '  ' + ui.muted(`◌ Reviewer (codex) examining ${target}${trigger === 'manual' ? '' : ' (auto)'}${focusPart}…`);
+      if (live.canLiveRender && !turnQueue?.snapshot().busy && !live.hasLiveBlock) {
+        live.setLiveBlock([notice]);
+      } else if (!live.canLiveRender) {
+        log(notice);
+      }
+    },
+    onReviewComplete(review) {
+      const card = formatReviewCard(review, {
+        output: process.stderr,
+        width: process.stderr.columns || 80,
+        color: formatTerminalMarkdown,
+        showApplyHint: chat,
+      });
+      if (live.canLiveRender && !turnQueue?.snapshot().busy && live.hasLiveBlock) {
+        live.commitLiveBlock(['', ...card.split('\n'), '']);
+      } else {
+        log('\n' + card + '\n');
+      }
+      if (review.chatId && telegramRelay) {
+        telegramRelay.sendReviewResult(review.chatId, review).catch(err => {
+          log(ui.attention('Reviewer Telegram error') + '  ' + display(redact(err.message)));
+        });
+      }
+    },
+    onReviewError(error, { cancelled }) {
+      if (live.canLiveRender && !turnQueue?.snapshot().busy && live.hasLiveBlock) {
+        live.clearLiveBlock();
+      }
+      if (!cancelled) {
+        log(ui.attention('Reviewer warning') + '  ' + display(redact(error.message)));
+      }
+    },
+  });
 
   turnQueue = chat ? createTurnQueue({
     isCancelled,
@@ -1190,13 +1360,16 @@ async function main() {
     },
     onStart(item, wasQueued) {
       const fromTg = item.chatId !== undefined;
-      refreshFooter(statusContext, fromTg ? 'Telegram' : 'Starting');
-      const prefix = fromTg ? '[tg] ' : '';
-      const line = taskNotice(wasQueued ? 'dequeued' : 'started', {
-        id: item.id,
-        label: truncateLabel(prefix + display(item.label)),
-      });
-      log(wasQueued ? '\n' + line : line);
+      item._wasQueued = wasQueued;
+      refreshFooter(statusContext, fromTg ? 'Telegram' : 'Thinking');
+      if (fromTg || wasQueued) {
+        const prefix = fromTg ? '[tg] ' : '';
+        const line = taskNotice(wasQueued ? 'dequeued' : 'started', {
+          id: item.id,
+          label: truncateLabel(prefix + display(item.label)),
+        });
+        log(wasQueued ? '\n' + line : line);
+      }
     },
     async run(item, signal) {
       if (item.chatId !== undefined) {
@@ -1209,6 +1382,7 @@ async function main() {
       const replied = await runLocalTurn(item.parts, signal, {
         taskId: item.id,
         label: item.label,
+        showPanelLabel: Boolean(item._wasQueued),
         inputSource: item.inputSource || 'interactive',
       });
       if (replied) log('');
@@ -1235,10 +1409,13 @@ async function main() {
       api: telegramApi,
       session,
       audit,
+      reviewer,
       allowedUsers,
       redact,
       initialFeedbackButtons,
       externalQueue: turnQueue,
+      auditDirs: [...new Set([audit.filePath ? dirname(audit.filePath) : null, defaultAuditDir({ ...localEnv, ...process.env })].filter(Boolean))],
+      pricing,
       log,
       onPhase(phaseLabel, ctx, usage) {
         if (ctx) statusContext = ctx;
@@ -1253,6 +1430,11 @@ async function main() {
     if (voiceCancel) {
       lastIdleInterrupt = 0;
       voiceCancel();
+      return;
+    }
+    if (compactCancel) {
+      lastIdleInterrupt = 0;
+      compactCancel();
       return;
     }
     if (approvalActive) {
@@ -1295,10 +1477,37 @@ async function main() {
       const prompt = [positional, piped].filter(Boolean).join('\n\n');
       if (!prompt) throw Error(helpText(process.stderr));
       const inputSource = positional && piped ? 'cli+stdin' : piped ? 'stdin' : 'cli';
-      await runLocalTurn([{ text: prompt }], undefined, { inputSource, label: truncateLabel(prompt, 120) });
+      const singleShotController = new AbortController();
+      singleShotCancel = () => singleShotController.abort(new CancelledError());
+      const onSingleSigint = () => singleShotCancel?.();
+      const rawEnabled = Boolean(process.stdin.isTTY && rl);
+      if (rawEnabled) {
+        process.on('SIGINT', onSingleSigint);
+        rl.on('SIGINT', onSingleSigint);
+        try { process.stdin.setRawMode(true); process.stdin.resume(); } catch {}
+      }
+      try {
+        await runLocalTurn([{ text: prompt }], singleShotController.signal, { inputSource, label: truncateLabel(prompt, 120) });
+        if (reviewer.running) await reviewer.waitForIdle();
+      } catch (error) {
+        if (isCancelled(error, singleShotController.signal)) {
+          exitReason = 'cancelled';
+          console.error('  ' + ui.muted('Cancelled.'));
+          return;
+        }
+        throw error;
+      } finally {
+        singleShotCancel = null;
+        if (rawEnabled) {
+          process.off('SIGINT', onSingleSigint);
+          rl.off('SIGINT', onSingleSigint);
+          try { process.stdin.setRawMode(false); } catch {}
+          process.stdin.pause();
+        }
+      }
       return;
     }
-    log(welcome(activeModel, display(workspace), session.getAutoApprove(), session.getEffort(), audit.enabled ? display(audit.filePath) : '', telegramBanner, backendInfo));
+    log(welcome(activeModel, display(workspace), session.getAutoApprove(), session.getEffort(), audit.enabled ? display(audit.filePath) : '', telegramBanner, backendInfo, reviewerBanner));
     if (process.stderr.isTTY && footer?.pinned) log('');
 
     if (telegramEnabled && telegramRelay) {
@@ -1407,6 +1616,8 @@ async function main() {
         if (baseUrl) log('  ' + ui.muted(`Backend: ${display(baseUrl)}`));
         log('  ' + ui.muted(`Workspace: ${display(workspace)}`));
         if (telegramEnabled) log('  ' + ui.muted(`Telegram: ${telegramBanner}`));
+        const rs = reviewer.status();
+        log('  ' + ui.muted(`Reviewer: ${rs.enabled ? `${rs.backend} (${rs.mode}${rs.model ? `, ${rs.model}` : ''})${rs.running ? ' · reviewing' : ''}` : 'off (use /review or /review on)'}`));
         log('  ' + ui.muted(`Context: ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / ${contextLimit.toLocaleString('en-US')} tokens`));
         log('  ' + ui.muted(`Usage: ${formatUsageDetail(session.getUsage())}` + (session.hasPricing ? '' : '  (set NEON_INPUT_COST_PER_M / NEON_OUTPUT_COST_PER_M for USD cost)')));
         log('  ' + ui.muted(q.active
@@ -1415,6 +1626,34 @@ async function main() {
         if (s.enabled) {
           log('  ' + ui.muted(`Audit: ${s.paused ? 'paused' : 'active'} · ${s.events} events · ${s.turns} turns · ${s.shellCommands} shell (${s.shellSucceeded} ok, ${s.shellFailed} failed)`));
         }
+        continue;
+      }
+      const statsCmd = line.match(/^\/stats(?:\s+([\s\S]+))?$/i);
+      if (statsCmd) {
+        let parsed;
+        try {
+          parsed = parseStatsArgs(statsCmd[1] || '');
+        } catch (error) {
+          log(ui.error('Error') + '  ' + display(error.message));
+          continue;
+        }
+        if (audit.enabled) await audit.flush();
+        const statsDirs = [...new Set([
+          audit.filePath ? dirname(audit.filePath) : null,
+          defaultAuditDir({ ...localEnv, ...process.env }),
+        ].filter(Boolean))];
+        const stats = await collectUsageStats({
+          auditDirs: statsDirs,
+          liveUsage: session.getUsage(),
+          liveModel: activeModel,
+          includeLiveUsage: !audit.enabled || audit.paused,
+          pricing,
+        });
+        log(renderUsageChart(stats, {
+          ...parsed,
+          output: process.stderr,
+          width: process.stderr.columns || 80,
+        }));
         continue;
       }
       if (line === '/cancel') {
@@ -1461,7 +1700,11 @@ async function main() {
         if (arg === 'list') {
           const maxLength = Math.min(96, Math.max(40, (process.stderr.columns || 80) - 4));
           for (const entry of collapsedStore) {
-            log(formatShellCommand(entry.content, { maxLength, expandId: entry.id }).text);
+            if (entry.title === 'Shell command') {
+              log(formatShellCommand(entry.content, { maxLength, expandId: entry.id }).text);
+            } else {
+              log('  ' + ui.muted(`▸ ${entry.title}  (/expand ${entry.id})`));
+            }
           }
           continue;
         }
@@ -1483,6 +1726,42 @@ async function main() {
         log(display(entry.content.replace(/\r?\n$/, '')));
         continue;
       }
+      const reviewCmd = line.match(/^\/review(?:\s+([\s\S]+))?$/i);
+      if (reviewCmd) {
+        const rest = (reviewCmd[1] || '').trim();
+        const [subRaw] = rest ? rest.split(/\s+/) : [];
+        const sub = (subRaw || '').toLowerCase();
+        if (sub === 'status') {
+          const rs = reviewer.status();
+          const stateLabel = rs.enabled ? ui.success(`${rs.backend} (${rs.mode})`) : ui.muted('off');
+          log('  ' + ui.accent('Reviewer') + '  ' + stateLabel + (rs.model ? '  ' + ui.muted(`model: ${rs.model}`) : ''));
+          log('  ' + ui.muted(`${rs.running ? 'reviewing…' : 'idle'} · ${rs.reviewCount} ${rs.reviewCount === 1 ? 'review' : 'reviews'} · ${rs.pendingTurns} unreviewed ${rs.pendingTurns === 1 ? 'turn' : 'turns'}${rs.threadId ? ` · thread ${rs.threadId.slice(0, 8)}` : ''}${rs.lastReview ? ` · last: ${rs.lastReview.verdict.toUpperCase()}` : ''}`));
+          continue;
+        }
+        if (sub === 'on' || sub === 'off' || sub === 'changes' || sub === 'always' || sub === 'manual') {
+          const next = reviewer.setMode(sub);
+          log(ui.success('✓') + (next.enabled
+            ? ` Codex reviewer enabled (mode: ${next.mode}).`
+            : ' Codex reviewer disabled (you can still run /review manually anytime).'));
+          continue;
+        }
+        if (sub === 'reset') {
+          reviewer.reset();
+          log(ui.success('✓') + ' Reviewer thread reset.');
+          continue;
+        }
+        if (sub === 'apply') {
+          const prompt = reviewer.buildApplyPrompt();
+          if (!prompt) {
+            log('  ' + ui.muted('No reviewer feedback available yet. Run /review first.'));
+            continue;
+          }
+          turnQueue.enqueue({ label: 'Apply Codex reviewer feedback', parts: [{ text: prompt }], inputSource: 'interactive' });
+          continue;
+        }
+        reviewer.reviewNow({ focus: rest }).catch(() => {});
+        continue;
+      }
       const auditCmd = line.match(/^\/audit(?:\s+([\s\S]+))?$/i);
       if (auditCmd) {
         const rest = (auditCmd[1] || '').trim();
@@ -1495,7 +1774,7 @@ async function main() {
           } else {
             const stateLabel = s.paused ? ui.attention('paused') : ui.success('active');
             log('  ' + ui.accent('Audit') + '  ' + stateLabel + '  ' + ui.muted(display(s.filePath)));
-            log('  ' + ui.muted(`session ${s.sessionId.slice(0, 8)} · ${s.events} events · ${s.turns} turns · ${s.toolCalls} tools · ${s.shellCommands} shell (${s.shellSucceeded} ok, ${s.shellFailed} failed) · ${s.annotations} tags`));
+            log('  ' + ui.muted(`session ${s.sessionId.slice(0, 8)} · ${s.events} events · ${s.turns} turns · ${s.toolCalls} tools · ${s.shellCommands} shell (${s.shellSucceeded} ok, ${s.shellFailed} failed)${s.filesChanged ? ` · ${s.filesChanged} file changes` : ''} · ${s.annotations} tags`));
           }
           continue;
         }
@@ -1556,9 +1835,28 @@ async function main() {
           continue;
         }
         const focus = (compactCmd[1] || '').trim();
+        const compactController = new AbortController();
+        compactCancel = () => compactController.abort(new CancelledError('Compaction cancelled.'));
+        let restoreCompactKeys = null;
+        if (process.stdin.isTTY) {
+          rl?.pauseInput?.();
+          const onCompactKey = (_text, key) => {
+            if ((key?.ctrl && key?.name === 'c') || (key?.name === 'escape' && !key.ctrl && !key.shift)) {
+              compactCancel?.();
+            }
+          };
+          try { process.stdin.setRawMode(true); process.stdin.resume(); } catch {}
+          process.stdin.on('keypress', onCompactKey);
+          restoreCompactKeys = () => {
+            process.stdin.off('keypress', onCompactKey);
+            try { process.stdin.setRawMode(false); } catch {}
+            process.stdin.pause();
+            rl?.resumeInput?.();
+          };
+        }
         const progress = beginProgress('Summarizing earlier messages', session.getContext());
         try {
-          const res = await session.compactNow({ focus });
+          const res = await session.compactNow({ focus, signal: compactController.signal });
           progress.stop();
           statusContext = session.getContext();
           statusUsage = session.getUsage();
@@ -1576,7 +1874,14 @@ async function main() {
         } catch (error) {
           progress.stop();
           refreshFooter(session.getContext(), idlePhase(), session.getUsage());
-          log(ui.error('Error') + '  ' + display(redact(error.message)));
+          if (isCancelled(error, compactController.signal)) {
+            log('  ' + ui.muted('Compaction cancelled.'));
+          } else {
+            log(ui.error('Error') + '  ' + display(redact(error.message)));
+          }
+        } finally {
+          compactCancel = null;
+          restoreCompactKeys?.();
         }
         continue;
       }
@@ -1586,6 +1891,7 @@ async function main() {
         compressionNotice = null;
         collapsedStore.length = 0;
         session.resetContext();
+        reviewer.reset();
         statusContext = session.getContext();
         refreshFooter(statusContext, idlePhase(), session.getUsage());
         log(ui.success('✓') + ' Conversation cleared.');
@@ -1666,6 +1972,8 @@ async function main() {
       await pollingPromise;
     }
     session.bgCompactor.cancel();
+    reviewer?.cancel();
+    await reviewer?.waitForIdle();
     await audit.close({ exitReason });
     live.close();
     rl?.close();

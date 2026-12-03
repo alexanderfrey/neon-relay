@@ -234,9 +234,12 @@ neon-relay --export-audit ~/.neon/audit \
 | `session.start` / `session.end` | Provider, model, base URL, context limit, effort, interface, OS/arch/kernel/Node version, workspace, Git branch/commit/dirty state, system prompt, tool schemas, totals |
 | `turn.start` / `turn.end` | Input source (`interactive`, `voice`, `telegram`, `telegram_voice`, `telegram_photo`, `telegram_document`, `cli`, `stdin`), prompt parts, round/tool/shell counts, duration, status |
 | `model.request` / `model.retry` / `model.response` / `model.error` | Context size, retries, reasoning trace (`thoughts`), visible text, tool calls, token usage metadata, latency |
-| `tool.call` / `tool.approval` / `tool.result` | Tool arguments, parallel flag, approval decision & wait time, shell command, `cwd`, `exitCode`, `signal`, `timedOut`, `stdout`/`stderr` (up to 64 KiB each), `ask_user` answers |
+| `workspace.baseline` | Pre-session working-tree state (Git commit/branch, pre-existing dirty/untracked file diffs, hashes; protected files redacted) |
+| `tool.call` / `tool.approval` / `tool.result` | Tool arguments, parallel flag, approval decision & wait time, structured `read_file` line ranges (`startLine`/`endLine`/`totalLines`), shell command, `cwd`, `exitCode`, `signal`, `timedOut`, `stdout`/`stderr` (up to 64 KiB each), `ask_user` answers |
+| `file.changes` | Exact per-shell file deltas (added/modified/deleted files, unified diffs, SHA-256 hashes, byte counts, Git branch/commit transitions; binaries & protected files safely summarized) |
 | `context.compressed` | Inline or background compaction token counts and summary |
 | `session.setting` / `session.reset` | Mid-session `/effort`, `/auto`, `/feedback`, and `/reset` boundaries |
+| `review.request` / `review.result` / `review.error` | Codex reviewer prompts, persistent thread IDs, verdicts (`lgtm`/`suggestions`/`issues`), critiques, and latencies |
 | `turn.annotation` | Human labels/notes from Telegram 👍/👎 buttons, `/audit tag`, or `/audit note` |
 
 **`trajectories` record (`neon.training.trajectory.v1`):**
@@ -309,11 +312,13 @@ Slash commands execute immediately—even while a background task is running:
 | Command | CLI | Telegram | Description |
 | --- | :-: | :-: | --- |
 | `/status` | ✓ | ✓ | Model, backend, workspace, context tokens, cumulative token usage/cost, queue & audit stats |
+| `/stats [range] [metric]` | ✓ | ✓ | Historical usage stats rendered as a GitHub contribution chart (`30d`, `12w`, `6m`, `1y`; `tokens`, `calls`, `turns`, `cost`) |
 | `/effort [level]` | ✓ | ✓ | Show/pick thinking effort (`default`, `minimal`, `low`, `medium`, `high`; opens button picker in Telegram) |
 | `/auto [on\|off]` | ✓ | ✓ | Toggle shell auto-approval (opens button picker in Telegram when called without args) |
 | `/feedback [on\|off]` | — | ✓ | Toggle 👍/👎 training feedback buttons on completed Telegram replies |
 | `/queue [clear]` | ✓ | ✓ | Inspect or clear queued follow-up instructions |
 | `/expand [id\|list]` | ✓ | — | Show full text of collapsed multiline or long shell commands |
+| `/review [cmd]` | ✓ | ✓ | Run Codex reviewer (`[focus]`, `apply`, `on`/`off`, `changes`/`always`/`manual`, `status`, `reset`) |
 | `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |
 | `/voice [seconds]` | ✓ | — | Record audio from default macOS mic (1–60s, default 10s; Enter/Space to send) |
 | `/compact [focus]` | ✓ | ✓ | Summarize conversation history on demand to free context space |
@@ -322,7 +327,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/exit` | ✓ | — | Flush audit log, stop Telegram polling, and exit cleanly |
 | `/help` | ✓ | ✓ | Show available commands |
 
-**Terminal shortcuts:** `Ctrl-C` with text clears your draft without interrupting background tasks · `Ctrl-C` on an empty prompt cancels the active task & queue · `Ctrl-C` twice while idle (or `Ctrl-D`) exits cleanly.
+**Terminal shortcuts:** `Esc` cancels the current active request (without losing your draft text) · `Ctrl-C` with text clears your draft without interrupting background tasks · `Ctrl-C` on an empty prompt cancels the active task & queue · `Ctrl-C` twice while idle (or `Ctrl-D`) exits cleanly.
 
 ---
 
@@ -345,6 +350,10 @@ Slash commands execute immediately—even while a background task is running:
 | `--no-feedback-buttons` | `TELEGRAM_FEEDBACK_BUTTONS=0` | on | Hide 👍/👎 training feedback buttons on Telegram replies |
 | `--audit <file\|dir\|off>` | `NEON_AUDIT_FILE` / `NEON_AUDIT_DIR` | `~/.neon/audit` | Audit log destination (`.jsonl` file or directory) or `off` |
 | `--no-audit` | `NEON_AUDIT=0` | — | Disable session audit logging |
+| `--reviewer <codex\|off>` | `NEON_REVIEWER` | `off` | Attach a persistent read-only Codex CLI reviewer (uses active Codex subscription) |
+| `--review-mode <mode>` | `NEON_REVIEW_MODE` | `changes` | Auto-review trigger: `changes` (turns with file edits), `always`, or `manual` |
+| `--reviewer-model <id>` | `NEON_REVIEWER_MODEL` | codex default | Optional model override passed to Codex CLI |
+| `--codex-bin <path>` | `NEON_CODEX_BIN` | `codex` | Optional path to the `codex` CLI binary |
 | `--export-audit <file\|dir>` | — | — | Export raw audit JSONL file(s) to training JSONL and exit (offline) |
 | `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories` or `shell` |
 | `--export-out <file>` | — | `stdout` | Output file for `--export-audit` |
@@ -366,12 +375,14 @@ Slash commands execute immediately—even while a background task is running:
 | `agent.mjs` | Multi-provider agent engine (`gemini`, `openrouter`, `vllm`, `openai`), retries, tool loop, usage/cost tracker, compaction |
 | `gemini-stream.mjs` | UTF-8/SSE parser for Gemini streams and chunk-safe secret redaction |
 | `openai-stream.mjs` | OpenAI-compatible Chat Completions SSE client (tool calls, reasoning traces, multimodal parts, `/v1/models` discovery) |
+| `stats.mjs` | Historical usage aggregator from audit logs and GitHub contribution heatmap renderer (terminal & Telegram) |
 | `telegram.mjs` | Telegram Bot API long-polling relay, HTML/table/expandable formatting, media handling, inline buttons & pickers |
 | `terminal.mjs` | Chalk Truecolor theme, streaming Markdown/code/diff/table renderer, pinned status bar, live prompt redraw engine |
 | `audit.mjs` | Append-only JSONL audit logger, secret/blob sanitization, OS/Git environment capture, offline dataset exporter |
 | `tools.mjs` | Workspace-sandboxed `list_directory`, `read_file`, `search_files`, protected-path filtering, parallel batch scheduler |
 | `context.mjs` | Token accounting, dynamic-threshold context compaction, transcript serialization, background compactor |
 | `queue.mjs` | Non-blocking FIFO turn queue with per-task `AbortController` cancellation |
+| `reviewer.mjs` | Persistent read-only Codex CLI reviewer (`codex exec` / `codex exec resume`), verdict parsing, audit integration |
 | `*.test.mjs` | Native `node:test` test suites covering every module |
 
 </details>

@@ -2,7 +2,7 @@ import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 export const parallelTools = new Set(['list_directory', 'read_file', 'search_files']);
-const defaultIgnoredDirs = new Set([
+export const defaultIgnoredDirs = new Set([
   'node_modules', '.next', 'dist', 'build', 'coverage',
   '.cache', '__pycache__', 'target', 'vendor', '.venv', 'venv',
 ]);
@@ -31,15 +31,83 @@ export async function listDirectory(workspace, inputPath) {
   };
 }
 
-export async function readWorkspaceFile(workspace, inputPath, { signal } = {}) {
+function parseOptionalLine(value, name) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw Error(`${name} must be a positive integer.`);
+  }
+  return value;
+}
+
+const maxReadSliceBytes = 131072;
+const maxRangeFileBytes = 10 * 1024 * 1024;
+
+export async function readWorkspaceFile(workspace, inputPath, { startLine, endLine, signal } = {}) {
+  const reqStart = parseOptionalLine(startLine, 'startLine');
+  const reqEnd = parseOptionalLine(endLine, 'endLine');
+  if (reqStart !== null && reqEnd !== null && reqEnd < reqStart) {
+    throw Error('endLine must be greater than or equal to startLine.');
+  }
+  const hasRange = reqStart !== null || reqEnd !== null;
   const { target, local } = await resolveWorkspacePath(workspace, inputPath);
   const info = await stat(target);
-  if (!info.isFile() || info.size > 131072) {
-    throw Error('Expected a regular file up to 128 KiB. For larger files, propose a targeted shell command.');
+  if (!info.isFile()) {
+    throw Error('Expected a regular file.');
+  }
+  if (!hasRange && info.size > maxReadSliceBytes) {
+    throw Error('Expected a regular file up to 128 KiB. Pass startLine and endLine to read a line range, or propose a targeted shell command.');
+  }
+  if (hasRange && info.size > maxRangeFileBytes) {
+    throw Error('File exceeds 10 MiB limit for read_file. Propose a targeted shell command.');
   }
   const data = await readFile(target, signal ? { signal } : undefined);
   const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
-  return { path: local, bytes: data.length, text };
+  const lines = text.match(/[^\n]*\n|[^\n]+/g) || [];
+  const totalLines = lines.length;
+
+  if (!hasRange) {
+    return {
+      path: local,
+      bytes: data.length,
+      fileBytes: data.length,
+      startLine: totalLines > 0 ? 1 : null,
+      endLine: totalLines > 0 ? totalLines : null,
+      totalLines,
+      partial: false,
+      text,
+    };
+  }
+
+  const from = reqStart ?? 1;
+  const to = reqEnd !== null ? Math.min(reqEnd, totalLines) : totalLines;
+  if (totalLines === 0 || from > totalLines) {
+    return {
+      path: local,
+      bytes: 0,
+      fileBytes: data.length,
+      startLine: null,
+      endLine: null,
+      totalLines,
+      partial: true,
+      text: '',
+    };
+  }
+
+  const slice = lines.slice(from - 1, to).join('');
+  const sliceBytes = Buffer.byteLength(slice, 'utf8');
+  if (sliceBytes > maxReadSliceBytes) {
+    throw Error(`Selected line range (${from}-${to}) exceeds 128 KiB (${sliceBytes.toLocaleString('en-US')} bytes). Request a smaller line range.`);
+  }
+  return {
+    path: local,
+    bytes: sliceBytes,
+    fileBytes: data.length,
+    startLine: from,
+    endLine: to,
+    totalLines,
+    partial: from > 1 || to < totalLines,
+    text: slice,
+  };
 }
 
 function throwIfAborted(signal) {

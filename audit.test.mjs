@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
+import { createAgentSession } from './agent.mjs';
 import {
   auditSchemaVersion,
   buildShellSteps,
   buildTrajectories,
   captureEnvironment,
+  captureWorkspaceBaseline,
+  captureWorkspaceSnapshot,
   createAuditLogger,
+  createUnifiedDiff,
+  diffWorkspaceSnapshots,
   defaultExportPath,
   exportAuditFile,
   parseAuditJsonl,
@@ -306,4 +311,286 @@ test('exportAuditFile exports directories while skipping already-exported traini
   const dirResult = await exportAuditFile(dir, { format: 'trajectories' });
   assert.equal(dirResult.inputFiles.length, 1);
   assert.equal(dirResult.count, 1);
+});
+
+test('createUnifiedDiff produces standard unified diffs for added, deleted, modified, multi-hunk, and truncated changes', () => {
+  const added = createUnifiedDiff(null, 'hello\nworld\n', { path: 'new.txt' });
+  assert.equal(added.additions, 2);
+  assert.equal(added.deletions, 0);
+  assert.equal(added.truncated, false);
+  assert.match(added.diff, /--- \/dev\/null\n\+\+\+ b\/new\.txt\n@@ -0,0 \+1,2 @@\n\+hello\n\+world\n/);
+
+  const deleted = createUnifiedDiff('old1\nold2\n', null, { path: 'gone.txt' });
+  assert.equal(deleted.additions, 0);
+  assert.equal(deleted.deletions, 2);
+  assert.match(deleted.diff, /--- a\/gone\.txt\n\+\+\+ \/dev\/null\n@@ -1,2 \+0,0 @@\n-old1\n-old2\n/);
+
+  const beforeLines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+  const afterLines = [...beforeLines];
+  afterLines[1] = 'line 2 edited';
+  afterLines[17] = 'line 18 edited';
+  const multi = createUnifiedDiff(beforeLines.join('\n') + '\n', afterLines.join('\n') + '\n', { path: 'app.js' });
+  assert.equal(multi.additions, 2);
+  assert.equal(multi.deletions, 2);
+  // Two separate hunks
+  assert.equal((multi.diff.match(/^@@ /gm) || []).length, 2);
+  assert.match(multi.diff, /-line 2\n\+line 2 edited/);
+  assert.match(multi.diff, /-line 18\n\+line 18 edited/);
+
+  // Identical text yields empty diff
+  const same = createUnifiedDiff('abc\n', 'abc\n', { path: 'same.txt' });
+  assert.equal(same.diff, '');
+
+  // Trailing newline change is captured
+  const nlChange = createUnifiedDiff('abc', 'abc\n', { path: 'nl.txt' });
+  assert.match(nlChange.diff, /No newline at end of file/);
+
+  // Truncation bound
+  const big = createUnifiedDiff(null, 'x'.repeat(500) + '\n', { path: 'big.txt', maxBytes: 120 });
+  assert.equal(big.truncated, true);
+  assert.match(big.diff, /audit truncated/);
+});
+
+async function initTempGitRepo(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-git-audit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await execFileAsync('git', ['init', '-b', 'main'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: dir });
+  await writeFile(join(dir, 'a.txt'), 'alpha\nbeta\ngamma\n');
+  await mkdir(join(dir, 'sub'));
+  await writeFile(join(dir, 'sub/b.txt'), 'one\ntwo\n');
+  await execFileAsync('git', ['add', '.'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'initial'], { cwd: dir });
+  return dir;
+}
+
+test('captureWorkspaceBaseline and per-step diffWorkspaceSnapshots track exact git deltas, commits, binaries, protected files, and subdirs', async t => {
+  const dir = await initTempGitRepo(t);
+
+  // Clean baseline
+  const cleanBase = await captureWorkspaceBaseline(dir);
+  assert.equal(cleanBase.mode, 'git');
+  assert.equal(cleanBase.git.branch, 'main');
+  assert.equal(cleanBase.git.dirty, false);
+  assert.deepEqual(cleanBase.files, []);
+
+  // Step 1: edit a.txt -> exact diff
+  const snap0 = await captureWorkspaceSnapshot(dir);
+  await writeFile(join(dir, 'a.txt'), 'alpha\nbeta-1\ngamma\n');
+  const snap1 = await captureWorkspaceSnapshot(dir);
+  const diff1 = await diffWorkspaceSnapshots(snap0, snap1);
+  assert.equal(diff1.hasChanges, true);
+  assert.equal(diff1.summary.total, 1);
+  assert.equal(diff1.summary.modified, 1);
+  assert.equal(diff1.files[0].path, 'a.txt');
+  assert.match(diff1.files[0].diff, /-beta\n\+beta-1/);
+
+  // Dirty baseline captures pre-existing tracked edit + untracked file + redacts .env
+  await writeFile(join(dir, 'untracked.txt'), 'fresh\n');
+  await writeFile(join(dir, '.env'), 'TOP_SECRET=should_never_leak\n');
+  const dirtyBase = await captureWorkspaceBaseline(dir);
+  assert.equal(dirtyBase.git.dirty, true);
+  assert.equal(dirtyBase.summary.total, 3);
+  const envEntry = dirtyBase.files.find(f => f.path === '.env');
+  assert.equal(envEntry.redacted, true);
+  assert.equal(envEntry.diff, null);
+  assert.ok(envEntry.afterSha256);
+  const untrackedEntry = dirtyBase.files.find(f => f.path === 'untracked.txt');
+  assert.equal(untrackedEntry.change, 'added');
+  assert.match(untrackedEntry.diff, /\+fresh/);
+  await unlink(join(dir, 'untracked.txt'));
+  await unlink(join(dir, '.env'));
+
+  // Step 2: consecutive edit to the SAME dirty file only diffs the second edit!
+  const snap2a = await captureWorkspaceSnapshot(dir);
+  await writeFile(join(dir, 'a.txt'), 'alpha\nbeta-1\ngamma-2\n');
+  const snap2b = await captureWorkspaceSnapshot(dir);
+  const diff2 = await diffWorkspaceSnapshots(snap2a, snap2b);
+  assert.equal(diff2.hasChanges, true);
+  assert.equal(diff2.files.length, 1);
+  assert.match(diff2.files[0].diff, /-gamma\n\+gamma-2/);
+  assert.equal(diff2.files[0].diff.includes('-beta\n'), false);
+
+  // Step 3: read-only command on dirty repo produces hasChanges === false
+  const snap3a = await captureWorkspaceSnapshot(dir);
+  const snap3b = await captureWorkspaceSnapshot(dir);
+  const diff3 = await diffWorkspaceSnapshots(snap3a, snap3b);
+  assert.equal(diff3.hasChanges, false);
+  assert.equal(diff3.summary.total, 0);
+
+  // Step 4: pure git commit of already-dirty file records commitChanged without duplicating file diff
+  const snap4a = await captureWorkspaceSnapshot(dir);
+  await execFileAsync('git', ['add', 'a.txt'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'commit a'], { cwd: dir });
+  const snap4b = await captureWorkspaceSnapshot(dir);
+  const diff4 = await diffWorkspaceSnapshots(snap4a, snap4b);
+  assert.equal(diff4.hasChanges, true);
+  assert.equal(diff4.git.commitChanged, true);
+  assert.equal(diff4.files.length, 0);
+
+  // Step 5: edit + git commit in one step captures BOTH commitChanged AND exact file diff
+  const snap5a = await captureWorkspaceSnapshot(dir);
+  await writeFile(join(dir, 'sub/b.txt'), 'one\ntwo-committed\n');
+  await execFileAsync('git', ['add', 'sub/b.txt'], { cwd: dir });
+  await execFileAsync('git', ['commit', '-m', 'edit and commit b'], { cwd: dir });
+  const snap5b = await captureWorkspaceSnapshot(dir);
+  const diff5 = await diffWorkspaceSnapshots(snap5a, snap5b);
+  assert.equal(diff5.hasChanges, true);
+  assert.equal(diff5.git.commitChanged, true);
+  assert.equal(diff5.files.length, 1);
+  assert.equal(diff5.files[0].path, 'sub/b.txt');
+  assert.match(diff5.files[0].diff, /-two\n\+two-committed/);
+
+  // Step 6: binary file + deletion
+  const snap6a = await captureWorkspaceSnapshot(dir);
+  await writeFile(join(dir, 'img.bin'), Buffer.from([0, 1, 2, 3, 255]));
+  const snap6b = await captureWorkspaceSnapshot(dir);
+  const diff6 = await diffWorkspaceSnapshots(snap6a, snap6b);
+  assert.equal(diff6.files[0].path, 'img.bin');
+  assert.equal(diff6.files[0].change, 'added');
+  assert.equal(diff6.files[0].binary, true);
+  assert.equal(diff6.files[0].diff, null);
+  assert.match(diff6.files[0].afterSha256, /^[0-9a-f]{64}$/);
+
+  const snap7a = await captureWorkspaceSnapshot(dir);
+  await unlink(join(dir, 'img.bin'));
+  const snap7b = await captureWorkspaceSnapshot(dir);
+  const diff7 = await diffWorkspaceSnapshots(snap7a, snap7b);
+  assert.equal(diff7.files[0].change, 'deleted');
+
+  // Step 7: subdirectory workspace scoping
+  const subDir = join(dir, 'sub');
+  const subSnapA = await captureWorkspaceSnapshot(subDir);
+  await writeFile(join(subDir, 'b.txt'), 'one\ntwo-sub\n');
+  const subSnapB = await captureWorkspaceSnapshot(subDir);
+  const subDiff = await diffWorkspaceSnapshots(subSnapA, subSnapB);
+  assert.equal(subDiff.files.length, 1);
+  assert.equal(subDiff.files[0].path, 'b.txt');
+  assert.match(subDiff.files[0].diff, /-two-committed\n\+two-sub/);
+});
+
+test('captureWorkspaceSnapshot and diffWorkspaceSnapshots fall back cleanly in non-git workspaces', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-nogit-audit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'note.txt'), 'first\n');
+
+  const before = await captureWorkspaceSnapshot(dir);
+  assert.equal(before.mode, 'fs');
+  await writeFile(join(dir, 'note.txt'), 'first\nsecond\n');
+  await writeFile(join(dir, 'added.txt'), 'new file\n');
+  const after = await captureWorkspaceSnapshot(dir);
+
+  const diff = await diffWorkspaceSnapshots(before, after);
+  assert.equal(diff.mode, 'fs');
+  assert.equal(diff.hasChanges, true);
+  assert.equal(diff.summary.added, 1);
+  assert.equal(diff.summary.modified, 1);
+  const mod = diff.files.find(f => f.path === 'note.txt');
+  assert.match(mod.diff, /\+second/);
+  const add = diff.files.find(f => f.path === 'added.txt');
+  assert.match(add.diff, /\+new file/);
+});
+
+test('createAgentSession audits structured read_file line ranges and per-shell file.changes end-to-end', async t => {
+  const dir = await initTempGitRepo(t);
+  const auditDir = await mkdtemp(join(tmpdir(), 'neon-e2e-audit-'));
+  t.after(() => rm(auditDir, { recursive: true, force: true }));
+  const auditPath = join(auditDir, 'session.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'e2e-1' });
+
+  const baseline = await captureWorkspaceBaseline(dir);
+  audit.record('session.start', { model: 'gemini-4-neon', effort: 'default', environment: await captureEnvironment(dir), systemInstruction: 'sys', tools: [] });
+  audit.record('workspace.baseline', baseline);
+
+  function sseResponse(payloads) {
+    const body = payloads.map(p => `data: ${JSON.stringify(p)}\n\n`).join('');
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  }
+
+  let callCount = 0;
+  const fetchImpl = async () => {
+    callCount++;
+    if (callCount === 1) {
+      return sseResponse([{
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [
+              { thought: true, text: 'Read lines 2-3 of a.txt first.' },
+              { functionCall: { id: 'r1', name: 'read_file', args: { path: 'a.txt', startLine: 2, endLine: 3 } } },
+            ],
+          },
+          finishReason: 'STOP',
+        }],
+      }]);
+    }
+    if (callCount === 2) {
+      return sseResponse([{
+        candidates: [{
+          content: {
+            role: 'model',
+            parts: [
+              { thought: true, text: 'Update beta to BETA in a.txt.' },
+              { functionCall: { id: 's1', name: 'shell', args: { command: 'printf "alpha\\nBETA\\ngamma\\n" > a.txt' } } },
+            ],
+          },
+          finishReason: 'STOP',
+        }],
+      }]);
+    }
+    return sseResponse([{
+      candidates: [{
+        content: { role: 'model', parts: [{ text: 'Updated line 2 of a.txt.' }] },
+        finishReason: 'STOP',
+      }],
+    }]);
+  };
+
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    audit,
+    initialAutoApprove: true,
+    fetchImpl,
+  });
+
+  const turnRes = await session.turn([{ text: 'Inspect lines 2-3 of a.txt and uppercase beta' }]);
+  assert.equal(turnRes.replyText, 'Updated line 2 of a.txt.');
+  await audit.close({ exitReason: 'normal' });
+
+  const events = parseAuditJsonl(await readFile(auditPath, 'utf8'));
+  const readResult = events.find(e => e.type === 'tool.result' && e.data.tool === 'read_file');
+  assert.ok(readResult);
+  assert.equal(readResult.data.path, 'a.txt');
+  assert.equal(readResult.data.startLine, 2);
+  assert.equal(readResult.data.endLine, 3);
+  assert.equal(readResult.data.totalLines, 3);
+  assert.equal(readResult.data.partial, true);
+  assert.equal(readResult.data.result.text, 'beta\ngamma\n');
+
+  const fileChangesEvent = events.find(e => e.type === 'file.changes');
+  assert.ok(fileChangesEvent);
+  assert.equal(fileChangesEvent.turnId, 1);
+  assert.equal(fileChangesEvent.round, 2);
+  assert.equal(fileChangesEvent.callIndex, 0);
+  assert.equal(fileChangesEvent.data.files.length, 1);
+  assert.equal(fileChangesEvent.data.files[0].path, 'a.txt');
+  assert.equal(fileChangesEvent.data.files[0].change, 'modified');
+  assert.match(fileChangesEvent.data.files[0].diff, /-beta\n\+BETA/);
+
+  // Exported trajectories and shell steps include baseline and fileChanges
+  const trajectories = buildTrajectories(events);
+  assert.equal(trajectories.length, 1);
+  assert.equal(trajectories[0].baseline.mode, 'git');
+  assert.equal(trajectories[0].stats.fileChangeEvents, 1);
+  assert.equal(trajectories[0].stats.filesChanged, 1);
+  assert.equal(trajectories[0].fileChanges.length, 1);
+  assert.equal(trajectories[0].fileChanges[0].files[0].path, 'a.txt');
+
+  const shellSteps = buildShellSteps(events);
+  assert.equal(shellSteps.length, 1);
+  assert.ok(shellSteps[0].fileChanges);
+  assert.equal(shellSteps[0].fileChanges.summary.modified, 1);
+  assert.match(shellSteps[0].fileChanges.files[0].diff, /-beta\n\+BETA/);
 });

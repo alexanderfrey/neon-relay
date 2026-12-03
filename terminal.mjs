@@ -2,9 +2,11 @@ import { Chalk, supportsColor, supportsColorStderr } from 'chalk';
 import { performance } from 'node:perf_hooks';
 import { homedir } from 'node:os';
 import { sep } from 'node:path';
-import { Writable } from 'node:stream';
+import { emitKeypressEvents } from 'node:readline';
+import { createInterface } from 'node:readline/promises';
+import { PassThrough, Writable } from 'node:stream';
 import { stripVTControlCharacters } from 'node:util';
-import { formatUsageStats } from './agent.mjs';
+import { display, formatUsageStats } from './agent.mjs';
 import { contextBar } from './context.mjs';
 
 export function detectColorLevel(output) {
@@ -33,12 +35,14 @@ export function terminal(output) {
     attention: text => c.bold.hex('#F59E0B')(text),
     success: text => c.hex('#22C55E')(text),
     error: text => c.bold.hex('#EF4444')(text),
+    reviewer: text => c.bold.hex('#C084FC')(text),
+    reviewerSoft: text => c.hex('#C084FC')(text),
   };
 }
 
 export const ui = terminal(process.stderr);
 
-export function statusLine(context, { phase = '', model = '', effort = '', usage = null, contextLimit = undefined, width = 80 } = {}) {
+export function statusLine(context, { phase = '', model = '', effort = '', usage = null, reviewer = '', contextLimit = undefined, width = 80 } = {}) {
   if (width <= 0) return '';
   const info = [model, effort ? 'effort: ' + effort : ''].filter(Boolean);
   const usageFull = formatUsageStats(usage);
@@ -46,25 +50,33 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
   const full = contextBar(context, width, contextLimit);
   const compact = contextBar(context, 40, contextLimit);
   const minimal = contextBar(context, 0, contextLimit);
+  const rev = String(reviewer || '').trim();
   const candidates = [];
   const join = (parts, separator) => parts.filter(Boolean).join(separator);
 
   if (usageFull) {
     const labeled = 'ctx ' + minimal;
-    if (info.length || phase) {
-      candidates.push(join([...info, full, usageFull, phase], '  ·  '));
-      candidates.push(join([...info, full, usageFull, phase], ' · '));
-      candidates.push(join([...info, compact, usageFull, phase], ' · '));
-      candidates.push(join([...info, labeled, usageFull, phase], ' · '));
+    if (info.length || phase || rev) {
+      candidates.push(join([...info, full, usageFull, phase, rev], '  ·  '));
+      candidates.push(join([...info, full, usageFull, phase, rev], ' · '));
+      candidates.push(join([...info, compact, usageFull, phase, rev], ' · '));
+      candidates.push(join([...info, labeled, usageFull, phase, rev], ' · '));
       if (usageCompact && usageCompact !== usageFull) {
-        candidates.push(join([...info, compact, usageCompact, phase], ' · '));
-        candidates.push(join([...info, labeled, usageCompact, phase], ' · '));
+        candidates.push(join([...info, compact, usageCompact, phase, rev], ' · '));
+        candidates.push(join([...info, labeled, usageCompact, phase, rev], ' · '));
       }
-      candidates.push(join([model, labeled, usageFull, phase], ' · '));
+      candidates.push(join([model, labeled, usageFull, phase, rev], ' · '));
+      if (rev) {
+        candidates.push(join([model, labeled, usageCompact || usageFull, rev], ' · '));
+        candidates.push(join([labeled, usageFull, phase, rev], ' · '));
+        candidates.push(join([labeled, phase, rev], ' · '));
+        candidates.push(join([minimal, phase, rev], ' · '));
+        candidates.push(join([minimal, rev], ' · '));
+      }
       candidates.push(join([labeled, usageFull, phase], ' · '));
       candidates.push(join([minimal, usageFull, phase], ' · '));
     }
-    if (info.length && phase) {
+    if (info.length && (phase || rev)) {
       candidates.push(join([...info, labeled, usageCompact || usageFull], ' · '));
       candidates.push(join([...info, minimal, usageCompact || usageFull], ' · '));
     }
@@ -73,13 +85,19 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
     candidates.push(join([minimal, usageCompact || usageFull], ' · '));
   }
 
-  if (info.length || phase) {
-    candidates.push(join([...info, full, phase], '  ·  '));
-    candidates.push(join([...info, full, phase], ' · '));
-    candidates.push(join([...info, compact, phase], ' · '));
-    candidates.push(join([...info, minimal, phase], ' · '));
+  if (info.length || phase || rev) {
+    candidates.push(join([...info, full, phase, rev], '  ·  '));
+    candidates.push(join([...info, full, phase, rev], ' · '));
+    candidates.push(join([...info, compact, phase, rev], ' · '));
+    candidates.push(join([...info, minimal, phase, rev], ' · '));
+    if (rev) {
+      candidates.push(join([model, minimal, phase, rev], ' · '));
+      candidates.push(join([model, minimal, rev], ' · '));
+      candidates.push(join([minimal, phase, rev], ' · '));
+      candidates.push(join([minimal, rev], ' · '));
+    }
   }
-  if (info.length && phase) {
+  if (info.length && (phase || rev)) {
     candidates.push(join([...info, compact], ' · '));
     candidates.push(join([...info, minimal], ' · '));
   }
@@ -100,18 +118,35 @@ export function createStatusBar(output, initialContext, options = {}) {
   let model = options.model || '';
   let effort = options.effort || '';
   let usage = options.usage || null;
+  let reviewer = options.reviewer || '';
+  let reviewerActive = Boolean(options.reviewerActive);
   let contextLimit = options.contextLimit;
   let rows = 0;
   let rendered;
   let closed = false;
 
+  function styleBarLine(line) {
+    if (reviewer) {
+      const idx = line.lastIndexOf(reviewer);
+      if (idx !== -1) {
+        const before = line.slice(0, idx);
+        const match = line.slice(idx, idx + reviewer.length);
+        const after = line.slice(idx + reviewer.length);
+        const styledRev = reviewerActive ? style.reviewer(match) : style.reviewerSoft(match);
+        return (before ? style.muted(before) : '') + styledRev + (after ? style.muted(after) : '');
+      }
+    }
+    return style.muted(line);
+  }
+
   function draw(force = false) {
     if (!rows) return;
     const width = Math.max(0, output.columns - 1);
-    const line = statusLine(context, { phase, model, effort, usage, contextLimit, width });
-    if (force || line !== rendered) {
-      output.write(`\x1b7\x1b[${rows};1H\x1b[2K` + style.muted(line) + '\x1b8');
-      rendered = line;
+    const line = statusLine(context, { phase, model, effort, usage, reviewer, contextLimit, width });
+    const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${line}`;
+    if (force || cacheKey !== rendered) {
+      output.write(`\x1b7\x1b[${rows};1H\x1b[2K` + styleBarLine(line) + '\x1b8');
+      rendered = cacheKey;
     }
   }
 
@@ -188,6 +223,8 @@ export function createStatusBar(output, initialContext, options = {}) {
       if (nextMeta.model !== undefined) model = nextMeta.model;
       if (nextMeta.effort !== undefined) effort = nextMeta.effort;
       if (nextMeta.usage !== undefined) usage = nextMeta.usage;
+      if (nextMeta.reviewer !== undefined) reviewer = nextMeta.reviewer;
+      if (nextMeta.reviewerActive !== undefined) reviewerActive = Boolean(nextMeta.reviewerActive);
       if (nextMeta.contextLimit !== undefined) contextLimit = nextMeta.contextLimit;
       draw();
     },
@@ -232,28 +269,121 @@ function visualRows(text, columns) {
   return Math.max(1, Math.ceil(displayWidth(text) / cols));
 }
 
+export function createChatInput(input, output, {
+  editorOutput = output,
+  onEscape = null,
+  escapeCodeTimeout = 100,
+  sanitize = display,
+} = {}) {
+  if (!input.isTTY) return null;
+  if (!output.isTTY || process.env.TERM === 'dumb') return createInterface({ input, output });
+
+  // Route keystrokes to readline only after distinguishing a paste from a typed Enter.
+  const editorInput = new PassThrough();
+  editorInput.setRawMode = mode => input.setRawMode?.(mode);
+  const rl = createInterface({ input: editorInput, output: editorOutput, terminal: true });
+  let paste = null;
+  let pasteEnabled = false;
+  let capturing = true;
+  function enablePaste() {
+    if (pasteEnabled) return;
+    pasteEnabled = true;
+    output.write('\x1b[?2004h');
+  }
+  function disablePaste() {
+    if (!pasteEnabled) return;
+    pasteEnabled = false;
+    output.write('\x1b[?2004l');
+  }
+  function onKey(text, key) {
+    if (!capturing) return;
+    if (paste !== null) {
+      if (key?.name === 'paste-end') {
+        const inserted = sanitize(paste.replace(/\r\n?/g, '\n'));
+        rl.line = rl.line.slice(0, rl.cursor) + inserted + rl.line.slice(rl.cursor);
+        rl.cursor += inserted.length;
+        rl.prompt(true);
+        paste = null;
+      } else {
+        paste += key?.sequence ?? text ?? '';
+      }
+    } else if (key?.name === 'paste-start') {
+      paste = '';
+    } else if (key?.name === 'escape' && !key.ctrl && !key.shift) {
+      onEscape?.();
+    } else {
+      rl.write(text, key);
+    }
+  }
+  emitKeypressEvents(input, { escapeCodeTimeout });
+  input.on('keypress', onKey);
+  const close = () => rl.close();
+  input.once('end', close);
+  process.once('exit', disablePaste);
+  enablePaste();
+  rl.suspendPaste = disablePaste;
+  rl.resumePaste = enablePaste;
+  rl.clearPaste = () => { paste = null; };
+  rl.pauseInput = () => { capturing = false; paste = null; };
+  rl.resumeInput = () => { capturing = true; };
+  rl.once('close', () => {
+    disablePaste();
+    process.off('exit', disablePaste);
+    input.off('keypress', onKey);
+    input.off('end', close);
+    input.pause();
+  });
+  return rl;
+}
+
 export function createLiveTerminal({ stdout = process.stdout, stderr = process.stderr, footer = null, rl = null } = {}) {
-  const canRedraw = Boolean(rl && stderr.isTTY && process.env.TERM !== 'dumb');
+  const stderrTty = Boolean(stderr.isTTY && process.env.TERM !== 'dumb');
+  const canRedraw = Boolean(rl && stderrTty);
   const sharedTty = Boolean(canRedraw && stdout.isTTY);
   let promptVisible = false;
   let partialReply = '';
   let partialRows = 0;
+  let liveLines = [];
+  let liveRows = 0;
+
+  function countRows(lines, columns) {
+    let total = 0;
+    for (const line of lines) total += visualRows(line, columns);
+    return total;
+  }
 
   function onResize() {
-    if (partialReply) partialRows = visualRows(partialReply, stderr.columns || 80);
+    const cols = stderr.columns || 80;
+    if (partialReply) partialRows = visualRows(partialReply, cols);
+    if (liveLines.length) liveRows = countRows(liveLines, cols);
   }
-  if (canRedraw) stderr.on('resize', onResize);
+  if (stderrTty) stderr.on('resize', onResize);
 
-  function erasePromptArea(includePartial = true) {
-    const up = (rl.prevRows || 0) + (includePartial ? partialRows : 0);
-    stderr.write((up > 0 ? `\x1b[${up}A` : '') + '\r\x1b[0J');
-    footer?.repaint?.();
-    rl.prevRows = 0;
+  function eraseEphemeral({ includeLive = true, includePartial = true } = {}) {
+    const promptRows = (canRedraw && promptVisible) ? (rl.prevRows || 0) : 0;
+    const up = promptRows + (includePartial ? partialRows : 0) + (includeLive ? liveRows : 0);
+    if (up > 0 || (canRedraw && promptVisible)) {
+      stderr.write((up > 0 ? `\x1b[${up}A` : '') + '\r\x1b[0J');
+      footer?.repaint?.();
+    }
+    if (canRedraw && promptVisible) rl.prevRows = 0;
     if (includePartial) partialRows = 0;
+    if (includeLive) liveRows = 0;
   }
 
-  function redrawPromptArea() {
-    if (partialReply) {
+  function drawLiveLines() {
+    if (!stderrTty || !liveLines.length) {
+      liveRows = 0;
+      return;
+    }
+    const cols = stderr.columns || 80;
+    stderr.write(liveLines.join('\n') + '\n');
+    liveRows = countRows(liveLines, cols);
+  }
+
+  function redrawPromptArea({ includeLive = true } = {}) {
+    if (includeLive) drawLiveLines();
+    if (partialReply && sharedTty && promptVisible) {
       const rows = visualRows(partialReply, stderr.columns || 80);
       const maxRows = Math.max(1, Math.floor(((stderr.rows || 24) - 2) / 2));
       stdout.write(partialReply + '\n');
@@ -264,35 +394,84 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
         partialRows = 0;
       }
     }
-    rl.prompt(true);
+    if (canRedraw && promptVisible) {
+      rl.prompt(true);
+    }
+  }
+
+  function setLiveBlock(lines) {
+    if (!stderrTty) return;
+    const next = Array.isArray(lines) ? lines.map(String) : (lines ? [String(lines)] : []);
+    if (!next.length && !liveLines.length) return;
+    stderr.write('\x1b[?2026h');
+    eraseEphemeral({ includeLive: true, includePartial: true });
+    liveLines = next;
+    redrawPromptArea({ includeLive: true });
+    stderr.write('\x1b[?2026l');
+  }
+
+  function clearLiveBlock() {
+    if (!stderrTty || !liveLines.length) {
+      liveLines = [];
+      liveRows = 0;
+      return;
+    }
+    setLiveBlock([]);
+  }
+
+  function commitLiveBlock(lines = []) {
+    const finalLines = Array.isArray(lines) ? lines.map(String) : (lines ? [String(lines)] : []);
+    if (!stderrTty) {
+      if (finalLines.length) stderr.write(finalLines.join('\n') + '\n');
+      liveLines = [];
+      liveRows = 0;
+      return;
+    }
+    if (!finalLines.length && !liveLines.length) return;
+    stderr.write('\x1b[?2026h');
+    eraseEphemeral({ includeLive: true, includePartial: true });
+    liveLines = [];
+    if (partialReply && sharedTty && promptVisible) {
+      stdout.write(partialReply + '\n');
+      partialReply = '';
+      partialRows = 0;
+    }
+    if (finalLines.length) {
+      stderr.write(finalLines.join('\n') + '\n');
+    }
+    redrawPromptArea({ includeLive: false });
+    stderr.write('\x1b[?2026l');
   }
 
   function writeLog(text = '') {
     const line = String(text);
-    if (!canRedraw || !promptVisible) {
+    const hasPrompt = canRedraw && promptVisible;
+    const hasLive = stderrTty && liveLines.length > 0;
+    if (!hasPrompt && !hasLive) {
       stderr.write(line + '\n');
       return;
     }
     stderr.write('\x1b[?2026h');
-    erasePromptArea(true);
-    if (partialReply) {
+    eraseEphemeral({ includeLive: true, includePartial: true });
+    if (partialReply && sharedTty && promptVisible) {
       stdout.write(partialReply + '\n');
       partialReply = '';
       partialRows = 0;
     }
     stderr.write(line + '\n');
-    redrawPromptArea();
+    redrawPromptArea({ includeLive: true });
     stderr.write('\x1b[?2026l');
   }
 
   function writeReply(chunk) {
     if (!chunk) return;
     if (!sharedTty || !promptVisible) {
+      if (stderrTty && liveLines.length) clearLiveBlock();
       stdout.write(chunk);
       return;
     }
     stderr.write('\x1b[?2026h');
-    erasePromptArea(true);
+    eraseEphemeral({ includeLive: true, includePartial: true });
     const combined = partialReply + chunk;
     const lastNewline = combined.lastIndexOf('\n');
     if (lastNewline !== -1) {
@@ -301,7 +480,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     } else {
       partialReply = combined;
     }
-    redrawPromptArea();
+    redrawPromptArea({ includeLive: true });
     stderr.write('\x1b[?2026l');
   }
 
@@ -318,7 +497,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
 
   function clearPrompt() {
     if (canRedraw && promptVisible) {
-      erasePromptArea(false);
+      eraseEphemeral({ includeLive: false, includePartial: false });
     }
     promptVisible = false;
     partialReply = '';
@@ -326,17 +505,22 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   }
 
   function close() {
-    if (canRedraw) stderr.off('resize', onResize);
+    if (stderrTty) stderr.off('resize', onResize);
   }
 
   return {
     writeLog,
     writeReply,
     endReply,
+    setLiveBlock,
+    clearLiveBlock,
+    commitLiveBlock,
     setPromptVisible,
     clearPrompt,
     close,
     get promptVisible() { return promptVisible; },
+    get hasLiveBlock() { return liveLines.length > 0; },
+    get canLiveRender() { return stderrTty; },
   };
 }
 
@@ -354,7 +538,7 @@ function compactPath(fullPath, maxWidth) {
   return path;
 }
 
-export function welcome(model, workspace, autoApprove = false, effort = '', auditPath = '', telegramInfo = '', backendInfo = '') {
+export function welcome(model, workspace, autoApprove = false, effort = '', auditPath = '', telegramInfo = '', backendInfo = '', reviewerInfo = '') {
   const width = Math.max(1, (process.stderr.columns || 80) - 3);
   const path = compactPath(workspace, width);
   const backendLine = backendInfo
@@ -363,22 +547,27 @@ export function welcome(model, workspace, autoApprove = false, effort = '', audi
   const telegramLine = telegramInfo
     ? '\n  ' + ui.muted('telegram · ' + telegramInfo)
     : '';
+  const reviewerLine = reviewerInfo
+    ? '\n  ' + ui.muted('reviewer · ' + reviewerInfo)
+    : '';
   const auditLine = auditPath
     ? '\n  ' + ui.muted('audit · ' + compactPath(auditPath, Math.max(1, width - 8)))
     : '';
   return '\n' + ui.accent('◆ Neon') + '  ' + ui.muted(model + (effort ? ' · effort: ' + effort : '')) +
     (autoApprove ? '  ' + ui.attention('auto-approve') : '') +
-    '\n  ' + path + backendLine + telegramLine + auditLine + '\n  ' + ui.muted('Enter to send (prompt stays active) · Ctrl-C to cancel · /help for commands');
+    '\n  ' + path + backendLine + telegramLine + reviewerLine + auditLine + '\n  ' + ui.muted('Enter to send (prompt stays active) · Esc to cancel · Ctrl-C to interrupt · /help for commands');
 }
 
 export function helpText(output) {
   const style = terminal(output);
   const commands = [
     ['/status', 'Show session, context, token usage/cost, queue & audit status'],
+    ['/stats [range]', 'Show usage stats in a GitHub contribution chart'],
     ['/effort [level]', 'Set thinking effort (default, minimal, low, medium, high)'],
     ['/auto [on|off]', 'Toggle auto-approval for shell commands'],
     ['/queue [clear]', 'Show or clear queued instructions'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
+    ['/review [cmd]', 'Run Codex reviewer, apply feedback, or change review mode'],
     ['/audit [cmd]', 'Inspect, pause/resume, tag, or export the session audit log'],
     ['/compact [focus]', 'Summarize conversation history to free context space'],
     ['/cancel', 'Cancel the active turn and clear queued instructions'],
@@ -387,10 +576,10 @@ export function helpText(output) {
     ['/exit', 'End the session'],
     ['/help', 'Show commands'],
   ];
-  return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--confirm] ["prompt"]\n' +
+  return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--reviewer codex] [--confirm] ["prompt"]\n' +
     '  neon --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
     '  neon --export-audit PATH [--export-format trajectories|shell] [--export-out FILE]\n\n' +
-    'Type or paste a message, then press Enter. The prompt stays active while instructions run; follow-ups queue in order.\n' +
+    'Type or paste a message, then press Enter. The prompt stays active while instructions run; press Esc to cancel the current request.\n' +
     commands.map(([key, description]) => output.columns && output.columns < 52
       ? '  ' + style.accent(key) + '\n    ' + description
       : '  ' + style.accent(key.padEnd(18)) + description).join('\n');
@@ -628,7 +817,7 @@ function renderTable(lines, c) {
   return out.join('\n') + '\n';
 }
 
-export function createMarkdownTerminalRenderer({ write, width = 80, color = true, colorLevel = null, output = null } = {}) {
+export function createMarkdownTerminalRenderer({ write, width = null, color = true, colorLevel = null, output = null } = {}) {
   const resolvedLevel = color === false
     ? 0
     : colorLevel !== null
@@ -651,8 +840,12 @@ export function createMarkdownTerminalRenderer({ write, width = 80, color = true
   let codeLang = '';
   let tableBuffer = [];
 
+  function currentWidth() {
+    return Number(width) || Number(output?.columns) || 80;
+  }
+
   function ruleWidth(indentLen = 0) {
-    return Math.max(16, Math.min(60, (width || 80) - indentLen - 4));
+    return Math.max(16, currentWidth() - indentLen - 4);
   }
 
   function renderNormalLine(line) {
@@ -784,7 +977,7 @@ export function createMarkdownTerminalRenderer({ write, width = 80, color = true
   };
 }
 
-export function renderMarkdown(text, { width = 80, color = true, colorLevel = null, output = null } = {}) {
+export function renderMarkdown(text, { width = null, color = true, colorLevel = null, output = null } = {}) {
   let out = '';
   const renderer = createMarkdownTerminalRenderer({
     write: chunk => { out += chunk; },
@@ -796,4 +989,720 @@ export function renderMarkdown(text, { width = 80, color = true, colorLevel = nu
   renderer.write(String(text ?? ''));
   renderer.finish();
   return out;
+}
+
+export function formatReviewerNotice(message, { kind = 'info', output = process.stderr, color = true, colorLevel = null } = {}) {
+  const resolvedLevel = color === false
+    ? 0
+    : colorLevel !== null
+      ? colorLevel
+      : output
+        ? detectColorLevel(output)
+        : 0;
+  const c = new Chalk({ level: resolvedLevel });
+  const tag = kind === 'error'
+    ? c.bold.hex('#F59E0B')('◈ CODEX REVIEWER')
+    : c.bold.hex('#C084FC')('◈ CODEX REVIEWER');
+  return `  ${tag}  ${c.dim(String(message ?? ''))}`;
+}
+
+function boxWidthFor(columns, { leftMargin = 2, rightMargin = 2, minWidth = 24 } = {}) {
+  const cols = Math.max(1, Number(columns) || 80);
+  const maxFit = Math.max(8, cols - leftMargin);
+  const preferred = cols - leftMargin - rightMargin;
+  if (preferred >= minWidth) return preferred;
+  return maxFit;
+}
+
+function padRight(text, targetWidth) {
+  const w = displayWidth(text);
+  return w < targetWidth ? text + ' '.repeat(targetWidth - w) : text;
+}
+
+function fitPlain(text, maxWidth) {
+  const single = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (maxWidth <= 0) return '';
+  if (displayWidth(single) <= maxWidth) return single;
+  if (maxWidth === 1) return '…';
+  let out = '';
+  let w = 0;
+  const limit = maxWidth - 1;
+  for (const ch of single) {
+    const cw = displayWidth(ch);
+    if (w + cw > limit) break;
+    out += ch;
+    w += cw;
+  }
+  return out + '…';
+}
+
+function applySgrState(state, codeStr) {
+  const parts = codeStr === '' ? [0] : codeStr.split(';').map(Number);
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p === 0 || Number.isNaN(p)) {
+      state.bold = false;
+      state.dim = false;
+      state.italic = false;
+      state.underline = false;
+      state.strike = false;
+      state.fg = '';
+      state.bg = '';
+    } else if (p === 1) state.bold = true;
+    else if (p === 2) state.dim = true;
+    else if (p === 22) { state.bold = false; state.dim = false; }
+    else if (p === 3) state.italic = true;
+    else if (p === 23) state.italic = false;
+    else if (p === 4) state.underline = true;
+    else if (p === 24) state.underline = false;
+    else if (p === 9) state.strike = true;
+    else if (p === 29) state.strike = false;
+    else if ((p >= 30 && p <= 37) || (p >= 90 && p <= 97)) state.fg = String(p);
+    else if (p === 39) state.fg = '';
+    else if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107)) state.bg = String(p);
+    else if (p === 49) state.bg = '';
+    else if (p === 38 || p === 48) {
+      const mode = parts[i + 1];
+      if (mode === 5 && i + 2 < parts.length) {
+        const seq = `${p};5;${parts[i + 2]}`;
+        if (p === 38) state.fg = seq; else state.bg = seq;
+        i += 2;
+      } else if (mode === 2 && i + 4 < parts.length) {
+        const seq = `${p};2;${parts[i + 2]};${parts[i + 3]};${parts[i + 4]}`;
+        if (p === 38) state.fg = seq; else state.bg = seq;
+        i += 4;
+      }
+    }
+  }
+}
+
+function serializeSgrState(state) {
+  const codes = [];
+  if (state.bold) codes.push('1');
+  if (state.dim) codes.push('2');
+  if (state.italic) codes.push('3');
+  if (state.underline) codes.push('4');
+  if (state.strike) codes.push('9');
+  if (state.fg) codes.push(state.fg);
+  if (state.bg) codes.push(state.bg);
+  return codes.length ? `\x1b[${codes.join(';')}m` : '';
+}
+
+function wrapAnsiLine(line, maxWidth) {
+  const str = String(line ?? '');
+  if (!str || maxWidth <= 0 || displayWidth(str) <= maxWidth) return [str];
+
+  const ansiRe = /\x1b\[([0-9;]*)m/g;
+  const units = [];
+  let lastIndex = 0;
+  let pendingSeqs = [];
+  let match;
+  while ((match = ansiRe.exec(str)) !== null) {
+    const chunk = str.slice(lastIndex, match.index);
+    for (const ch of chunk) {
+      units.push({ ch, w: displayWidth(ch), seqs: pendingSeqs });
+      pendingSeqs = [];
+    }
+    pendingSeqs.push({ raw: match[0], codes: match[1] });
+    lastIndex = ansiRe.lastIndex;
+  }
+  const tail = str.slice(lastIndex);
+  for (const ch of tail) {
+    units.push({ ch, w: displayWidth(ch), seqs: pendingSeqs });
+    pendingSeqs = [];
+  }
+  const trailingSeqs = pendingSeqs;
+
+  // Group units into whitespace and non-whitespace tokens for clean word wrapping.
+  const tokens = [];
+  let curTok = null;
+  for (const u of units) {
+    const isSpace = u.ch === ' ';
+    if (!curTok || curTok.isSpace !== isSpace) {
+      curTok = { isSpace, units: [u], width: u.w };
+      tokens.push(curTok);
+    } else {
+      curTok.units.push(u);
+      curTok.width += u.w;
+    }
+  }
+
+  const state = { bold: false, dim: false, italic: false, underline: false, strike: false, fg: '', bg: '' };
+  const lines = [];
+  let buf = '';
+  let col = 0;
+
+  function pushUnit(u) {
+    for (const s of u.seqs) {
+      buf += s.raw;
+      applySgrState(state, s.codes);
+    }
+    buf += u.ch;
+    col += u.w;
+  }
+
+  function flushLine() {
+    const active = serializeSgrState(state);
+    lines.push(active ? buf + '\x1b[0m' : buf);
+    buf = active;
+    col = 0;
+  }
+
+  for (let t = 0; t < tokens.length; t++) {
+    const tok = tokens[t];
+    if (tok.isSpace) {
+      if (col === 0 && lines.length > 0) {
+        // Drop separating space at start of wrapped continuation lines while keeping SGR state accurate.
+        for (const u of tok.units) {
+          for (const s of u.seqs) applySgrState(state, s.codes);
+        }
+        buf = serializeSgrState(state);
+        continue;
+      }
+      if (col + tok.width <= maxWidth) {
+        for (const u of tok.units) pushUnit(u);
+      } else if (col > 0) {
+        flushLine();
+        for (const u of tok.units) {
+          for (const s of u.seqs) applySgrState(state, s.codes);
+        }
+        buf = serializeSgrState(state);
+      }
+      continue;
+    }
+
+    if (col + tok.width <= maxWidth) {
+      for (const u of tok.units) pushUnit(u);
+      continue;
+    }
+
+    if (col > 0 && tok.width <= maxWidth) {
+      flushLine();
+      for (const u of tok.units) pushUnit(u);
+      continue;
+    }
+
+    // Single token wider than maxWidth: break at character boundaries.
+    if (col > 0) flushLine();
+    for (const u of tok.units) {
+      if (col > 0 && col + u.w > maxWidth) flushLine();
+      pushUnit(u);
+    }
+  }
+
+  for (const s of trailingSeqs) {
+    buf += s.raw;
+    applySgrState(state, s.codes);
+  }
+  lines.push(buf);
+  return lines;
+}
+
+export function formatReviewerPanel(review, {
+  width = null,
+  output = process.stderr,
+  color = true,
+  colorLevel = null,
+  showApplyHint = false,
+} = {}) {
+  const resolvedLevel = color === false
+    ? 0
+    : colorLevel !== null
+      ? colorLevel
+      : output
+        ? detectColorLevel(output)
+        : 0;
+  const c = new Chalk({ level: resolvedLevel });
+  const border = text => c.hex('#A78BFA')(text);
+  const rail = c.bold.hex('#A78BFA')('┃');
+
+  const verdict = String(review?.verdict || 'comment').toLowerCase();
+  const verdictPlain = verdict === 'lgtm'
+    ? '✓ LGTM'
+    : verdict === 'issues'
+      ? '⚠ ISSUES'
+      : verdict === 'suggestions'
+        ? '💡 SUGGESTIONS'
+        : 'COMMENT';
+  const verdictStyled = verdict === 'lgtm'
+    ? c.bold.hex('#22C55E')(verdictPlain)
+    : verdict === 'issues'
+      ? c.bold.hex('#EF4444')(verdictPlain)
+      : verdict === 'suggestions'
+        ? c.bold.hex('#F59E0B')(verdictPlain)
+        : c.bold.hex('#C084FC')(verdictPlain);
+
+  const turnIds = Array.isArray(review?.turnIds) ? review.turnIds : [];
+  const turnTag = turnIds.length
+    ? (turnIds.length === 1 ? `turn #${turnIds[0]}` : `turns #${turnIds[0]}-#${turnIds.at(-1)}`)
+    : 'session';
+  const secs = typeof review?.durationMs === 'number' ? ` · ${(review.durationMs / 1000).toFixed(1)}s` : '';
+  const modelTag = review?.model ? ` · ${review.model}` : '';
+  const metaPlain = `${turnTag}${modelTag}${secs}`;
+
+  const cols = width || output?.columns || 80;
+  const panelWidth = boxWidthFor(cols, { leftMargin: 0, rightMargin: 2, minWidth: 30 });
+  const innerWidth = Math.max(12, panelWidth - 4);
+  const maxHeaderWidth = Math.max(2, panelWidth - 6);
+  const titleStyled = c.bold.hex('#C084FC')('◈ CODEX REVIEWER');
+  const prefixStyled = titleStyled + border(' ── ') + verdictStyled;
+  const prefixWidth = displayWidth(prefixStyled);
+  let headerStyled;
+  if (prefixWidth + 4 + displayWidth(metaPlain) <= maxHeaderWidth) {
+    headerStyled = prefixStyled + border(' ── ') + c.dim(metaPlain);
+  } else if (prefixWidth + 7 <= maxHeaderWidth) {
+    headerStyled = prefixStyled + border(' ── ') + c.dim(fitPlain(metaPlain, maxHeaderWidth - prefixWidth - 4));
+  } else if (prefixWidth <= maxHeaderWidth) {
+    headerStyled = prefixStyled;
+  } else {
+    headerStyled = c.bold.hex('#C084FC')(fitPlain(`◈ CODEX REVIEWER ── ${verdictPlain}`, maxHeaderWidth));
+  }
+  const fillCount = Math.max(1, panelWidth - displayWidth(headerStyled) - 5);
+  const headerLine =
+    border('╭─ ') +
+    headerStyled +
+    ' ' +
+    border('─'.repeat(fillCount) + '╮');
+
+  function frameRow(content) {
+    return `${rail} ${padRight(content, innerWidth)} ${rail}`;
+  }
+
+  const lines = ['', headerLine];
+  const rawBody = String(review?.body ?? '').trim();
+  if (rawBody) {
+    const renderedBody = resolvedLevel > 0
+      ? renderMarkdown(rawBody, { width: innerWidth, colorLevel: resolvedLevel })
+      : rawBody;
+    for (const bodyLine of renderedBody.replace(/\n$/, '').split('\n')) {
+      for (const wrapped of wrapAnsiLine(bodyLine, innerWidth)) {
+        lines.push(frameRow(wrapped));
+      }
+    }
+  }
+  if (showApplyHint && (verdict === 'issues' || verdict === 'suggestions')) {
+    if (rawBody) lines.push(frameRow(''));
+    for (const wrapped of wrapAnsiLine(c.dim('↳ Run /review apply to send this feedback to Neon.'), innerWidth)) {
+      lines.push(frameRow(wrapped));
+    }
+  }
+  lines.push(border('╰' + '─'.repeat(Math.max(1, panelWidth - 2)) + '╯'));
+  return lines.join('\n');
+}
+
+function summarizeNames(items, maxShown = 3) {
+  const unique = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    unique.push(item);
+  }
+  if (!unique.length) return '';
+  if (unique.length <= maxShown) return unique.join(', ');
+  return `${unique.slice(0, maxShown).join(', ')} +${unique.length - maxShown}`;
+}
+
+function formatDurationShort(ms) {
+  const secs = Math.max(0, Number(ms) || 0) / 1000;
+  if (secs < 10) return secs.toFixed(1) + 's';
+  return Math.round(secs) + 's';
+}
+
+export function createActivityPanel({
+  live = null,
+  output = process.stderr,
+  style = ui,
+  rememberCollapsed = null,
+  taskId = null,
+  label = '',
+  animate = null,
+} = {}) {
+  const canAnimate = animate !== null ? Boolean(animate) : Boolean(live?.canLiveRender);
+  const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
+  const startedAt = performance.now();
+  let frame = 0;
+  let timer = null;
+  let active = true;
+  let paused = false;
+  let phase = 'Thinking';
+  let round = 1;
+  let collapsed = false;
+
+  const steps = [];
+  const activeTools = new Map();
+  let nextToolKey = 0;
+
+  function getWidth() {
+    return boxWidthFor(output?.columns || 80, { leftMargin: 2, rightMargin: 2, minWidth: 24 });
+  }
+
+  function formatStepTranscript(step) {
+    const dur = step.durationMs !== undefined ? ` (${formatDurationShort(step.durationMs)})` : '';
+    if (step.tool === 'read_file') {
+      const range = step.partial && step.startLine !== null ? `:${step.startLine}-${step.endLine}` : '';
+      const bytes = step.bytes !== undefined ? ` · ${step.bytes.toLocaleString('en-US')} B` : '';
+      return `[read]  ${step.path}${range}${bytes}${dur}`;
+    }
+    if (step.tool === 'search_files') {
+      const scope = step.path && step.path !== '.' ? ` in ${step.path}` : '';
+      return `[search]  ${JSON.stringify(step.query || '')}${scope} · ${step.totalMatches ?? 0} matches across ${step.filesScanned ?? 0} files${dur}`;
+    }
+    if (step.tool === 'list_directory') {
+      return `[list]  ${step.path} · ${step.total ?? 0} entries${dur}`;
+    }
+    if (step.tool === 'shell') {
+      const badge = step.status === 'ok'
+        ? `exit 0`
+        : step.status === 'declined'
+          ? 'declined'
+          : step.status === 'cancelled'
+            ? 'cancelled'
+            : (step.signal || `exit ${step.exitCode ?? '?'}`);
+      const fc = step.filesChanged ? ` · ${step.filesChanged} ${step.filesChanged === 1 ? 'file' : 'files'} changed` : '';
+      return `[shell: ${badge}${fc}${dur}]  ${step.command}`;
+    }
+    if (step.tool === 'ask_user') {
+      return `[question]  ${step.question} -> ${step.answer || step.status}`;
+    }
+    return `[${step.tool || 'tool'}: ${step.status}]  ${step.error || step.detail || ''}`;
+  }
+
+  function aggregateStats() {
+    const reads = [];
+    const searches = [];
+    const lists = [];
+    const shells = [];
+    const asks = [];
+    const errors = [];
+    let filesChanged = 0;
+
+    for (const step of steps) {
+      if (step.status === 'error' && step.tool !== 'shell') {
+        errors.push(step);
+        continue;
+      }
+      if (step.tool === 'read_file') {
+        const range = step.partial && step.startLine !== null ? `:${step.startLine}-${step.endLine}` : '';
+        reads.push(`${step.path}${range}`);
+      } else if (step.tool === 'search_files') {
+        searches.push(step.query || '');
+      } else if (step.tool === 'list_directory') {
+        lists.push(step.path || '.');
+      } else if (step.tool === 'shell') {
+        shells.push(step);
+        filesChanged += Number(step.filesChanged) || 0;
+      } else if (step.tool === 'ask_user') {
+        asks.push(step);
+      }
+    }
+
+    return { reads, searches, lists, shells, asks, errors, filesChanged };
+  }
+
+  function renderLiveLines() {
+    const width = getWidth();
+    const innerWidth = Math.max(4, width - 4);
+    const spin = frames[frame % frames.length];
+    const elapsed = formatDurationShort(performance.now() - startedAt);
+    const headerParts = [
+      taskId !== null ? `#${taskId}` : '',
+      phase,
+      round > 1 && !/round/i.test(phase) ? `r${round}` : '',
+      elapsed,
+    ].filter(Boolean);
+    const titleBase = headerParts.join(' · ');
+    const maxHeaderWidth = Math.max(2, width - 6);
+    const baseHeader = `${spin} ${titleBase}`;
+    const labelRoom = Math.max(0, maxHeaderWidth - displayWidth(baseHeader) - 3);
+    const titleLabel = (label && labelRoom >= 12) ? ` · ${fitPlain(label, labelRoom)}` : '';
+    const headerText = fitPlain(`${baseHeader}${titleLabel}`, maxHeaderWidth);
+    const topFill = Math.max(1, width - displayWidth(headerText) - 5);
+    const topLine = `  ${style.muted('╭─ ')}${style.accent(headerText)}${style.muted(' ' + '─'.repeat(topFill) + '╮')}`;
+
+    function frameRow(content) {
+      return `  ${style.muted('│')} ${padRight(content, innerWidth)} ${style.muted('│')}`;
+    }
+
+    const stats = aggregateStats();
+    const rows = [];
+
+    // Collapsed completed categories (keeps vertical footprint tiny even across 30+ tool calls)
+    const inspectParts = [];
+    if (stats.reads.length) {
+      inspectParts.push(`read ${stats.reads.length} ${stats.reads.length === 1 ? 'file' : 'files'} (${summarizeNames(stats.reads, 2)})`);
+    }
+    if (stats.searches.length) {
+      inspectParts.push(`searched ${stats.searches.length === 1 ? JSON.stringify(fitPlain(stats.searches[0], 20)) : `${stats.searches.length} queries`}`);
+    }
+    if (stats.lists.length) {
+      inspectParts.push(`listed ${summarizeNames(stats.lists, 2)}`);
+    }
+    if (inspectParts.length) {
+      rows.push(frameRow(`${style.success('✓')} ${style.muted(fitPlain(inspectParts.join(' · '), innerWidth - 2))}`));
+    }
+
+    if (stats.shells.length) {
+      const okCount = stats.shells.filter(s => s.status === 'ok').length;
+      const failCount = stats.shells.filter(s => s.status === 'error').length;
+      const declinedCount = stats.shells.filter(s => s.status === 'declined').length;
+      if (stats.shells.length === 1) {
+        const s = stats.shells[0];
+        const mark = s.status === 'ok' ? style.success('✓') : s.status === 'declined' ? style.muted('–') : style.attention('!');
+        const detail = s.status === 'ok'
+          ? (s.filesChanged ? `${s.filesChanged} ${s.filesChanged === 1 ? 'file' : 'files'} changed` : 'ok')
+          : s.status === 'declined'
+            ? 'declined'
+            : `exit ${s.exitCode ?? '?'}`;
+        const cmdText = fitPlain(`shell (${detail}): ${s.command}`, innerWidth - 2);
+        rows.push(frameRow(`${mark} ${style.muted(cmdText)}`));
+      } else {
+        const mark = failCount > 0 ? style.attention('!') : style.success('✓');
+        const parts = [`${stats.shells.length} shell`, `${okCount} ok`];
+        if (failCount) parts.push(`${failCount} failed`);
+        if (declinedCount) parts.push(`${declinedCount} declined`);
+        if (stats.filesChanged) parts.push(`${stats.filesChanged} ${stats.filesChanged === 1 ? 'file' : 'files'} changed`);
+        rows.push(frameRow(`${mark} ${style.muted(fitPlain(parts.join(' · '), innerWidth - 2))}`));
+      }
+    }
+
+    if (stats.errors.length) {
+      const latestErr = stats.errors.at(-1);
+      rows.push(frameRow(`${style.attention('!')} ${style.muted(fitPlain(`${latestErr.tool}: ${latestErr.error}`, innerWidth - 2))}`));
+    }
+
+    // Active in-flight tools (grouped if multiple parallel reads/searches)
+    const activeList = [...activeTools.values()];
+    if (activeList.length === 1) {
+      const item = activeList[0];
+      const activeLabel = item.tool === 'shell'
+        ? `Shell · ${item.command}`
+        : item.tool === 'read_file'
+          ? `Read · ${item.path}${item.startLine ? `:${item.startLine}-${item.endLine ?? ''}` : ''}`
+          : item.tool === 'search_files'
+            ? `Search · ${JSON.stringify(item.query || '')}`
+            : item.tool === 'list_directory'
+              ? `List · ${item.path || '.'}`
+              : item.tool;
+      rows.push(frameRow(`${style.accent('▸')} ${fitPlain(activeLabel, innerWidth - 2)}`));
+    } else if (activeList.length > 1) {
+      const names = activeList.map(i => i.path || i.query || i.command || i.tool);
+      rows.push(frameRow(`${style.accent('▸')} ${fitPlain(`Running ${activeList.length} tools (${summarizeNames(names, 3)})`, innerWidth - 2)}`));
+    }
+
+    const bottomLine = `  ${style.muted('╰' + '─'.repeat(Math.max(1, width - 2)) + '╯')}`;
+    return [topLine, ...rows.slice(-4), bottomLine];
+  }
+
+  function render() {
+    if (!active || paused || collapsed || !canAnimate || !live) return;
+    live.setLiveBlock(renderLiveLines());
+  }
+
+  function onResize() {
+    render();
+  }
+  const listenResize = Boolean(canAnimate && live && typeof output?.on === 'function');
+  if (listenResize) output.on('resize', onResize);
+
+  function ensureTimer() {
+    if (!canAnimate || timer || !active || paused || collapsed) return;
+    timer = setInterval(() => {
+      frame++;
+      render();
+    }, 120);
+    timer.unref?.();
+  }
+
+  function stopTimer() {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  function setPhase(nextPhase, { round: nextRound } = {}) {
+    if (!active || collapsed) return;
+    if (nextPhase) phase = nextPhase;
+    if (typeof nextRound === 'number') round = nextRound;
+    ensureTimer();
+    render();
+  }
+
+  function startTool(info) {
+    if (!active || collapsed) return null;
+    const key = ++nextToolKey;
+    activeTools.set(key, { ...info, startedAt: performance.now() });
+    ensureTimer();
+    render();
+    return key;
+  }
+
+  function finishTool(key, info) {
+    if (key !== null && key !== undefined) activeTools.delete(key);
+    steps.push({ ...info });
+    if (active && !collapsed) {
+      ensureTimer();
+      render();
+    }
+  }
+
+  function pause() {
+    if (paused || collapsed) return;
+    paused = true;
+    stopTimer();
+    live?.clearLiveBlock();
+  }
+
+  function resume() {
+    if (!paused || collapsed || !active) return;
+    paused = false;
+    ensureTimer();
+    render();
+  }
+
+  function buildSummaryLine({ status = 'ok', error = '', expandId = null } = {}) {
+    const stats = aggregateStats();
+    const total = steps.length;
+    const failedShells = stats.shells.filter(s => s.status === 'error').length;
+    const declinedShells = stats.shells.filter(s => s.status === 'declined').length;
+    const hasWarn = status !== 'ok' || failedShells > 0 || stats.errors.length > 0;
+    const mark = status === 'cancelled'
+      ? style.muted('–')
+      : hasWarn
+        ? style.attention('!')
+        : style.success('✓');
+
+    const parts = [];
+    if (total > 0) parts.push(`${total} ${total === 1 ? 'step' : 'steps'}`);
+    if (stats.reads.length) parts.push(`read ${stats.reads.length} ${stats.reads.length === 1 ? 'file' : 'files'}`);
+    if (stats.searches.length) parts.push(`${stats.searches.length} ${stats.searches.length === 1 ? 'search' : 'searches'}`);
+    if (stats.lists.length) parts.push(`${stats.lists.length} ${stats.lists.length === 1 ? 'list' : 'lists'}`);
+    if (stats.shells.length) {
+      const shellMeta = [];
+      if (failedShells) shellMeta.push(`${failedShells} failed`);
+      if (declinedShells) shellMeta.push(`${declinedShells} declined`);
+      if (stats.filesChanged) shellMeta.push(`${stats.filesChanged} ${stats.filesChanged === 1 ? 'file' : 'files'} changed`);
+      parts.push(`${stats.shells.length} shell${shellMeta.length ? ` (${shellMeta.join(', ')})` : ''}`);
+    }
+    if (stats.errors.length) parts.push(`${stats.errors.length} ${stats.errors.length === 1 ? 'error' : 'errors'}`);
+    parts.push(formatDurationShort(performance.now() - startedAt));
+
+    const hint = expandId !== null ? ` · /expand ${expandId}` : '';
+    const width = getWidth();
+    const budget = Math.max(20, width - 2);
+    const bodyText = hint && budget > hint.length + 12
+      ? fitPlain(parts.join(' · '), budget - hint.length) + hint
+      : fitPlain(parts.join(' · ') + hint, budget);
+    const text = bodyText;
+    const lines = [`  ${mark} ${style.muted(text)}`];
+    if (error && status === 'error') {
+      lines.push(`    ${style.error(fitPlain(error, Math.max(20, width - 4)))}`);
+    }
+    return lines;
+  }
+
+  function collapse({ status = 'ok', error = '' } = {}) {
+    if (collapsed) return null;
+    collapsed = true;
+    active = false;
+    stopTimer();
+    if (listenResize) output.off?.('resize', onResize);
+    activeTools.clear();
+
+    if (steps.length === 0 && status === 'ok') {
+      live?.clearLiveBlock();
+      return null;
+    }
+
+    let expandId = null;
+    if (rememberCollapsed && steps.length > 0) {
+      const title = taskId !== null ? `Task #${taskId} activity (${steps.length} steps)` : `Turn activity (${steps.length} steps)`;
+      const transcript = steps.map((s, i) => `${i + 1}. ${formatStepTranscript(s)}`).join('\n');
+      expandId = rememberCollapsed(title, transcript);
+    }
+
+    const summaryLines = buildSummaryLine({ status, error, expandId });
+    if (live) live.commitLiveBlock(summaryLines);
+    return { expandId, lines: summaryLines, steps: steps.length };
+  }
+
+  return {
+    setPhase,
+    startTool,
+    finishTool,
+    pause,
+    resume,
+    collapse,
+    renderLiveLines,
+    get stepCount() { return steps.length; },
+    get collapsed() { return collapsed; },
+  };
+}
+
+export function formatReviewCard(review, { width = null, output = process.stderr, color = true, showApplyHint = false } = {}) {
+  const style = terminal(output);
+  const cols = width || output?.columns || 80;
+  const boxWidth = boxWidthFor(cols, { leftMargin: 2, rightMargin: 2, minWidth: 24 });
+  const innerWidth = Math.max(12, boxWidth - 4);
+  const badgeText = review.verdict === 'lgtm'
+    ? '✓ LGTM'
+    : review.verdict === 'issues'
+      ? '⚠ Issues found'
+      : review.verdict === 'suggestions'
+        ? '💡 Suggestions'
+        : 'Review';
+  const styledBadge = review.verdict === 'lgtm'
+    ? style.success(badgeText)
+    : review.verdict === 'issues'
+      ? style.error(badgeText)
+      : review.verdict === 'suggestions'
+        ? style.attention(badgeText)
+        : style.accent(badgeText);
+  const turnTag = review.turnIds?.length
+    ? (review.turnIds.length === 1 ? `turn #${review.turnIds[0]}` : `turns #${review.turnIds[0]}-#${review.turnIds.at(-1)}`)
+    : 'session';
+  const secs = formatDurationShort(review.durationMs);
+  const metaPlain = `codex · ${turnTag} · ${secs}`;
+  const maxHeaderWidth = Math.max(2, boxWidth - 6);
+  const titleStyled = style.accent('◆ Reviewer');
+  const prefixStyled = `${titleStyled}  ${styledBadge}`;
+  const prefixWidth = displayWidth(prefixStyled);
+  let headerStyled;
+  if (prefixWidth + 2 + displayWidth(metaPlain) <= maxHeaderWidth) {
+    headerStyled = `${prefixStyled}  ${style.muted(metaPlain)}`;
+  } else if (prefixWidth + 5 <= maxHeaderWidth) {
+    headerStyled = `${prefixStyled}  ${style.muted(fitPlain(metaPlain, maxHeaderWidth - prefixWidth - 2))}`;
+  } else if (prefixWidth <= maxHeaderWidth) {
+    headerStyled = prefixStyled;
+  } else {
+    headerStyled = style.accent(fitPlain(`◆ Reviewer  ${badgeText}`, maxHeaderWidth));
+  }
+  const fill = Math.max(1, boxWidth - displayWidth(headerStyled) - 5);
+
+  function frameRow(content) {
+    return `  ${style.muted('│')} ${padRight(content, innerWidth)} ${style.muted('│')}`;
+  }
+
+  const lines = [
+    `  ${style.muted('╭─ ')}${headerStyled}${style.muted(' ' + '─'.repeat(fill) + '╮')}`,
+  ];
+
+  if (review.body) {
+    const rendered = color
+      ? renderMarkdown(review.body, { output, width: innerWidth })
+      : String(review.body);
+    for (const bodyLine of rendered.replace(/\n$/, '').split('\n')) {
+      for (const wrapped of wrapAnsiLine(bodyLine, innerWidth)) {
+        lines.push(frameRow(wrapped));
+      }
+    }
+  }
+  if (showApplyHint && (review.verdict === 'issues' || review.verdict === 'suggestions')) {
+    for (const wrapped of wrapAnsiLine(style.muted('Run /review apply to send this feedback to Neon.'), innerWidth)) {
+      lines.push(frameRow(wrapped));
+    }
+  }
+  lines.push(`  ${style.muted('╰' + '─'.repeat(Math.max(1, boxWidth - 2)) + '╯')}`);
+  return lines.join('\n');
 }

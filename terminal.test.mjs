@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { createStatusBar, formatShellCommand, statusLine, taskNotice, terminal } from './terminal.mjs';
+import { createActivityPanel, createStatusBar, formatReviewCard, formatShellCommand, statusLine, taskNotice, terminal } from './terminal.mjs';
 
 test('reserves the bottom row and repaints after readline erases or the terminal resizes', t => {
   const term = process.env.TERM;
@@ -375,4 +375,346 @@ test('renderMarkdown formats headings, inline styles, lists, quotes, syntax-colo
 
   // color: false passes raw markdown through untouched (for piped/redirected stdout & NO_COLOR)
   assert.equal(renderMarkdown(sample, { color: false }), sample);
+});
+
+test('createChatInput triggers onEscape for standalone Esc while preserving draft text and ignoring ANSI sequences', async t => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { createChatInput } = await import('./terminal.mjs');
+  const { createTurnQueue } = await import('./queue.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  const output = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 80 });
+  let escapeCount = 0;
+
+  let turnQueue;
+  const rl = createChatInput(input, output, {
+    escapeCodeTimeout: 20,
+    onEscape() {
+      escapeCount++;
+      turnQueue?.cancelActive({ clearQueue: false });
+    },
+  });
+  t.after(() => rl.close());
+
+  const ac = new AbortController();
+  const promptDone = rl.question('you › ', { signal: ac.signal }).catch(() => {});
+
+  // Type a draft, press arrow key, Alt+x, and bracketed paste — none should fire onEscape.
+  input.write('hello');
+  input.write('\x1b[A');
+  input.write('\x1bx');
+  input.write('\x1b[200~ world\x1b[201~');
+  await delay(40);
+  assert.equal(escapeCount, 0);
+  assert.equal(rl.line, 'hello world');
+
+  // Start an active background request and enqueue a second request.
+  const cancelledIds = [];
+  const completedIds = [];
+  const startedFirst = Promise.withResolvers();
+  turnQueue = createTurnQueue({
+    async run(item, signal) {
+      if (item.id === 1) {
+        startedFirst.resolve();
+        await new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      completedIds.push(item.id);
+    },
+    onCancel(_err, item) {
+      cancelledIds.push(item.id);
+    },
+  });
+
+  turnQueue.enqueue({ label: 'first', parts: [{ text: 'first' }] });
+  turnQueue.enqueue({ label: 'second', parts: [{ text: 'second' }] });
+  await startedFirst.promise;
+
+  // Press standalone ESC: cancels only the active request (#1), keeps draft text, lets #2 finish.
+  input.write('\x1b');
+  await delay(50);
+  await turnQueue.waitForIdle();
+
+  assert.equal(escapeCount, 1);
+  assert.deepEqual(cancelledIds, [1]);
+  assert.deepEqual(completedIds, [2]);
+  assert.equal(rl.line, 'hello world');
+
+  // While input is paused (e.g. during /voice), ESC does not fire onEscape.
+  rl.pauseInput();
+  input.write('\x1b');
+  await delay(40);
+  assert.equal(escapeCount, 1);
+  rl.resumeInput();
+
+  ac.abort('done');
+  await promptDone;
+});
+
+test('createLiveTerminal updates a live block in-place above an active prompt and commits it cleanly', async t => {
+  const { createInterface } = await import('node:readline/promises');
+  const { createLiveTerminal } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+
+  const input = new PassThrough();
+  const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 80 });
+  const footer = createStatusBar(tty, { tokens: 100 });
+  const rl = createInterface({ input, output: footer.editorOutput, terminal: true });
+  const live = createLiveTerminal({ stdout: tty, stderr: tty, footer, rl });
+  t.after(() => {
+    live.close();
+    rl.close();
+    footer.close();
+  });
+
+  const ac = new AbortController();
+  const pendingPrompt = rl.question('you › ', { signal: ac.signal }).catch(() => {});
+  live.setPromptVisible(true);
+  rl.write('next msg');
+  while (tty.read() !== null) {}
+
+  // Set 3-line live block above active prompt
+  live.setLiveBlock(['  ╭─ Working', '  │ ▸ Read a.mjs', '  ╰────']);
+  const out1 = tty.read()?.toString() || '';
+  assert.match(out1, /╭─ Working\n  │ ▸ Read a\.mjs\n  ╰────\n/);
+  assert.match(out1, /you › next msg/);
+  assert.equal(live.hasLiveBlock, true);
+
+  // Update in-place: moves up 3 rows to erase previous block
+  live.setLiveBlock(['  ╭─ Working · r2', '  │ ✓ read 2 files', '  ╰────']);
+  const out2 = tty.read()?.toString() || '';
+  assert.match(out2, /\x1b\[3A\r\x1b\[0J/);
+  assert.match(out2, /✓ read 2 files/);
+  assert.match(out2, /you › next msg/);
+
+  // Commit collapses 3-line block into 1 permanent summary line
+  live.commitLiveBlock(['  ✓ 2 steps · read 2 files · 0.4s']);
+  const out3 = tty.read()?.toString() || '';
+  assert.match(out3, /\x1b\[3A\r\x1b\[0J/);
+  assert.match(out3, /✓ 2 steps · read 2 files · 0\.4s\n/);
+  assert.match(out3, /you › next msg/);
+  assert.equal(live.hasLiveBlock, false);
+
+  ac.abort('done');
+  await pendingPrompt;
+});
+
+test('createActivityPanel groups repetitive tool calls in-place and collapses into a single expandable summary', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const plain = terminal(new PassThrough());
+  const snapshots = [];
+  let committed = null;
+  let cleared = 0;
+
+  const mockLive = {
+    canLiveRender: true,
+    setLiveBlock(lines) { snapshots.push(lines.map(stripVTControlCharacters)); },
+    commitLiveBlock(lines) { committed = lines.map(stripVTControlCharacters); },
+    clearLiveBlock() { cleared++; },
+  };
+  const stored = [];
+  const panel = createActivityPanel({
+    live: mockLive,
+    output: { columns: 90 },
+    style: plain,
+    taskId: 1,
+    animate: true,
+    rememberCollapsed(title, content) {
+      stored.push({ id: stored.length + 1, title, content });
+      return stored.length;
+    },
+  });
+
+  panel.setPhase('Thinking', { round: 1 });
+  const r1 = panel.startTool({ tool: 'read_file', path: 'a.mjs' });
+  const r2 = panel.startTool({ tool: 'read_file', path: 'b.mjs', startLine: 10, endLine: 25 });
+  const r3 = panel.startTool({ tool: 'read_file', path: 'c.mjs' });
+  // Parallel in-flight tools collapse to 1 active line
+  assert.ok(snapshots.at(-1).some(l => /Running 3 tools/.test(l)));
+
+  panel.finishTool(r1, { tool: 'read_file', status: 'ok', path: 'a.mjs', bytes: 100, partial: false, startLine: 1, endLine: 5, durationMs: 4 });
+  panel.finishTool(r2, { tool: 'read_file', status: 'ok', path: 'b.mjs', bytes: 200, partial: true, startLine: 10, endLine: 25, durationMs: 5 });
+  panel.finishTool(r3, { tool: 'read_file', status: 'ok', path: 'c.mjs', bytes: 300, partial: false, startLine: 1, endLine: 12, durationMs: 6 });
+
+  const s1 = panel.startTool({ tool: 'search_files', query: 'audit' });
+  panel.finishTool(s1, { tool: 'search_files', status: 'ok', path: '.', query: 'audit', totalMatches: 8, filesScanned: 3, durationMs: 12 });
+
+  const sh1 = panel.startTool({ tool: 'shell', command: 'npm test' });
+  assert.ok(snapshots.at(-1).some(l => /read 3 files/.test(l)));
+  assert.ok(snapshots.at(-1).some(l => /▸ Shell · npm test/.test(l)));
+  panel.finishTool(sh1, { tool: 'shell', status: 'ok', command: 'npm test', exitCode: 0, durationMs: 400, filesChanged: 2 });
+
+  // Pause & resume around interactive approval
+  panel.pause();
+  assert.equal(cleared, 1);
+  panel.resume();
+
+  // Collapse into a single summary line with /expand 1
+  const res = panel.collapse({ status: 'ok' });
+  assert.equal(res.expandId, 1);
+  assert.equal(committed.length, 1);
+  assert.match(committed[0], /✓ 5 steps · read 3 files · 1 search · 1 shell \(2 files changed\) · .* · \/expand 1/);
+  assert.equal(stored.length, 1);
+  assert.match(stored[0].content, /1\. \[read\]  a\.mjs/);
+  assert.match(stored[0].content, /2\. \[read\]  b\.mjs:10-25/);
+  assert.match(stored[0].content, /5\. \[shell: exit 0 · 2 files changed/);
+
+  // Zero-step turn clears cleanly with no clutter
+  let zeroCleared = 0;
+  const zeroPanel = createActivityPanel({
+    live: { canLiveRender: true, setLiveBlock() {}, commitLiveBlock() { throw Error('should not commit'); }, clearLiveBlock() { zeroCleared++; } },
+    output: { columns: 80 },
+    style: plain,
+    animate: true,
+  });
+  zeroPanel.setPhase('Thinking');
+  zeroPanel.collapse({ status: 'ok' });
+  assert.equal(zeroCleared, 1);
+});
+
+test('formatReviewCard renders compact bordered cards for LGTM and issues with apply hint', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const out = new PassThrough();
+
+  const lgtm = stripVTControlCharacters(formatReviewCard({
+    verdict: 'lgtm',
+    turnIds: [1],
+    durationMs: 1800,
+    body: 'Changes are clean.',
+  }, { output: out, width: 80, color: false, showApplyHint: true }));
+  assert.match(lgtm, /╭─ ◆ Reviewer  ✓ LGTM  codex · turn #1 · 1\.8s/);
+  assert.match(lgtm, /│ Changes are clean\./);
+  assert.equal(lgtm.includes('/review apply'), false);
+
+  const issues = stripVTControlCharacters(formatReviewCard({
+    verdict: 'issues',
+    turnIds: [2, 3],
+    durationMs: 4200,
+    body: '- `app.mjs:10` edge case',
+  }, { output: out, width: 80, color: false, showApplyHint: true }));
+  assert.match(issues, /╭─ ◆ Reviewer  ⚠ Issues found  codex · turns #2-#3 · 4\.2s/);
+  assert.match(issues, /Run \/review apply/);
+});
+
+test('createActivityPanel closes box borders cleanly, uses full terminal width, and redraws on resize', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { stripVTControlCharacters } = await import('node:util');
+  const plain = terminal(new PassThrough());
+  const snapshots = [];
+  const output = Object.assign(new EventEmitter(), { columns: 160 });
+
+  const mockLive = {
+    canLiveRender: true,
+    setLiveBlock(lines) { snapshots.push(lines.map(stripVTControlCharacters)); },
+    commitLiveBlock() {},
+    clearLiveBlock() {},
+  };
+
+  const panel = createActivityPanel({
+    live: mockLive,
+    output,
+    style: plain,
+    taskId: 1,
+    animate: true,
+  });
+
+  panel.setPhase('Thinking', { round: 3 });
+  panel.finishTool(null, { tool: 'read_file', status: 'ok', path: 'docs/guide/destination-agent.md', bytes: 1200, partial: false, startLine: 1, endLine: 40, durationMs: 4 });
+  panel.finishTool(null, { tool: 'search_files', status: 'ok', path: '.', query: 'calendar', totalMatches: 5, filesScanned: 2, durationMs: 8 });
+  panel.finishTool(null, { tool: 'search_files', status: 'ok', path: '.', query: 'youtube', totalMatches: 3, filesScanned: 2, durationMs: 8 });
+  panel.finishTool(null, { tool: 'list_directory', status: 'ok', path: '.', total: 12, durationMs: 2 });
+  panel.finishTool(null, { tool: 'list_directory', status: 'ok', path: 'frontend/features/calendar', total: 8, durationMs: 2 });
+
+  const wideLines = snapshots.at(-1);
+  assert.ok(wideLines.length >= 3);
+  // Uses full width (160 - 2 right margin = 158 total line width; not capped at 100)
+  assert.equal(wideLines[0].length, 158);
+  assert.ok(wideLines[0].startsWith('  ╭─ ') && wideLines[0].endsWith('╮'));
+  assert.ok(wideLines.at(-1).startsWith('  ╰') && wideLines.at(-1).endsWith('╯'));
+  for (const line of wideLines) {
+    assert.equal(line.length, 158);
+  }
+  for (const row of wideLines.slice(1, -1)) {
+    assert.ok(row.startsWith('  │ ') && row.endsWith(' │'));
+  }
+  // Full path is visible without premature 100-col truncation
+  assert.ok(wideLines.some(l => l.includes('frontend/features/calendar')));
+
+  // Resize down to 64 columns updates immediately and keeps all borders aligned
+  output.columns = 64;
+  output.emit('resize');
+  const narrowLines = snapshots.at(-1);
+  assert.equal(narrowLines[0].length, 62);
+  for (const line of narrowLines) {
+    assert.equal(line.length, 62);
+  }
+  assert.ok(narrowLines[0].endsWith('╮'));
+  assert.ok(narrowLines.at(-1).endsWith('╯'));
+
+  panel.collapse({ status: 'ok' });
+  assert.equal(output.listenerCount('resize'), 0);
+});
+
+test('formatReviewCard uses full width, closes borders on every row, and wraps long ANSI-styled markdown cleanly', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const tty = Object.assign(new PassThrough(), { isTTY: true, columns: 150, getColorDepth: () => 24 });
+
+  // Wide terminal (uses output.columns when width omitted)
+  const wideCard = stripVTControlCharacters(formatReviewCard({
+    verdict: 'suggestions',
+    turnIds: [1, 2],
+    durationMs: 3200,
+    body: 'Short clean review note.',
+  }, { output: tty, color: true, showApplyHint: true }));
+  const wideLines = wideCard.split('\n');
+  assert.equal(wideLines[0].length, 148);
+  assert.ok(wideLines[0].startsWith('  ╭─ ') && wideLines[0].endsWith('╮'));
+  assert.ok(wideLines.at(-1).startsWith('  ╰') && wideLines.at(-1).endsWith('╯'));
+  for (const line of wideLines) {
+    assert.equal(line.length, 148);
+  }
+
+  // Narrow width wraps long styled markdown lines inside closed borders without leaking ANSI styles
+  const rawNarrow = formatReviewCard({
+    verdict: 'issues',
+    turnIds: [4],
+    durationMs: 2100,
+    body: 'This is a **very long bold review finding** that must wrap cleanly across multiple lines inside the box border.',
+  }, { output: tty, width: 54, color: true, showApplyHint: true });
+  const narrowLines = rawNarrow.split('\n');
+  assert.ok(narrowLines.length >= 5);
+  for (const line of narrowLines) {
+    const plain = stripVTControlCharacters(line);
+    assert.equal(plain.length, 52);
+  }
+  assert.ok(stripVTControlCharacters(narrowLines[0]).endsWith('╮'));
+  assert.ok(stripVTControlCharacters(narrowLines.at(-1)).endsWith('╯'));
+  for (const bodyLine of narrowLines.slice(1, -1)) {
+    assert.ok(stripVTControlCharacters(bodyLine).endsWith(' │'));
+  }
+});
+
+test('renderMarkdown scales code block borders and horizontal rules to terminal width', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const { renderMarkdown } = await import('./terminal.mjs');
+  const out = Object.assign(new PassThrough(), { isTTY: true, columns: 140, getColorDepth: () => 24 });
+
+  const rendered = stripVTControlCharacters(renderMarkdown('```js\nconst a = 1;\n```\n---', { output: out, colorLevel: 3 }));
+  const lines = rendered.split('\n').filter(Boolean);
+  assert.ok(lines[0].startsWith('╭─ js '));
+  assert.equal(lines[0].length, 137);
+  assert.equal(lines[2].length, 137);
+  assert.equal(lines[3].length, 136);
 });

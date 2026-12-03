@@ -16,6 +16,8 @@
     "gemini-stream.mjs",
     "openai-stream.mjs",
     "queue.mjs",
+    "reviewer.mjs",
+    "stats.mjs",
     "telegram.mjs",
     "terminal.mjs",
     "tools.mjs",
@@ -29,7 +31,7 @@
   "scripts": {
     "start": "node neon.mjs",
     "test": "node --test",
-    "check": "node --check neon.mjs agent.mjs audit.mjs context.mjs gemini-stream.mjs openai-stream.mjs queue.mjs telegram.mjs terminal.mjs tools.mjs"
+    "check": "node --check neon.mjs agent.mjs audit.mjs context.mjs gemini-stream.mjs openai-stream.mjs queue.mjs reviewer.mjs stats.mjs telegram.mjs terminal.mjs tools.mjs"
   },
   "keywords": [
     "cli",

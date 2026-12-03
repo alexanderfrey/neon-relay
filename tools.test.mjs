@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { executeToolCalls, groupToolCalls, searchFiles } from './tools.mjs';
+import { executeToolCalls, groupToolCalls, readWorkspaceFile, searchFiles } from './tools.mjs';
 
 test('groups consecutive read-only calls into parallel batches with shell as a barrier', () => {
   const calls = [
@@ -128,4 +128,93 @@ test('searchFiles finds case-insensitive matches, skips protected/ignored/binary
   await symlink(join(outside, 'leak.txt'), join(dir, 'src/link.txt'));
   const afterLink = await searchFiles(dir, { query: 'needle' });
   assert.equal(afterLink.totalMatches, 2);
+});
+
+test('readWorkspaceFile supports full reads, 1-based line ranges, large-file slices, and validates bounds', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-read-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(join(dir, 'sample.txt'), 'line1\nline2\nline3\nline4\nline5\n');
+  await writeFile(join(dir, 'crlf.txt'), 'a\r\nb\r\nc');
+  await writeFile(join(dir, 'empty.txt'), '');
+  await writeFile(join(dir, '.env'), 'SECRET=1\n');
+
+  // Full file read
+  const full = await readWorkspaceFile(dir, 'sample.txt');
+  assert.equal(full.path, 'sample.txt');
+  assert.equal(full.totalLines, 5);
+  assert.equal(full.startLine, 1);
+  assert.equal(full.endLine, 5);
+  assert.equal(full.partial, false);
+  assert.equal(full.text, 'line1\nline2\nline3\nline4\nline5\n');
+  assert.equal(full.bytes, full.fileBytes);
+
+  // Explicit slice
+  const slice = await readWorkspaceFile(dir, 'sample.txt', { startLine: 2, endLine: 4 });
+  assert.equal(slice.text, 'line2\nline3\nline4\n');
+  assert.equal(slice.startLine, 2);
+  assert.equal(slice.endLine, 4);
+  assert.equal(slice.totalLines, 5);
+  assert.equal(slice.partial, true);
+  assert.equal(slice.bytes, Buffer.byteLength('line2\nline3\nline4\n'));
+  assert.equal(slice.fileBytes, full.fileBytes);
+
+  // startLine only & endLine only
+  const tail = await readWorkspaceFile(dir, 'sample.txt', { startLine: 4 });
+  assert.equal(tail.text, 'line4\nline5\n');
+  assert.equal(tail.startLine, 4);
+  assert.equal(tail.endLine, 5);
+  assert.equal(tail.partial, true);
+
+  const head = await readWorkspaceFile(dir, 'sample.txt', { endLine: 2 });
+  assert.equal(head.text, 'line1\nline2\n');
+  assert.equal(head.startLine, 1);
+  assert.equal(head.endLine, 2);
+  assert.equal(head.partial, true);
+
+  // Clamp endLine past EOF and handle startLine past EOF
+  const clamped = await readWorkspaceFile(dir, 'sample.txt', { startLine: 3, endLine: 99 });
+  assert.equal(clamped.text, 'line3\nline4\nline5\n');
+  assert.equal(clamped.endLine, 5);
+
+  const pastEof = await readWorkspaceFile(dir, 'sample.txt', { startLine: 20, endLine: 30 });
+  assert.equal(pastEof.text, '');
+  assert.equal(pastEof.bytes, 0);
+  assert.equal(pastEof.startLine, null);
+  assert.equal(pastEof.endLine, null);
+  assert.equal(pastEof.totalLines, 5);
+  assert.equal(pastEof.partial, true);
+
+  // Preserves CRLF and missing trailing newline
+  const crlfSlice = await readWorkspaceFile(dir, 'crlf.txt', { startLine: 2, endLine: 3 });
+  assert.equal(crlfSlice.text, 'b\r\nc');
+  assert.equal(crlfSlice.totalLines, 3);
+
+  // Empty file
+  const empty = await readWorkspaceFile(dir, 'empty.txt');
+  assert.equal(empty.totalLines, 0);
+  assert.equal(empty.startLine, null);
+  assert.equal(empty.endLine, null);
+  assert.equal(empty.partial, false);
+
+  // Large file (> 128 KiB): rejected without range, readable with targeted range
+  const bigLines = Array.from({ length: 3000 }, (_, i) => `row-${String(i + 1).padStart(4, '0')}-${'x'.repeat(50)}\n`).join('');
+  assert.ok(Buffer.byteLength(bigLines) > 131072);
+  await writeFile(join(dir, 'big.log'), bigLines);
+
+  await assert.rejects(readWorkspaceFile(dir, 'big.log'), /128 KiB/);
+  const bigSlice = await readWorkspaceFile(dir, 'big.log', { startLine: 1500, endLine: 1502 });
+  assert.equal(bigSlice.startLine, 1500);
+  assert.equal(bigSlice.endLine, 1502);
+  assert.equal(bigSlice.totalLines, 3000);
+  assert.equal(bigSlice.partial, true);
+  assert.match(bigSlice.text, /^row-1500-/);
+  assert.match(bigSlice.text, /row-1502-/);
+  await assert.rejects(readWorkspaceFile(dir, 'big.log', { startLine: 1, endLine: 3000 }), /Selected line range.*128 KiB/);
+
+  // Validation & protected paths
+  await assert.rejects(readWorkspaceFile(dir, 'sample.txt', { startLine: 0 }), /positive integer/i);
+  await assert.rejects(readWorkspaceFile(dir, 'sample.txt', { startLine: 4, endLine: 2 }), /greater than or equal/i);
+  await assert.rejects(readWorkspaceFile(dir, 'sample.txt', { endLine: 1.5 }), /positive integer/i);
+  await assert.rejects(readWorkspaceFile(dir, '.env', { startLine: 1, endLine: 1 }), /protected/i);
 });

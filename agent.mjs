@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseEnv, stripVTControlCharacters } from 'node:util';
-import { truncateAuditStream } from './audit.mjs';
+import { captureWorkspaceSnapshot, diffWorkspaceSnapshots, truncateAuditStream } from './audit.mjs';
 import {
   appendMessage,
   compactNow,
@@ -39,13 +39,25 @@ export const defaultSystemInstruction = 'You are a concise, collaborative termin
 export const declarations = [
   ...([
     ['list_directory', 'List a workspace directory. Use . for the root.', 'path'],
-    ['read_file', 'Read a UTF-8 workspace file up to 128 KiB.', 'path'],
     ['shell', 'Propose a POSIX shell command to edit, search or test the workspace. The user reviews it first unless auto-approve is enabled.', 'command'],
   ].map(([name, description, field]) => ({
     name,
     description,
     parameters: { type: 'OBJECT', properties: { [field]: { type: 'STRING' } }, required: [field] },
   }))),
+  {
+    name: 'read_file',
+    description: 'Read a UTF-8 workspace file. Optionally pass 1-based inclusive startLine and/or endLine to read a specific line range (useful for large files or targeted inspection). Returned text is capped at 128 KiB.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        path: { type: 'STRING', description: 'Relative path to the UTF-8 workspace file.' },
+        startLine: { type: 'INTEGER', description: 'Optional 1-based inclusive starting line number.' },
+        endLine: { type: 'INTEGER', description: 'Optional 1-based inclusive ending line number.' },
+      },
+      required: ['path'],
+    },
+  },
   {
     name: 'search_files',
     description: 'Search UTF-8 workspace files for text (case-insensitive substring). Optional path limits the search to a file or subdirectory.',
@@ -481,6 +493,35 @@ export function executeShellCommand(command, workspace, signal) {
   });
 }
 
+export async function executeAuditedShellCommand(command, workspace, signal, { audit = null } = {}) {
+  const trackFiles = Boolean(audit?.enabled && !audit.paused);
+  const beforeSnap = trackFiles ? await captureWorkspaceSnapshot(workspace).catch(() => null) : null;
+  const result = await executeShellCommand(command, workspace, signal);
+  let fileChanges = null;
+  if (beforeSnap && audit?.enabled && !audit.paused) {
+    const afterSnap = await captureWorkspaceSnapshot(workspace).catch(() => null);
+    fileChanges = await diffWorkspaceSnapshots(beforeSnap, afterSnap).catch(() => null);
+  }
+  return { ...result, fileChanges };
+}
+
+export function recordShellFileChanges(audit, { callId, command, workspace, fileChanges, callMeta }) {
+  if (!fileChanges?.hasChanges) return;
+  audit?.record('file.changes', {
+    tool: 'shell',
+    callId,
+    command,
+    cwd: workspace,
+    mode: fileChanges.mode,
+    git: fileChanges.git,
+    summary: fileChanges.summary,
+    files: fileChanges.files,
+    totalDiffBytes: fileChanges.totalDiffBytes,
+    diffTruncated: fileChanges.diffTruncated,
+    durationMs: fileChanges.durationMs,
+  }, callMeta);
+}
+
 export function createAgentSession({
   workspace,
   key = '',
@@ -677,7 +718,7 @@ export function createAgentSession({
     return { context: next, notice };
   }, { threshold: contextLimit });
 
-  async function defaultRunTool(call, { auditMeta, step, signal, hooks }) {
+  async function defaultRunTool(call, { auditMeta, step, signal, hooks, reportFileChanges }) {
     const { name, args, id } = call;
     const callId = id || null;
     const callMeta = auditMeta ? { turnId: auditMeta.turnId, round: auditMeta.round, callIndex: auditMeta.callIndex } : {};
@@ -791,7 +832,7 @@ export function createAgentSession({
         }
       }
 
-      const { modelResult, auditDetail, durationMs } = await executeShellCommand(command, workspace, signal);
+      const { modelResult, auditDetail, durationMs, fileChanges } = await executeAuditedShellCommand(command, workspace, signal, { audit });
       if (signal?.aborted) {
         audit?.record('tool.result', {
           tool: 'shell',
@@ -800,8 +841,11 @@ export function createAgentSession({
           cwd: workspace,
           status: 'cancelled',
           durationMs,
+          ...(fileChanges?.hasChanges ? { filesChanged: fileChanges.summary.total } : {}),
           ...auditDetail,
         }, callMeta);
+        recordShellFileChanges(audit, { callId, command, workspace, fileChanges, callMeta });
+        if (fileChanges?.hasChanges) reportFileChanges?.({ command, ...fileChanges });
         hooks?.onToolEvent?.({ phase: 'cancelled', tool: 'shell', command, step, durationMs });
         throw new CancelledError();
       }
@@ -812,8 +856,11 @@ export function createAgentSession({
         cwd: workspace,
         status: modelResult.exitCode === 0 ? 'ok' : 'error',
         durationMs,
+        ...(fileChanges?.hasChanges ? { filesChanged: fileChanges.summary.total } : {}),
         ...auditDetail,
       }, callMeta);
+      recordShellFileChanges(audit, { callId, command, workspace, fileChanges, callMeta });
+      if (fileChanges?.hasChanges) reportFileChanges?.({ command, ...fileChanges });
       hooks?.onToolEvent?.({
         phase: 'done',
         tool: 'shell',
@@ -897,11 +944,44 @@ export function createAgentSession({
       return payload;
     }
     if (name === 'read_file') {
-      const result = await readWorkspaceFile(workspace, args?.path, { signal });
+      const result = await readWorkspaceFile(workspace, args?.path, {
+        startLine: args?.startLine,
+        endLine: args?.endLine,
+        signal,
+      });
       const durationMs = Math.round(performance.now() - toolStart);
-      const payload = { text: result.text };
-      audit?.record('tool.result', { tool: name, callId, status: 'ok', durationMs, path: result.path, bytes: result.bytes, result: payload }, callMeta);
-      hooks?.onToolEvent?.({ phase: 'done', tool: name, path: result.path, bytes: result.bytes, step, durationMs });
+      const payload = {
+        text: result.text,
+        totalLines: result.totalLines,
+        ...(result.startLine !== null ? { startLine: result.startLine, endLine: result.endLine } : {}),
+        ...(result.partial ? { partial: true } : {}),
+      };
+      audit?.record('tool.result', {
+        tool: name,
+        callId,
+        status: 'ok',
+        durationMs,
+        path: result.path,
+        bytes: result.bytes,
+        fileBytes: result.fileBytes,
+        startLine: result.startLine,
+        endLine: result.endLine,
+        totalLines: result.totalLines,
+        partial: result.partial,
+        result: payload,
+      }, callMeta);
+      hooks?.onToolEvent?.({
+        phase: 'done',
+        tool: name,
+        path: result.path,
+        bytes: result.bytes,
+        startLine: result.startLine,
+        endLine: result.endLine,
+        totalLines: result.totalLines,
+        partial: result.partial,
+        step,
+        durationMs,
+      });
       return payload;
     }
     if (name === 'search_files') {
@@ -962,6 +1042,15 @@ export function createAgentSession({
     let shellCommandsCount = 0;
     let finalReply = '';
     const collectedReplies = [];
+    const turnSteps = [];
+    const turnFileChanges = [];
+    const userText = (Array.isArray(parts) ? parts : [])
+      .map(p => (typeof p?.text === 'string' ? p.text : p?.inlineData ? `[inline ${p.inlineData.mimeType || 'media'}]` : ''))
+      .filter(Boolean)
+      .join('\n');
+    const reportFileChanges = entry => {
+      if (entry?.hasChanges) turnFileChanges.push(entry);
+    };
 
     try {
       for (let round = 0; ; round++) {
@@ -1105,16 +1194,29 @@ export function createAgentSession({
               },
             });
           }
+          const filesChangedCount = turnFileChanges.reduce((sum, item) => sum + (Number(item?.summary?.total) || 0), 0);
+          const replyText = finalReply || collectedReplies.join('\n\n');
           return {
             turnId,
             repliedAny,
-            replyText: finalReply || collectedReplies.join('\n\n'),
+            replyText,
             rounds,
             toolCalls: toolCallsCount,
             shellCommands: shellCommandsCount,
             durationMs,
             context,
             usage: usageTracker.snapshot(),
+            turnSummary: {
+              turnId,
+              userText,
+              rounds,
+              toolCalls: toolCallsCount,
+              shellCommands: shellCommandsCount,
+              steps: turnSteps,
+              fileChanges: turnFileChanges,
+              filesChangedCount,
+              finalReply: replyText,
+            },
           };
         }
 
@@ -1136,6 +1238,7 @@ export function createAgentSession({
                 pending,
                 signal,
                 autoApprove,
+                reportFileChanges,
                 enableAutoApprove: () => {
                   const previous = autoApprove;
                   autoApprove = true;
@@ -1146,7 +1249,7 @@ export function createAgentSession({
                 },
               });
             }
-            return defaultRunTool(call, { auditMeta, step, signal, hooks });
+            return defaultRunTool(call, { auditMeta, step, signal, hooks, reportFileChanges });
           },
           {
             signal,
@@ -1168,6 +1271,24 @@ export function createAgentSession({
             },
           },
         );
+        for (let i = 0; i < calls.length; i++) {
+          const c = calls[i];
+          const res = toolResults[i] || {};
+          if (c.name === 'read_file') {
+            const r = res.partial && res.startLine != null ? `:${res.startLine}-${res.endLine}` : '';
+            turnSteps.push(`read_file ${c.args?.path || ''}${r}${res.error ? ` (error: ${truncateLabel(res.error, 80)})` : ''}`);
+          } else if (c.name === 'search_files') {
+            turnSteps.push(`search_files ${JSON.stringify(c.args?.query || '')}${c.args?.path ? ` in ${c.args.path}` : ''} -> ${res.error ? `error: ${truncateLabel(res.error, 80)}` : `${res.totalMatches ?? 0} matches`}`);
+          } else if (c.name === 'list_directory') {
+            turnSteps.push(`list_directory ${c.args?.path || '.'} -> ${res.error ? `error: ${truncateLabel(res.error, 80)}` : `${res.total ?? 0} entries`}`);
+          } else if (c.name === 'shell') {
+            const cmd = truncateLabel(c.args?.command || '', 120);
+            const outcome = res.error ? `error: ${truncateLabel(res.error, 80)}` : `exit ${res.exitCode ?? '?'}`;
+            turnSteps.push(`shell \`${cmd}\` -> ${outcome}`);
+          } else if (c.name === 'ask_user') {
+            turnSteps.push(`ask_user ${JSON.stringify(truncateLabel(c.args?.question || '', 80))} -> ${res.error ? truncateLabel(res.error, 80) : truncateLabel(res.answer || '', 80)}`);
+          }
+        }
         const results = calls.map((call, index) => ({
           functionResponse: {
             name: call.name,
