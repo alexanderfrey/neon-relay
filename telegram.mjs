@@ -22,6 +22,7 @@ export const telegramBotCommands = [
   { command: 'feedback', description: 'Toggle 👍/👎 training buttons on replies' },
   { command: 'steer', description: 'Inject live guidance into the running task' },
   { command: 'undo', description: 'Revert file changes from the last turn' },
+  { command: 'bg', description: 'List, view logs, or stop background processes' },
   { command: 'queue', description: 'Show or clear queued tasks' },
   { command: 'review', description: 'Run or manage Codex/API code reviewer' },
   { command: 'audit', description: 'Audit log status, pause/resume, tag or export' },
@@ -547,10 +548,17 @@ function formatToolStepLine(event) {
     if (event.phase === 'declined') return `• Shell declined: <code>${preview}</code>`;
     if (event.phase === 'cancelled') return `• Shell cancelled: <code>${preview}</code>`;
     if (event.phase === 'done') {
+      if (event.background) {
+        return `• 🟢 Background (${escapeHtml(event.jobId || 'bg')} · pid ${event.pid ?? '?'}): <code>${preview}</code>`;
+      }
       const outcome = escapeHtml(event.signal || (event.exitCode === null ? 'error' : `exit ${event.exitCode}`));
       const mark = event.exitCode === 0 ? '✓' : '!';
       return `• ${mark} Shell (${outcome}): <code>${preview}</code>`;
     }
+  }
+  if (event.tool === 'background_job' && event.phase === 'done') {
+    const target = event.jobId ? ` ${escapeHtml(display(event.jobId))}` : '';
+    return `• Background ${escapeHtml(event.action || 'list')}${target}`;
   }
   if (event.tool === 'edit_file' || event.tool === 'multi_edit' || event.tool === 'write_file' || event.tool === 'delete_file' || event.tool === 'move_file') {
     const verb = event.tool === 'write_file'
@@ -1315,6 +1323,68 @@ export function createTelegramRelay({
       }
       const list = res.files.map(f => `• ${f.action} <code>${escapeHtml(display(f.path))}</code>`).join('\n');
       await api.sendMessage(chatId, `↩️ Reverted turn #${res.turnId}:\n${list}`, { format: 'html' });
+      return true;
+    }
+
+    const bgCmd = normalized.match(/^\/bg(?:\s+(\S+)(?:\s+(\S+))?)?$/i);
+    if (bgCmd) {
+      if (typeof session.getBackgroundJobs !== 'function') {
+        await api.sendMessage(chatId, 'Background process tracking is unavailable in this session.');
+        return true;
+      }
+      const sub = (bgCmd[1] || 'list').toLowerCase();
+      const arg = bgCmd[2] || '';
+      if (sub === 'list' || sub === 'ls') {
+        const jobs = session.getBackgroundJobs();
+        if (!jobs.length) {
+          await api.sendMessage(chatId, 'No background processes tracked in this session.');
+          return true;
+        }
+        const now = Date.now();
+        const rows = jobs.map(j => {
+          const secs = Math.max(0, Math.floor(((j.status === 'running' ? now : (j.endedAt || now)) - j.startedAt) / 1000));
+          const h = String(Math.floor(secs / 3600)).padStart(2, '0');
+          const m = String(Math.floor((secs % 3600) / 60)).padStart(2, '0');
+          const s = String(secs % 60).padStart(2, '0');
+          const dot = j.status === 'running' ? '🟢' : j.status === 'exited' ? '✅' : j.status === 'failed' ? '🔴' : '⏹';
+          return `${dot} <b>${escapeHtml(j.id)}</b> [${h}:${m}:${s}] (${escapeHtml(j.status)}) · <code>${escapeHtml(truncateLabel(display(j.command), 60))}</code>`;
+        });
+        await api.sendMessage(chatId, `<b>Background processes</b>\n${rows.join('\n')}`, { format: 'html' });
+        return true;
+      }
+      if (sub === 'logs' || sub === 'log') {
+        if (!arg) {
+          await api.sendMessage(chatId, 'Use /bg logs <jobId|pid>.');
+          return true;
+        }
+        try {
+          const info = session.getBackgroundJobLogs(arg, { tailLines: 30 });
+          const body = escapeHtml(truncateLabel(display(redact(info.output)), 3200));
+          await api.sendMessage(chatId, `<b>${escapeHtml(info.id)}</b> (${escapeHtml(info.status)})\n<pre>${body}</pre>`, { format: 'html' });
+        } catch (err) {
+          await api.sendMessage(chatId, `❌ ${display(err.message)}`);
+        }
+        return true;
+      }
+      if (sub === 'stop' || sub === 'kill') {
+        if (!arg) {
+          await api.sendMessage(chatId, 'Use /bg stop <jobId|pid>.');
+          return true;
+        }
+        try {
+          const stopped = session.stopBackgroundJob(arg);
+          await api.sendMessage(chatId, `⏹ Stopped ${stopped.id} (pid ${stopped.pid ?? '?'}).`);
+        } catch (err) {
+          await api.sendMessage(chatId, `❌ ${display(err.message)}`);
+        }
+        return true;
+      }
+      if (sub === 'clear') {
+        const cleared = session.clearFinishedBackgroundJobs();
+        await api.sendMessage(chatId, cleared ? `Cleared ${cleared} finished background process(es).` : 'No finished background processes to clear.');
+        return true;
+      }
+      await api.sendMessage(chatId, 'Use /bg [list|logs <id>|stop <id>|clear].');
       return true;
     }
 

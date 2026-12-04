@@ -109,6 +109,50 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
   return chosen.slice(0, width);
 }
 
+export function formatElapsedClock(ms) {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+}
+
+export function formatBackgroundJobLine(job, { width = 80, style = ui, now = Date.now() } = {}) {
+  const cols = Math.max(24, Number(width) || 80);
+  const status = String(job?.status || 'running');
+  const dot = status === 'running'
+    ? style.success('●')
+    : status === 'exited'
+      ? style.muted('✓')
+      : status === 'failed'
+        ? style.error('!')
+        : style.muted('■');
+  const statusPlain = status === 'running'
+    ? 'running'
+    : status === 'exited'
+      ? (job?.exitCode != null ? `exit ${job.exitCode}` : 'done')
+      : status === 'failed'
+        ? (job?.exitCode != null ? `exit ${job.exitCode}` : 'failed')
+        : 'stopped';
+  const statusStyled = status === 'running'
+    ? style.muted(statusPlain)
+    : status === 'failed'
+      ? style.error(statusPlain)
+      : style.muted(statusPlain);
+  const endRef = status === 'running' ? now : (job?.endedAt || now);
+  const clock = `[${formatElapsedClock(endRef - (job?.startedAt || now))}]`;
+  const cmdSingle = String(job?.command || '').replace(/\s+/g, ' ').trim();
+
+  // Layout: "  ● [HH:MM:SS] <command...>  <status>"
+  const prefixPlainLen = 2 + 1 + 1 + clock.length + 1;
+  const suffixPlainLen = 2 + statusPlain.length;
+  const cmdBudget = Math.max(8, cols - prefixPlainLen - suffixPlainLen);
+  const cmdFitted = fitPlain(cmdSingle, cmdBudget);
+  const gap = Math.max(2, cols - prefixPlainLen - displayWidth(cmdFitted) - statusPlain.length);
+  return `  ${dot} ${style.muted(clock)} ${style.muted(cmdFitted)}${' '.repeat(gap)}${statusStyled}`;
+}
+
 export function createStatusBar(output, initialContext, options = {}) {
   if (!output.isTTY || process.env.TERM === 'dumb') return null;
   const { handleSigint = true, onClose, onSuspend, onResume } = options;
@@ -121,9 +165,48 @@ export function createStatusBar(output, initialContext, options = {}) {
   let reviewer = options.reviewer || '';
   let reviewerActive = Boolean(options.reviewerActive);
   let contextLimit = options.contextLimit;
+  let backgroundJobs = Array.isArray(options.backgroundJobs) ? options.backgroundJobs : [];
   let rows = 0;
+  let reservedRows = 0;
   let rendered;
   let closed = false;
+  let bgTickTimer = null;
+
+  function visibleBgJobs(termRows) {
+    if (!backgroundJobs.length || !termRows) return { shown: [], hiddenCount: 0 };
+    // Never let background rows shrink the main scrolling pane below 6 rows.
+    const maxBgLines = Math.max(0, Math.min(5, termRows - 8));
+    if (maxBgLines <= 0) return { shown: [], hiddenCount: backgroundJobs.length };
+    if (backgroundJobs.length <= maxBgLines) {
+      return { shown: backgroundJobs, hiddenCount: 0 };
+    }
+    const shownCount = Math.max(1, maxBgLines - 1);
+    return {
+      shown: backgroundJobs.slice(0, shownCount),
+      hiddenCount: backgroundJobs.length - shownCount,
+    };
+  }
+
+  function desiredReservedRows(termRows) {
+    if (termRows < 3 || output.columns < 2) return 0;
+    const { shown, hiddenCount } = visibleBgJobs(termRows);
+    if (!shown.length) return 1;
+    // 1 top divider + shown job rows + optional overflow line + 1 status bar row
+    return 2 + shown.length + (hiddenCount > 0 ? 1 : 0);
+  }
+
+  function syncBgTicker() {
+    const anyRunning = !closed && rows > 0 && backgroundJobs.some(j => j.status === 'running');
+    if (anyRunning && !bgTickTimer) {
+      bgTickTimer = setInterval(() => {
+        if (!closed && rows > 0) draw(true);
+      }, 1000);
+      bgTickTimer.unref?.();
+    } else if (!anyRunning && bgTickTimer) {
+      clearInterval(bgTickTimer);
+      bgTickTimer = null;
+    }
+  }
 
   function styleBarLine(line) {
     if (reviewer) {
@@ -147,13 +230,63 @@ export function createStatusBar(output, initialContext, options = {}) {
     return style.muted(line);
   }
 
+  function updateScrollRegion(nextReserved) {
+    if (!rows || nextReserved === reservedRows) return;
+    const prevReserved = reservedRows;
+    reservedRows = nextReserved;
+    if (nextReserved > prevReserved) {
+      const delta = nextReserved - prevReserved;
+      output.write(`${'\x1bD'.repeat(delta)}\x1b[${delta}A\x1b7\x1b[1;${rows - nextReserved}r\x1b8`);
+    } else {
+      let eraseOld = '';
+      const oldTop = rows - prevReserved + 1;
+      const newTop = rows - nextReserved + 1;
+      for (let r = oldTop; r < newTop; r++) {
+        eraseOld += `\x1b[${r};1H\x1b[2K`;
+      }
+      output.write(`\x1b7\x1b[1;${rows - nextReserved}r${eraseOld}\x1b8`);
+    }
+    rendered = undefined;
+  }
+
   function draw(force = false) {
     if (!rows) return;
+    const nextReserved = desiredReservedRows(rows);
+    if (nextReserved !== reservedRows) {
+      updateScrollRegion(nextReserved);
+    }
     const width = Math.max(0, output.columns - 1);
     const line = statusLine(context, { phase, model, effort, usage, reviewer, contextLimit, width });
-    const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${line}`;
+
+    if (reservedRows <= 1) {
+      const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${line}`;
+      if (force || cacheKey !== rendered) {
+        output.write(`\x1b7\x1b[${rows};1H\x1b[2K` + styleBarLine(line) + '\x1b8');
+        rendered = cacheKey;
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const { shown, hiddenCount } = visibleBgJobs(rows);
+    const bgLines = [style.muted('─'.repeat(Math.max(1, width)))];
+    for (const job of shown) {
+      bgLines.push(formatBackgroundJobLine(job, { width, style, now }));
+    }
+    if (hiddenCount > 0) {
+      bgLines.push('  ' + style.muted(`… +${hiddenCount} more background ${hiddenCount === 1 ? 'process' : 'processes'} (/bg)`));
+    }
+    bgLines.push(styleBarLine(line));
+
+    const startRow = rows - reservedRows + 1;
+    let frameSeq = '\x1b7';
+    for (let i = 0; i < bgLines.length && startRow + i <= rows; i++) {
+      frameSeq += `\x1b[${startRow + i};1H\x1b[2K${bgLines[i]}`;
+    }
+    frameSeq += '\x1b8';
+    const cacheKey = `${reservedRows}:${frameSeq}`;
     if (force || cacheKey !== rendered) {
-      output.write(`\x1b7\x1b[${rows};1H\x1b[2K` + styleBarLine(line) + '\x1b8');
+      output.write(frameSeq);
       rendered = cacheKey;
     }
   }
@@ -171,20 +304,33 @@ export function createStatusBar(output, initialContext, options = {}) {
   Object.defineProperty(editorOutput, 'columns', { get: () => output.columns });
 
   function release() {
+    if (bgTickTimer) {
+      clearInterval(bgTickTimer);
+      bgTickTimer = null;
+    }
     if (!rows) return;
-    const erase = rows <= output.rows ? `\x1b[${rows};1H\x1b[2K` : '';
+    let erase = '';
+    const count = Math.max(1, reservedRows);
+    const top = Math.max(1, rows - count + 1);
+    for (let r = top; r <= Math.min(rows, output.rows); r++) {
+      erase += `\x1b[${r};1H\x1b[2K`;
+    }
     output.write('\x1b7\x1b[r' + erase + '\x1b8');
     rows = 0;
+    reservedRows = 0;
     rendered = undefined;
   }
   function layout() {
     release();
     if (output.rows >= 3 && output.columns >= 2) {
       rows = output.rows;
+      reservedRows = desiredReservedRows(rows);
       // IND followed by cursor-up makes room if the cursor is on the last row,
       // and preserves its column even in the middle of a multiline prompt.
-      output.write(`\x1bD\x1b[A\x1b7\x1b[1;${rows - 1}r\x1b8`);
+      const push = '\x1bD'.repeat(reservedRows) + (reservedRows === 1 ? '\x1b[A' : `\x1b[${reservedRows}A`);
+      output.write(`${push}\x1b7\x1b[1;${rows - reservedRows}r\x1b8`);
       draw(true);
+      syncBgTicker();
     }
     editorOutput.emit('resize');
   }
@@ -225,6 +371,7 @@ export function createStatusBar(output, initialContext, options = {}) {
     editorOutput, close,
     repaint() { draw(true); },
     get pinned() { return rows > 0; },
+    get reservedRows() { return reservedRows; },
     update(nextContext, nextPhase = phase, nextMeta = {}) {
       context = nextContext;
       phase = nextPhase;
@@ -234,6 +381,10 @@ export function createStatusBar(output, initialContext, options = {}) {
       if (nextMeta.reviewer !== undefined) reviewer = nextMeta.reviewer;
       if (nextMeta.reviewerActive !== undefined) reviewerActive = Boolean(nextMeta.reviewerActive);
       if (nextMeta.contextLimit !== undefined) contextLimit = nextMeta.contextLimit;
+      if (nextMeta.backgroundJobs !== undefined) {
+        backgroundJobs = Array.isArray(nextMeta.backgroundJobs) ? nextMeta.backgroundJobs : [];
+        syncBgTicker();
+      }
       draw();
     },
   };
@@ -575,6 +726,7 @@ export function helpText(output) {
     ['/auto [on|off]', 'Toggle auto-approval for shell commands'],
     ['/steer <msg>', 'Inject live guidance into the currently running turn'],
     ['/undo', 'Revert file changes from the last turn'],
+    ['/bg [cmd]', 'Inspect, view logs, or stop background processes (/bg logs|stop|clear)'],
     ['/queue [clear]', 'Show or clear queued instructions'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
     ['/review [cmd]', 'Run Codex/API reviewer, apply feedback, or change review mode'],
@@ -827,7 +979,34 @@ function renderTable(lines, c) {
   return out.join('\n') + '\n';
 }
 
-export function createMarkdownTerminalRenderer({ write, width = null, color = true, colorLevel = null, output = null } = {}) {
+export function formatTurnDivider(output = process.stderr, { width = null } = {}) {
+  const style = terminal(output);
+  const cols = Number(width) || Number(output?.columns) || 80;
+  const ruleLen = Math.max(20, Math.min(cols - 2, cols));
+  return style.muted('─'.repeat(ruleLen));
+}
+
+export function formatThoughtSummary({ durationMs = 0, thoughtTokens = null, style = ui } = {}) {
+  const secs = Math.max(0, Number(durationMs) || 0) / 1000;
+  let dur;
+  if (secs >= 60) {
+    const mins = Math.floor(secs / 60);
+    const rem = Math.round(secs % 60);
+    dur = rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  } else if (secs >= 10) {
+    dur = `${Math.round(secs)}s`;
+  } else if (secs >= 1) {
+    dur = `${secs.toFixed(1)}s`;
+  } else {
+    dur = `${Math.max(0.1, secs).toFixed(1)}s`;
+  }
+  const tokPart = Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0
+    ? `, ${thoughtTokens.toLocaleString('en-US')} ${thoughtTokens === 1 ? 'token' : 'tokens'}`
+    : '';
+  return style.muted(`▸ Thought for ${dur}${tokPart}`);
+}
+
+export function createMarkdownTerminalRenderer({ write, width = null, color = true, colorLevel = null, output = null, indent = '', wrap = false } = {}) {
   const resolvedLevel = color === false
     ? 0
     : colorLevel !== null
@@ -836,7 +1015,11 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
         ? detectColorLevel(output)
         : Math.max(1, supportsColor ? supportsColor.level : 2);
 
-  if (resolvedLevel <= 0) {
+  const lineIndent = typeof indent === 'string' ? indent : '';
+  const indentWidth = displayWidth(lineIndent);
+  const shouldWrap = Boolean(wrap);
+
+  if (resolvedLevel <= 0 && !lineIndent && !shouldWrap) {
     return {
       write(chunk) { if (chunk) write(chunk); },
       finish() {},
@@ -849,19 +1032,38 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
   let codeIndent = '';
   let codeLang = '';
   let tableBuffer = [];
+  let prevEmittedNonEmpty = false;
+  let consecutiveBlanks = 0;
 
   function currentWidth() {
     return Number(width) || Number(output?.columns) || 80;
   }
 
-  function ruleWidth(indentLen = 0) {
-    return Math.max(16, currentWidth() - indentLen - 4);
+  function ruleWidth(extraIndentLen = 0) {
+    return Math.max(16, currentWidth() - extraIndentLen - 4);
+  }
+
+  function contentWidth(extraIndentLen = 0) {
+    const cols = currentWidth();
+    const available = cols - indentWidth - extraIndentLen - 2;
+    return Math.max(16, available);
+  }
+
+  function formatWrappedBlock(firstPrefix, contPrefix, styledText, extraIndentLen) {
+    if (!shouldWrap) return firstPrefix + styledText;
+    const maxW = contentWidth(extraIndentLen);
+    const wrapped = wrapAnsiLine(styledText, maxW);
+    return wrapped.map((wLine, i) => (i === 0 ? firstPrefix : contPrefix) + wLine).join('\n');
   }
 
   function renderNormalLine(line) {
+    if (!line.trim()) {
+      return '';
+    }
+
     // Horizontal rule
     if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
-      return c.dim('─'.repeat(ruleWidth(0)));
+      return lineIndent + c.dim('─'.repeat(ruleWidth(indentWidth)));
     }
 
     // Headings (# .. ######)
@@ -869,16 +1071,22 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
     if (heading) {
       const level = heading[1].length;
       const content = renderInlineMarkdown(heading[2], c);
-      if (level === 1) return c.bold.underline.hex('#38BDF8')(content);
-      if (level === 2) return c.bold.hex('#38BDF8')(content);
-      return c.bold.hex('#A78BFA')(content);
+      const styled = level === 1
+        ? c.bold.underline.hex('#38BDF8')(content)
+        : level === 2
+          ? c.bold.hex('#38BDF8')(content)
+          : c.bold.hex('#C4B5FD')(content);
+      const formatted = formatWrappedBlock(lineIndent, lineIndent, styled, 0);
+      // Give headings breathing room if the model forgot a blank line above them.
+      return (lineIndent || shouldWrap) && prevEmittedNonEmpty ? '\n' + formatted : formatted;
     }
 
     // Blockquote (> ...)
     const quote = line.match(/^(\s*)>[ \t]?(.*)$/);
     if (quote) {
       const content = renderInlineMarkdown(quote[2], c);
-      return `${quote[1]}${c.dim('│')} ${c.italic(content)}`;
+      const prefix = `${lineIndent}${quote[1]}${c.dim('│')} `;
+      return formatWrappedBlock(prefix, prefix, c.italic(content), quote[1].length + 2);
     }
 
     // Task list (- [x] / - [ ])
@@ -886,23 +1094,33 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
     if (task) {
       const checked = task[2].toLowerCase() === 'x';
       const mark = checked ? c.hex('#22C55E')('✓') : c.dim('☐');
-      return `${task[1]}${mark} ${renderInlineMarkdown(task[3], c)}`;
+      const firstPrefix = `${lineIndent}${task[1]}${mark} `;
+      const contPrefix = `${lineIndent}${task[1]}  `;
+      return formatWrappedBlock(firstPrefix, contPrefix, renderInlineMarkdown(task[3], c), task[1].length + 2);
     }
 
     // Unordered list (- / * / +)
     const bullet = line.match(/^(\s*)[-*+][ \t]+(.*)$/);
     if (bullet) {
       const symbol = bullet[1].length >= 2 ? c.dim('◦') : c.hex('#38BDF8')('•');
-      return `${bullet[1]}${symbol} ${renderInlineMarkdown(bullet[2], c)}`;
+      const firstPrefix = `${lineIndent}${bullet[1]}${symbol} `;
+      const contPrefix = `${lineIndent}${bullet[1]}  `;
+      return formatWrappedBlock(firstPrefix, contPrefix, renderInlineMarkdown(bullet[2], c), bullet[1].length + 2);
     }
 
     // Ordered list (1. ...)
     const ordered = line.match(/^(\s*)(\d+\.)[ \t]+(.*)$/);
     if (ordered) {
-      return `${ordered[1]}${c.hex('#38BDF8')(ordered[2])} ${renderInlineMarkdown(ordered[3], c)}`;
+      const numWidth = ordered[2].length + 1;
+      const firstPrefix = `${lineIndent}${ordered[1]}${c.hex('#38BDF8')(ordered[2])} `;
+      const contPrefix = `${lineIndent}${ordered[1]}${' '.repeat(numWidth)}`;
+      return formatWrappedBlock(firstPrefix, contPrefix, renderInlineMarkdown(ordered[3], c), ordered[1].length + numWidth);
     }
 
-    return renderInlineMarkdown(line, c);
+    const leading = line.match(/^(\s+)/)?.[1] || '';
+    const body = leading ? line.slice(leading.length) : line;
+    const prefix = lineIndent + leading;
+    return formatWrappedBlock(prefix, prefix, renderInlineMarkdown(body, c), leading.length);
   }
 
   function flushTable() {
@@ -911,9 +1129,14 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
     tableBuffer = [];
     if (rows.length >= 2 && isTableDivider(rows[1])) {
       write(renderTable(rows, c));
+      prevEmittedNonEmpty = true;
+      consecutiveBlanks = 0;
     } else {
       for (const row of rows) {
-        write(renderNormalLine(row) + '\n');
+        const rendered = renderNormalLine(row);
+        write(rendered + '\n');
+        prevEmittedNonEmpty = Boolean(rendered.trim());
+        consecutiveBlanks = prevEmittedNonEmpty ? 0 : consecutiveBlanks + 1;
       }
     }
   }
@@ -924,15 +1147,19 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
 
     if (inCodeBlock) {
       if (fence && !fence[2]) {
-        const bar = '─'.repeat(ruleWidth(codeIndent.length));
-        write(`${codeIndent}${c.dim('╰' + bar)}${trailingNewline ? '\n' : ''}`);
+        const bar = '─'.repeat(ruleWidth(indentWidth + codeIndent.length));
+        write(`${lineIndent}${codeIndent}${c.dim('╰' + bar)}${trailingNewline ? '\n' : ''}`);
         inCodeBlock = false;
         codeIndent = '';
         codeLang = '';
+        prevEmittedNonEmpty = true;
+        consecutiveBlanks = 0;
         return;
       }
       const highlighted = highlightCodeLine(line, codeLang, c);
-      write(`${codeIndent}${c.dim('│')} ${highlighted}${trailingNewline ? '\n' : ''}`);
+      write(`${lineIndent}${codeIndent}${c.dim('│')} ${highlighted}${trailingNewline ? '\n' : ''}`);
+      prevEmittedNonEmpty = true;
+      consecutiveBlanks = 0;
       return;
     }
 
@@ -941,11 +1168,13 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
       inCodeBlock = true;
       codeIndent = fence[1] || '';
       codeLang = fence[2] || '';
-      const total = ruleWidth(codeIndent.length);
+      const total = ruleWidth(indentWidth + codeIndent.length);
       const header = codeLang
         ? `${c.dim('╭─ ')}${c.bold.hex('#A78BFA')(codeLang)}${c.dim(' ' + '─'.repeat(Math.max(2, total - codeLang.length - 3)))}`
         : c.dim('╭' + '─'.repeat(total));
-      write(`${codeIndent}${header}${trailingNewline ? '\n' : ''}`);
+      write(`${lineIndent}${codeIndent}${header}${trailingNewline ? '\n' : ''}`);
+      prevEmittedNonEmpty = true;
+      consecutiveBlanks = 0;
       return;
     }
 
@@ -955,7 +1184,18 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
     }
 
     flushTable();
-    write(renderNormalLine(line) + (trailingNewline ? '\n' : ''));
+    const isBlank = !line.trim();
+    if (isBlank && (lineIndent || shouldWrap)) {
+      consecutiveBlanks++;
+      if (consecutiveBlanks > 1) return;
+      write(trailingNewline ? '\n' : '');
+      prevEmittedNonEmpty = false;
+      return;
+    }
+    const rendered = renderNormalLine(line);
+    write(rendered + (trailingNewline ? '\n' : ''));
+    prevEmittedNonEmpty = !isBlank;
+    consecutiveBlanks = isBlank ? consecutiveBlanks + 1 : 0;
   }
 
   return {
@@ -977,8 +1217,8 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
       }
       flushTable();
       if (inCodeBlock) {
-        const bar = '─'.repeat(ruleWidth(codeIndent.length));
-        write(`${codeIndent}${c.dim('╰' + bar)}\n`);
+        const bar = '─'.repeat(ruleWidth(indentWidth + codeIndent.length));
+        write(`${lineIndent}${codeIndent}${c.dim('╰' + bar)}\n`);
         inCodeBlock = false;
         codeIndent = '';
         codeLang = '';
@@ -987,7 +1227,7 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
   };
 }
 
-export function renderMarkdown(text, { width = null, color = true, colorLevel = null, output = null } = {}) {
+export function renderMarkdown(text, { width = null, color = true, colorLevel = null, output = null, indent = '', wrap = false } = {}) {
   let out = '';
   const renderer = createMarkdownTerminalRenderer({
     write: chunk => { out += chunk; },
@@ -995,6 +1235,8 @@ export function renderMarkdown(text, { width = null, color = true, colorLevel = 
     color,
     colorLevel,
     output,
+    indent,
+    wrap,
   });
   renderer.write(String(text ?? ''));
   renderer.finish();
@@ -1341,6 +1583,7 @@ export function createActivityPanel({
   rememberCollapsed = null,
   taskId = null,
   label = '',
+  plan = [],
   animate = null,
 } = {}) {
   const canAnimate = animate !== null ? Boolean(animate) : Boolean(live?.canLiveRender);
@@ -1353,6 +1596,7 @@ export function createActivityPanel({
   let phase = 'Thinking';
   let round = 1;
   let collapsed = false;
+  let planSteps = Array.isArray(plan) ? plan : [];
 
   const steps = [];
   const activeTools = new Map();
@@ -1600,7 +1844,30 @@ export function createActivityPanel({
     }
 
     const bottomLine = `  ${style.muted('╰' + '─'.repeat(Math.max(1, width - 2)) + '╯')}`;
-    return [topLine, ...rows.slice(-4), bottomLine];
+    const out = [topLine, ...rows.slice(-4), bottomLine];
+    if (planSteps.length > 0) {
+      const done = planSteps.filter(s => s.status === 'done').length;
+      const planMax = Math.max(16, (output?.columns || 80) - 10);
+      for (let i = 0; i < Math.min(planSteps.length, 6); i++) {
+        const item = planSteps[i];
+        const prefix = i === 0 ? style.muted('  ⎿  ') : '     ';
+        const icon = item.status === 'done'
+          ? style.success('✓')
+          : item.status === 'in_progress'
+            ? style.accent('●')
+            : style.muted('○');
+        const text = item.status === 'done'
+          ? style.muted(fitPlain(item.step, planMax))
+          : item.status === 'in_progress'
+            ? style.strong(fitPlain(item.step, planMax))
+            : style.muted(fitPlain(item.step, planMax));
+        out.push(`${prefix}${icon} ${text}`);
+      }
+      if (planSteps.length > 6) {
+        out.push(`     ${style.muted(`… +${planSteps.length - 6} more (${done}/${planSteps.length} done)`)}`);
+      }
+    }
+    return out;
   }
 
   function render() {
@@ -1655,8 +1922,16 @@ export function createActivityPanel({
     render();
   }
 
+  function setPlan(nextPlan) {
+    planSteps = Array.isArray(nextPlan) ? nextPlan : [];
+    if (active && !collapsed) render();
+  }
+
   function finishTool(key, info) {
     if (key !== null && key !== undefined) activeTools.delete(key);
+    if (info?.tool === 'update_plan' && Array.isArray(info.steps)) {
+      planSteps = info.steps;
+    }
     steps.push({ ...info });
     if (active && !collapsed) {
       ensureTimer();
@@ -1725,14 +2000,14 @@ export function createActivityPanel({
       ? fitPlain(parts.join(' · '), budget - hint.length) + hint
       : fitPlain(parts.join(' · ') + hint, budget);
     const text = bodyText;
-    const lines = [`  ${mark} ${style.muted(text)}`];
+    const lines = [`${mark} ${style.muted(text)}`];
     if (error && status === 'error') {
-      lines.push(`    ${style.error(fitPlain(error, Math.max(20, width - 4)))}`);
+      lines.push(`  ${style.error(fitPlain(error, Math.max(20, width - 2)))}`);
     }
     return lines;
   }
 
-  function collapse({ status = 'ok', error = '' } = {}) {
+  function collapse({ status = 'ok', error = '', thinkingMs = null, thoughtTokens = null } = {}) {
     if (collapsed) return null;
     collapsed = true;
     active = false;
@@ -1741,6 +2016,17 @@ export function createActivityPanel({
     activeTools.clear();
 
     if (steps.length === 0 && status === 'ok') {
+      const hasThoughtInfo =
+        (typeof thinkingMs === 'number' && thinkingMs >= 500) ||
+        (Number.isSafeInteger(thoughtTokens) && thoughtTokens > 0);
+      if (hasThoughtInfo) {
+        const duration = typeof thinkingMs === 'number' && thinkingMs > 0
+          ? thinkingMs
+          : (performance.now() - startedAt);
+        const summaryLines = [formatThoughtSummary({ durationMs: duration, thoughtTokens, style })];
+        if (live) live.commitLiveBlock(summaryLines);
+        return { expandId: null, lines: summaryLines, steps: 0 };
+      }
       live?.clearLiveBlock();
       return null;
     }
@@ -1759,6 +2045,7 @@ export function createActivityPanel({
 
   return {
     setPhase,
+    setPlan,
     startTool,
     updateTool,
     finishTool,

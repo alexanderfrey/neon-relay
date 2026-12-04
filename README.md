@@ -319,6 +319,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/queue [clear]` | ✓ | ✓ | Inspect or clear queued follow-up instructions |
 | `/steer <note>` | ✓ | ✓ | Inject live guidance into the currently running turn between tool rounds |
 | `/undo` | ✓ | ✓ | Revert file changes made during the last turn |
+| `/bg [list\|logs <id>\|stop <id>\|clear]` | ✓ | ✓ | Inspect, stream logs from, stop, or clear tracked background processes |
 | `/expand [id\|list]` | ✓ | — | Show full text of collapsed multiline or long shell commands |
 | `/review [cmd]` | ✓ | ✓ | Run reviewer (`[focus]`, `apply`, `auto [on\|off\|issues\|all]`, `rounds <n>`, `codex`/`api`/`on`/`off`, `changes`/`always`/`manual`, `status`, `reset`) |
 | `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |

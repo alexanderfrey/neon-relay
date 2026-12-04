@@ -29,7 +29,7 @@ import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { collectUsageStats, parseStatsArgs, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatDiffPreview, formatReviewCard, formatShellCommand, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
+import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
 
 const rawArgv = process.argv.slice(2);
 const normalizedArgv = [];
@@ -610,6 +610,7 @@ async function main() {
     footer?.update(ctx, formatPhase(basePhase), {
       effort: session?.getEffort() ?? initialEffort,
       usage: statusUsage,
+      backgroundJobs: session?.getBackgroundJobs?.() ?? [],
       ...reviewerStatusMeta(),
     });
   }
@@ -648,6 +649,7 @@ async function main() {
         footer?.update(statusContext || ctx, formatPhase(currentPhase), {
           effort: session.getEffort(),
           usage,
+          backgroundJobs: session.getBackgroundJobs?.() ?? [],
         });
       }
     },
@@ -829,13 +831,23 @@ async function main() {
     let mdRenderer = null;
     let latestStreamContext = statusContext;
     const usePanel = Boolean(process.stderr.isTTY && process.env.TERM !== 'dumb');
+    const useStructuredReply = Boolean(chat && process.stdout.isTTY && process.stderr.isTTY);
     let compactProgress = null;
     let roundProgress = null;
     let panel = null;
+    let repliedInTurn = false;
+    let lastReplyEndedWithNewline = true;
+
+    if (useStructuredReply && !turnMeta.showPanelLabel) {
+      log('');
+    }
 
     function ensurePanel() {
       if (!usePanel) return null;
       if (!panel || panel.collapsed) {
+        if (repliedInTurn && useStructuredReply) {
+          log('');
+        }
         panel = createActivityPanel({
           live,
           output: process.stderr,
@@ -843,6 +855,7 @@ async function main() {
           rememberCollapsed: chat ? rememberCollapsed : null,
           taskId: turnMeta.taskId ?? null,
           label: turnMeta.showPanelLabel ? (turnMeta.label || '') : '',
+          plan: session.getPlan?.() ?? [],
         });
       }
       return panel;
@@ -919,18 +932,30 @@ async function main() {
               });
             }
           },
-          onStreamStart({ context: liveContext }) {
+          onStreamStart({ context: liveContext, thinkingMs, thoughtTokens }) {
             roundProgress?.stop();
-            panel?.collapse({ status: 'ok' });
+            const collapsedInfo = panel?.collapse({
+              status: 'ok',
+              ...(useStructuredReply ? { thinkingMs, thoughtTokens } : {}),
+            });
             latestStreamContext = liveContext;
             refreshFooter(liveContext, 'Replying');
-            if (chat && process.stdout.isTTY && process.stderr.isTTY) log('\n' + ui.accent('◆ neon'));
-            if (formatTerminalMarkdown) {
+            if (useStructuredReply && collapsedInfo?.lines?.length) {
+              log('');
+            }
+            repliedInTurn = true;
+            lastReplyEndedWithNewline = true;
+            if (formatTerminalMarkdown || useStructuredReply) {
               mdRenderer = createMarkdownTerminalRenderer({
                 output: process.stdout,
+                color: formatTerminalMarkdown,
+                indent: useStructuredReply ? '  ' : '',
+                wrap: useStructuredReply,
                 write(chunk) {
+                  if (!chunk) return;
+                  lastReplyEndedWithNewline = chunk.endsWith('\n');
                   live.writeReply(chunk);
-                  if (chunk.endsWith('\n')) refreshFooter(latestStreamContext, currentPhase);
+                  if (lastReplyEndedWithNewline) refreshFooter(latestStreamContext, currentPhase);
                 },
               });
             }
@@ -940,6 +965,7 @@ async function main() {
             if (mdRenderer) {
               mdRenderer.write(text);
             } else {
+              if (text) lastReplyEndedWithNewline = text.endsWith('\n');
               live.writeReply(text);
               // Moving the terminal cursor resets a pending soft wrap at the right edge.
               // Refresh the footer between output lines so streaming preserves every character.
@@ -949,6 +975,10 @@ async function main() {
           onStreamEnd() {
             mdRenderer?.finish();
             mdRenderer = null;
+            if (useStructuredReply && repliedInTurn && !lastReplyEndedWithNewline) {
+              live.writeReply('\n');
+              lastReplyEndedWithNewline = true;
+            }
             roundProgress?.stop();
             roundProgress = null;
             live.endReply();
@@ -1394,7 +1424,10 @@ async function main() {
         showPanelLabel: Boolean(item._wasQueued),
         inputSource: item.inputSource || 'interactive',
       });
-      if (replied) log('');
+      if (replied) {
+        log('');
+        if (process.stderr.isTTY) log(formatTurnDivider(process.stderr));
+      }
     },
     onCancel(error, item) {
       if (item.chatId !== undefined) {
@@ -1403,13 +1436,17 @@ async function main() {
       }
       const reason = error?.message && error.message !== 'Cancelled.' ? display(error.message) : '';
       log('  ' + ui.muted(`Background task #${item.id} cancelled` + (reason ? ' · ' + reason : '.')));
+      if (process.stderr.isTTY) log('\n' + formatTurnDivider(process.stderr));
     },
     onError(error, item) {
       if (item.chatId !== undefined) {
         telegramRelay?.onTaskError(error, item);
         return;
       }
-      if (!rlClosed) log(ui.error(`Error (task #${item.id})`) + '  ' + display(redact(error.message)));
+      if (!rlClosed) {
+        log(ui.error(`Error (task #${item.id})`) + '  ' + display(redact(error.message)));
+        if (process.stderr.isTTY) log('\n' + formatTurnDivider(process.stderr));
+      }
     },
   }) : null;
 
@@ -1542,7 +1579,10 @@ async function main() {
     if (resumedSession) {
       log('  ' + ui.muted(`resumed · ${resumedSession.turnsRestored} ${resumedSession.turnsRestored === 1 ? 'turn' : 'turns'}${resumedSession.hadSummary ? ' + summary' : ''} from ${display(resumedSession.filePath)}`));
     }
-    if (process.stderr.isTTY && footer?.pinned) log('');
+    if (process.stderr.isTTY) {
+      log('');
+      log(formatTurnDivider(process.stderr));
+    }
 
     if (telegramEnabled && telegramRelay) {
       pollingPromise = runTelegramPolling({
@@ -1588,7 +1628,7 @@ async function main() {
       savedDraft = null;
       let rawLine;
       try {
-        const questionPromise = ask(ui.strong('you ›') + ' ', promptController.signal);
+        const questionPromise = ask(ui.accent('›') + ' ', promptController.signal);
         live.setPromptVisible(true);
         if (draftToRestore && draftToRestore.line) {
           rl.line = draftToRestore.line;
@@ -1995,6 +2035,61 @@ async function main() {
         log(ui.success('✓') + ` Reverted turn #${undone.turnId}: ${summary}`);
         continue;
       }
+      const bgCmd = line.match(/^\/bg(?:\s+(\S+)(?:\s+(\S+))?)?$/i);
+      if (bgCmd) {
+        const sub = (bgCmd[1] || 'list').toLowerCase();
+        const arg = bgCmd[2] || '';
+        if (sub === 'list' || sub === 'ls') {
+          const jobs = session.getBackgroundJobs();
+          if (!jobs.length) {
+            log('  ' + ui.muted('No background processes tracked in this session.'));
+            continue;
+          }
+          const w = Math.max(40, (process.stderr.columns || 80) - 2);
+          for (const j of jobs) {
+            log(formatBackgroundJobLine(j, { width: w, style: ui }) + '  ' + ui.muted(`(${j.id} · pid ${j.pid ?? '?'})`));
+          }
+          continue;
+        }
+        if (sub === 'clear') {
+          const cleared = session.clearFinishedBackgroundJobs();
+          refreshFooter(session.getContext(), turnQueue.snapshot().busy ? currentPhase : idlePhase(), session.getUsage());
+          log(cleared
+            ? ui.success('✓') + ` Cleared ${cleared} finished background ${cleared === 1 ? 'process' : 'processes'}.`
+            : '  ' + ui.muted('No finished background processes to clear.'));
+          continue;
+        }
+        if (sub === 'logs' || sub === 'log') {
+          if (!arg) {
+            log('  ' + ui.muted('Use /bg logs <jobId|pid> (run /bg to see job IDs).'));
+            continue;
+          }
+          try {
+            const info = session.getBackgroundJobLogs(arg, { tailLines: 40 });
+            const elapsed = formatElapsedClock((info.endedAt || Date.now()) - info.startedAt);
+            log(`  ${ui.accent(info.id)}  ${ui.muted(`pid ${info.pid ?? '?'} · ${info.status} · [${elapsed}]`)}`);
+            log(display(redact(info.output)));
+          } catch (err) {
+            log(ui.error('Error') + '  ' + display(err.message));
+          }
+          continue;
+        }
+        if (sub === 'stop' || sub === 'kill') {
+          if (!arg) {
+            log('  ' + ui.muted('Use /bg stop <jobId|pid> (run /bg to see job IDs).'));
+            continue;
+          }
+          try {
+            const stopped = session.stopBackgroundJob(arg);
+            log(ui.success('✓') + ` Stopped ${stopped.id} (pid ${stopped.pid ?? '?'}).`);
+          } catch (err) {
+            log(ui.error('Error') + '  ' + display(err.message));
+          }
+          continue;
+        }
+        log(ui.error('Error') + '  Use /bg [list|logs <id>|stop <id>|clear].');
+        continue;
+      }
       const effortCmd = line.match(/^\/effort(?:\s+(\S+))?$/i);
       if (effortCmd) {
         const arg = effortCmd[1]?.toLowerCase();
@@ -2072,12 +2167,17 @@ async function main() {
       await pollingPromise;
     }
     session.bgCompactor.cancel();
+    const stillRunningBg = session.getBackgroundJobs?.({ includeFinished: false }) ?? [];
+    session.detachBackgroundJobs?.();
     reviewer?.cancel();
     await reviewer?.waitForIdle();
     await audit.close({ exitReason });
     live.close();
     rl?.close();
     footer?.close();
+    if (stillRunningBg.length && process.stderr.isTTY) {
+      console.error('  ' + ui.muted(`${stillRunningBg.length} background ${stillRunningBg.length === 1 ? 'process remains' : 'processes remain'} running (detached).`));
+    }
   }
 }
 

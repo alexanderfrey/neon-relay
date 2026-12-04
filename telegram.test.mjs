@@ -1497,3 +1497,49 @@ test('relay supports /undo to revert the last turn file changes', async () => {
   await relay.handleUpdate({ update_id: 311, message: { chat: { id: 42 }, from: { id: 42 }, text: '/undo' } });
   assert.match(api.sent.at(-1).text, /Nothing to undo/i);
 });
+
+test('relay supports /bg to list, inspect logs, stop, and clear background processes', async () => {
+  const api = createFakeTelegramApi();
+  let jobs = [
+    { id: 'bg-1', pid: 555, command: 'python train.py', startedAt: Date.now() - 120_000, endedAt: null, status: 'running' },
+  ];
+  const session = {
+    model: 'gemini-4-neon',
+    workspace: '/tmp/ws',
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => ({ tokens: 0, estimated: false }),
+    getBackgroundJobs: () => jobs,
+    getBackgroundJobLogs: id => ({ id, pid: 555, status: 'running', output: 'epoch 1 loss=0.42' }),
+    stopBackgroundJob: id => {
+      jobs[0] = { ...jobs[0], status: 'stopped', endedAt: Date.now() };
+      return jobs[0];
+    },
+    clearFinishedBackgroundJobs: () => {
+      const before = jobs.length;
+      jobs = jobs.filter(j => j.status === 'running');
+      return before - jobs.length;
+    },
+  };
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({ update_id: 320, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg' } });
+  assert.match(api.sent.at(-1).text, /bg-1.*python train\.py/);
+
+  await relay.handleUpdate({ update_id: 321, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg logs bg-1' } });
+  assert.match(api.sent.at(-1).text, /epoch 1 loss=0\.42/);
+
+  await relay.handleUpdate({ update_id: 322, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg stop bg-1' } });
+  assert.match(api.sent.at(-1).text, /Stopped bg-1/);
+
+  await relay.handleUpdate({ update_id: 323, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg clear' } });
+  assert.match(api.sent.at(-1).text, /Cleared 1 finished/);
+});

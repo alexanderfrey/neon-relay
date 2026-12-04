@@ -1191,3 +1191,78 @@ test('buildTrajectories signals, contextMode=exact, buildEditSteps, buildPrefere
   assert.equal(resumed.reviewerThreadId, 'thr_resume_99');
   assert.match(JSON.stringify(resumed.context.contents), /Recent file diffs/);
 });
+
+test('createAgentSession manages background shell jobs (start, list, logs, stop) and auto-detects detached background processes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-bg-jobs-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const sse = parts => {
+    const body = `data: ${JSON.stringify({ candidates: [{ content: { parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 10 } })}\n\n`;
+    return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+
+  let call = 0;
+  const seenToolResponses = [];
+  let stateChanges = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    onStateChange: () => { stateChanges++; },
+    fetchImpl: async (_url, init) => {
+      call++;
+      const body = JSON.parse(init.body);
+      const last = body.contents?.at(-1);
+      if (last?.role === 'user' && last.parts?.some(p => p.functionResponse)) {
+        seenToolResponses.push(...last.parts.map(p => p.functionResponse).filter(Boolean));
+      }
+      if (call === 1) {
+        return sse([
+          { functionCall: { id: 'b1', name: 'shell', args: { command: 'echo "bg-hello"; sleep 30', background: true } } },
+        ]);
+      }
+      if (call === 2) {
+        // Give the background job a moment to flush stdout
+        await new Promise(r => setTimeout(r, 80));
+        return sse([
+          { functionCall: { id: 'b2', name: 'background_job', args: { action: 'list' } } },
+          { functionCall: { id: 'b3', name: 'background_job', args: { action: 'logs', jobId: 'bg-1' } } },
+        ]);
+      }
+      if (call === 3) {
+        return sse([
+          { functionCall: { id: 'b4', name: 'background_job', args: { action: 'stop', jobId: 'bg-1' } } },
+          // Also launch a classic detached `nohup ... &` command without background:true to test auto-detection!
+          { functionCall: { id: 'b5', name: 'shell', args: { command: 'nohup sleep 30 >/dev/null 2>&1 &' } } },
+        ]);
+      }
+      return sse([{ text: 'Managed and tracked background jobs.' }]);
+    },
+  });
+  t.after(() => {
+    for (const j of session.getBackgroundJobs({ includeFinished: false })) {
+      try { session.stopBackgroundJob(j.id); } catch {}
+    }
+    session.detachBackgroundJobs();
+  });
+
+  const res = await session.turn([{ text: 'Run background jobs' }]);
+  assert.equal(res.replyText, 'Managed and tracked background jobs.');
+  assert.ok(stateChanges > 0);
+
+  const startResp = seenToolResponses.find(r => r.id === 'b1')?.response;
+  assert.equal(startResp.jobId, 'bg-1');
+  assert.equal(startResp.status, 'running');
+
+  const listResp = seenToolResponses.find(r => r.id === 'b2')?.response;
+  assert.equal(listResp.running, 1);
+
+  const logsResp = seenToolResponses.find(r => r.id === 'b3')?.response;
+  assert.match(logsResp.output, /bg-hello/);
+
+  const stopResp = seenToolResponses.find(r => r.id === 'b4')?.response;
+  assert.equal(stopResp.status, 'stopped');
+
+  // Verify the detached `nohup sleep 30 &` was automatically detected and tracked!
+  const allJobs = session.getBackgroundJobs();
+  assert.ok(allJobs.some(j => j.status === 'running' && j.command.includes('nohup sleep 30')));
+});

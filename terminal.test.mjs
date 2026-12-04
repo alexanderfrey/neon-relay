@@ -851,3 +851,144 @@ test('createActivityPanel renders edit_file and write_file steps in live box and
   assert.match(collapsedEntries[0].content, /\[write\]  src\/util\.mjs \(added · 12 lines/);
   assert.match(collapsedEntries[0].content, /\[edit\]  src\/app\.mjs \(\+3\/-1/);
 });
+
+test('structured terminal replies indent and wrap prose/lists cleanly, and render turn dividers and thought summaries', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const { formatThoughtSummary, formatTurnDivider, renderMarkdown } = await import('./terminal.mjs');
+  const plain = terminal(new PassThrough());
+
+  // Turn divider scales cleanly to width
+  const divider = stripVTControlCharacters(formatTurnDivider(new PassThrough(), { width: 62 }));
+  assert.equal(divider, '─'.repeat(60));
+
+  // Thought summary formats duration & tokens
+  assert.equal(stripVTControlCharacters(formatThoughtSummary({ durationMs: 17000, thoughtTokens: 729, style: plain })), '▸ Thought for 17s, 729 tokens');
+  assert.equal(stripVTControlCharacters(formatThoughtSummary({ durationMs: 3200, thoughtTokens: null, style: plain })), '▸ Thought for 3.2s');
+  assert.equal(stripVTControlCharacters(formatThoughtSummary({ durationMs: 75000, thoughtTokens: 1420, style: plain })), '▸ Thought for 1m 15s, 1,420 tokens');
+
+  // Zero-step activity panel emits thought summary when thinkingMs/thoughtTokens are supplied
+  let committed = null;
+  const panel = createActivityPanel({
+    live: { canLiveRender: true, setLiveBlock() {}, commitLiveBlock(lines) { committed = lines.map(stripVTControlCharacters); }, clearLiveBlock() {} },
+    output: { columns: 80 },
+    style: plain,
+    animate: true,
+  });
+  panel.setPhase('Thinking');
+  const collapsed = panel.collapse({ status: 'ok', thinkingMs: 17000, thoughtTokens: 729 });
+  assert.equal(collapsed.lines.length, 1);
+  assert.deepEqual(committed, ['▸ Thought for 17s, 729 tokens']);
+
+  // Indented + wrapped markdown keeps prose, hanging lists, headings, and code aligned at column 2
+  const sample = [
+    'No — we do not strictly need s10 right now because coexist_chain already validates the stack cleanly.',
+    '## Why skipping makes sense',
+    '',
+    '1. First long numbered item that definitely wraps across multiple lines in a narrow sixty column terminal window.',
+    '- Bullet item that also wraps across multiple lines so we verify hanging alignment.',
+    '',
+    '```js',
+    'const ok = true;',
+    '```',
+  ].join('\n') + '\n';
+
+  const rendered = stripVTControlCharacters(renderMarkdown(sample, {
+    width: 60,
+    colorLevel: 3,
+    indent: '  ',
+    wrap: true,
+  }));
+  const lines = rendered.split('\n');
+
+  // Every non-empty line is indented by at least 2 spaces (column 2 answer margin)
+  for (const l of lines) {
+    if (l.length > 0) assert.ok(l.startsWith('  '), `Expected 2-space indent on: ${JSON.stringify(l)}`);
+  }
+  // Heading received automatic blank line separation from preceding paragraph
+  const headingIdx = lines.findIndex(l => l.includes('Why skipping makes sense'));
+  assert.ok(headingIdx > 0 && lines[headingIdx - 1] === '');
+  // Numbered list wrapped continuation uses hanging indent ('     ')
+  const numIdx = lines.findIndex(l => l.startsWith('  1. '));
+  assert.ok(numIdx >= 0 && lines[numIdx + 1].startsWith('     '));
+  // Bullet list wrapped continuation uses hanging indent ('    ')
+  const bulletIdx = lines.findIndex(l => l.startsWith('  • '));
+  assert.ok(bulletIdx >= 0 && lines[bulletIdx + 1].startsWith('    '));
+  // Code block border indented at column 2
+  assert.ok(lines.some(l => l.startsWith('  ╭─ js ')));
+  assert.ok(lines.some(l => l.startsWith('  │ const ok = true;')));
+
+  // NO_COLOR mode with explicit indent/wrap still structures text cleanly without ANSI codes
+  const noColor = renderMarkdown('Hello world\n1. Item one\n', { width: 60, color: false, indent: '  ', wrap: true });
+  assert.doesNotMatch(noColor, /\x1b\[/);
+  assert.ok(noColor.includes('  Hello world\n  1. Item one\n'));
+});
+
+test('createStatusBar displays live background process rows below a divider and createActivityPanel renders live plan checklists', async t => {
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const { stripVTControlCharacters } = await import('node:util');
+  const { formatBackgroundJobLine, formatElapsedClock } = await import('./terminal.mjs');
+  const plain = terminal(new PassThrough());
+
+  assert.equal(formatElapsedClock(35981000), '09:59:41');
+  const now = Date.now();
+  const formatted = stripVTControlCharacters(formatBackgroundJobLine({
+    id: 'bg-1',
+    command: 'export HNET=/home/alex/hnet && python train.py --seed 9',
+    startedAt: now - 35981000,
+    status: 'running',
+  }, { width: 70, style: plain, now }));
+  assert.ok(formatted.startsWith('  ● [09:59:41] export HNET='));
+  assert.ok(formatted.endsWith('running'));
+  assert.equal(formatted.length, 70);
+
+  // Status bar expands reservedRows dynamically when backgroundJobs are supplied and shrinks back when cleared
+  let written = '';
+  const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 90 });
+  tty.on('data', chunk => { written += chunk.toString('utf8'); });
+  const bar = createStatusBar(tty, { tokens: 1000, estimated: false }, { model: 'gemini-4-neon', handleSigint: false });
+  assert.equal(bar.reservedRows, 1);
+
+  written = '';
+  bar.update({ tokens: 1000, estimated: false }, 'Ready', {
+    backgroundJobs: [
+      { id: 'bg-1', pid: 101, command: 'python train_v7.py', startedAt: now - 125000, status: 'running' },
+      { id: 'bg-2', pid: 102, command: 'python eval_v6.py', startedAt: now - 60000, status: 'running' },
+    ],
+  });
+  // 1 divider + 2 jobs + 1 status bar = 4 reserved rows, scroll region 1..20
+  assert.equal(bar.reservedRows, 4);
+  assert.ok(written.includes('\x1b[1;20r'));
+  const cleanOut = stripVTControlCharacters(written);
+  assert.ok(cleanOut.includes('● [00:02:05] python train_v7.py'));
+  assert.ok(cleanOut.includes('● [00:01:00] python eval_v6.py'));
+
+  // Clearing background jobs restores 1 reserved row
+  written = '';
+  bar.update({ tokens: 1000, estimated: false }, 'Ready', { backgroundJobs: [] });
+  assert.equal(bar.reservedRows, 1);
+  assert.ok(written.includes('\x1b[1;23r'));
+  bar.close();
+
+  // Activity panel renders live update_plan checklist with ⎿ tree connector
+  const snapshots = [];
+  const panel = createActivityPanel({
+    live: { canLiveRender: true, setLiveBlock(lines) { snapshots.push(lines.map(stripVTControlCharacters)); }, commitLiveBlock() {}, clearLiveBlock() {} },
+    output: { columns: 80 },
+    style: plain,
+    animate: true,
+    plan: [
+      { step: 'Inspect real-book data', status: 'done' },
+      { step: 'Build V8 continuous encoder', status: 'in_progress' },
+      { step: 'Launch V8 training', status: 'pending' },
+    ],
+  });
+  panel.setPhase('Thinking');
+  const latest = snapshots.at(-1);
+  assert.ok(latest.some(l => l.includes('⎿  ✓ Inspect real-book data')));
+  assert.ok(latest.some(l => l.includes('● Build V8 continuous encoder')));
+  assert.ok(latest.some(l => l.includes('○ Launch V8 training')));
+  panel.collapse({ status: 'ok' });
+});

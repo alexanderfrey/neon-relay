@@ -83,15 +83,29 @@ export const declarations = [
   },
   {
     name: 'shell',
-    description: 'Run a POSIX shell command to test, build, inspect git, or perform workspace operations. The user reviews it first unless auto-approve is enabled.',
+    description: 'Run a POSIX shell command to test, build, inspect git, or perform workspace operations. Pass background: true for long-running jobs (training runs, dev servers, evaluations) so they run without blocking and appear in the live background process monitor. The user reviews it first unless auto-approve is enabled.',
     parameters: {
       type: 'OBJECT',
       properties: {
         command: { type: 'STRING', description: 'POSIX shell command to execute.' },
         cwd: { type: 'STRING', description: 'Optional relative working directory inside the workspace (defaults to workspace root).' },
-        timeoutSeconds: { type: 'INTEGER', description: 'Optional timeout in seconds (1-600, default 60). Increase for long builds or test suites.' },
+        timeoutSeconds: { type: 'INTEGER', description: 'Optional timeout in seconds for foreground commands (1-600, default 60). Increase for long builds or test suites.' },
+        background: { type: 'BOOLEAN', description: 'Optional. Set true to run detached in the background and return immediately with a jobId and PID (default false).' },
       },
       required: ['command'],
+    },
+  },
+  {
+    name: 'background_job',
+    description: 'Inspect or control background processes started during this session. Actions: "list" (all background jobs and their status/elapsed time), "logs" (recent stdout/stderr tail for a jobId), or "stop" (terminate a running jobId).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', description: 'One of: list, logs, stop.' },
+        jobId: { type: 'STRING', description: 'Job ID (e.g. "bg-1") or PID, required for logs and stop.' },
+        tailLines: { type: 'INTEGER', description: 'Optional number of recent output lines for action="logs" (1-200, default 50).' },
+      },
+      required: ['action'],
     },
   },
   {
@@ -953,6 +967,7 @@ export function executeShellCommand(command, workspace, signal, { timeoutSeconds
           : undefined;
 
       resolveResult({
+        pid: child.pid ?? null,
         durationMs: Math.round(performance.now() - execStart),
         modelResult: {
           exitCode,
@@ -1002,6 +1017,297 @@ export function executeShellCommand(command, workspace, signal, { timeoutSeconds
     });
     child.on('close', (code, sig) => finalize(code, sig));
   });
+}
+
+export function createBackgroundProcessManager({ onChange = null, maxOutputBytes = 65536 } = {}) {
+  let nextId = 0;
+  const jobs = new Map();
+  let pollTimer = null;
+
+  function isPidAlive(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === 'EPERM';
+    }
+  }
+
+  function ensurePollTimer() {
+    if (pollTimer) return;
+    const hasExternalRunning = [...jobs.values()].some(j => !j.managed && j.status === 'running');
+    if (!hasExternalRunning) return;
+    pollTimer = setInterval(() => {
+      let changed = false;
+      let anyExternal = false;
+      for (const job of jobs.values()) {
+        if (job.managed || job.status !== 'running') continue;
+        if (isPidAlive(job.pid)) {
+          anyExternal = true;
+        } else {
+          job.status = 'exited';
+          job.endedAt = Date.now();
+          changed = true;
+        }
+      }
+      if (!anyExternal && pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (changed) onChange?.();
+    }, 2000);
+    pollTimer.unref?.();
+  }
+
+  function appendOutput(job, chunk) {
+    const clean = stripVTControlCharacters(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || ''));
+    if (!clean) return;
+    job.output += clean;
+    if (job.output.length > maxOutputBytes) {
+      job.output = job.output.slice(-maxOutputBytes);
+      job.outputTruncated = true;
+    }
+  }
+
+  function snapshotJob(job) {
+    return {
+      id: job.id,
+      pid: job.pid,
+      command: job.command,
+      cwd: job.cwd,
+      startedAt: job.startedAt,
+      endedAt: job.endedAt,
+      status: job.status,
+      exitCode: job.exitCode,
+      signal: job.signal,
+      managed: job.managed,
+    };
+  }
+
+  function findJob(jobRef) {
+    const key = String(jobRef ?? '').trim();
+    if (!key) return null;
+    if (jobs.has(key)) return jobs.get(key);
+    const asNum = Number(key);
+    if (Number.isSafeInteger(asNum) && asNum > 0) {
+      for (const j of jobs.values()) {
+        if (j.pid === asNum || j.id === `bg-${asNum}`) return j;
+      }
+    }
+    return null;
+  }
+
+  function start(command, { cwd, secrets = [] } = {}) {
+    const id = `bg-${++nextId}`;
+    const env = buildShellEnv(process.env, secrets);
+    const child = spawn('/bin/sh', ['-c', command], {
+      cwd,
+      detached: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+    });
+    const job = {
+      id,
+      pid: child.pid ?? null,
+      pgid: child.pid ?? null,
+      command: String(command).trim(),
+      cwd,
+      startedAt: Date.now(),
+      endedAt: null,
+      status: 'running',
+      exitCode: null,
+      signal: null,
+      managed: true,
+      output: '',
+      outputTruncated: false,
+      child,
+    };
+    jobs.set(id, job);
+    child.stdout?.on('data', chunk => appendOutput(job, chunk));
+    child.stderr?.on('data', chunk => appendOutput(job, chunk));
+    child.on('error', err => {
+      if (job.status === 'running') {
+        job.status = 'failed';
+        job.endedAt = Date.now();
+        appendOutput(job, `\n${err.message}\n`);
+        onChange?.();
+      }
+    });
+    child.on('close', (code, sig) => {
+      if (job.status === 'running') {
+        job.exitCode = typeof code === 'number' ? code : null;
+        job.signal = sig || null;
+        job.status = code === 0 ? 'exited' : 'failed';
+        job.endedAt = Date.now();
+      }
+      job.child = null;
+      onChange?.();
+    });
+    child.unref();
+    onChange?.();
+    return snapshotJob(job);
+  }
+
+  function trackExternal({ pid, pgid = null, command, cwd, startedAt = Date.now() }) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+    for (const existing of jobs.values()) {
+      if (existing.pid === pid && existing.status === 'running') return snapshotJob(existing);
+    }
+    const id = `bg-${++nextId}`;
+    const job = {
+      id,
+      pid,
+      pgid: pgid || pid,
+      command: String(command || '').trim(),
+      cwd,
+      startedAt,
+      endedAt: null,
+      status: 'running',
+      exitCode: null,
+      signal: null,
+      managed: false,
+      output: '',
+      outputTruncated: false,
+      child: null,
+    };
+    jobs.set(id, job);
+    ensurePollTimer();
+    onChange?.();
+    return snapshotJob(job);
+  }
+
+  async function detectSurvivingPgid(pgid, { command, cwd, startedAt = Date.now() } = {}) {
+    if (!Number.isSafeInteger(pgid) || pgid <= 0) return [];
+    if (!/(?:^|[;&|]\s*)(?:nohup|setsid)\b|(?:^|[^&])&\s*(?:$|echo\b|disown\b|wait\b|;|\n)/.test(String(command || ''))) {
+      return [];
+    }
+    const out = await new Promise(resolveOut => {
+      execFile('ps', ['-o', 'pid=,command=', '-g', String(pgid)], { timeout: 1000, maxBuffer: 64 * 1024 }, (err, stdout) => {
+        if (err || !stdout) resolveOut('');
+        else resolveOut(String(stdout));
+      });
+    });
+    if (!out.trim()) return [];
+    const alivePids = [];
+    for (const rawLine of out.split(/\r?\n/)) {
+      const m = rawLine.trim().match(/^(\d+)\s+([\s\S]+)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const cmdLine = m[2].trim();
+      if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
+      if (/^ps\s+-o/.test(cmdLine)) continue;
+      alivePids.push({ pid, cmdLine });
+    }
+    if (!alivePids.length) return [];
+    // Register the primary surviving process with the clean shell command label.
+    const primary = alivePids[0];
+    const tracked = trackExternal({
+      pid: primary.pid,
+      pgid,
+      command: String(command || primary.cmdLine).trim(),
+      cwd,
+      startedAt,
+    });
+    return tracked ? [tracked] : [];
+  }
+
+  function list({ includeFinished = true } = {}) {
+    const all = [...jobs.values()]
+      .filter(j => includeFinished || j.status === 'running')
+      .map(snapshotJob);
+    all.sort((a, b) => {
+      const aRun = a.status === 'running' ? 1 : 0;
+      const bRun = b.status === 'running' ? 1 : 0;
+      if (aRun !== bRun) return bRun - aRun;
+      return b.startedAt - a.startedAt;
+    });
+    return all;
+  }
+
+  function getLogs(jobRef, { tailLines = 50 } = {}) {
+    const job = findJob(jobRef);
+    if (!job) throw Error(`Background job "${jobRef}" not found.`);
+    const limit = Math.max(1, Math.min(200, Number(tailLines) || 50));
+    const lines = job.output ? job.output.replace(/\n$/, '').split('\n') : [];
+    const tail = lines.slice(-limit).join('\n');
+    return {
+      ...snapshotJob(job),
+      linesReturned: Math.min(lines.length, limit),
+      totalBufferedLines: lines.length,
+      outputTruncated: job.outputTruncated,
+      output: tail || (!job.managed ? '(external background process — output was redirected by the command; inspect its log file directly)' : '(no output captured yet)'),
+    };
+  }
+
+  function stop(jobRef) {
+    const job = findJob(jobRef);
+    if (!job) throw Error(`Background job "${jobRef}" not found.`);
+    if (job.status !== 'running') {
+      return { ...snapshotJob(job), alreadyStopped: true };
+    }
+    const targetPgid = job.pgid || job.pid;
+    let signalled = false;
+    try {
+      if (targetPgid) { process.kill(-targetPgid, 'SIGTERM'); signalled = true; }
+    } catch {
+      try {
+        if (job.pid) { process.kill(job.pid, 'SIGTERM'); signalled = true; }
+      } catch {}
+    }
+    job.status = 'stopped';
+    job.endedAt = Date.now();
+    if (signalled && job.pid) {
+      const killTimer = setTimeout(() => {
+        if (isPidAlive(job.pid)) {
+          try { process.kill(-(targetPgid || job.pid), 'SIGKILL'); } catch {
+            try { process.kill(job.pid, 'SIGKILL'); } catch {}
+          }
+        }
+      }, 3000);
+      killTimer.unref?.();
+    }
+    onChange?.();
+    return { ...snapshotJob(job), signalled };
+  }
+
+  function clearFinished() {
+    let removed = 0;
+    for (const [id, job] of jobs.entries()) {
+      if (job.status !== 'running') {
+        jobs.delete(id);
+        removed++;
+      }
+    }
+    if (removed) onChange?.();
+    return removed;
+  }
+
+  function detachAll() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    for (const job of jobs.values()) {
+      if (job.child) {
+        try { job.child.stdout?.destroy(); } catch {}
+        try { job.child.stderr?.destroy(); } catch {}
+        try { job.child.unref(); } catch {}
+        job.child = null;
+      }
+    }
+  }
+
+  return {
+    start,
+    trackExternal,
+    detectSurvivingPgid,
+    list,
+    getLogs,
+    stop,
+    clearFinished,
+    detachAll,
+  };
 }
 
 export async function runPostEditDiagnostics(absPath, relPath, afterText, { workspace, commandTemplate = '', signal } = {}) {
@@ -1334,6 +1640,7 @@ export function createAgentSession({
   const readFileStates = new Map(); // relPath -> { mtimeMs, sha256, bytes }
   const turnCheckpoints = []; // stack of up to 10 turn restore points for /undo
   const pendingSteers = [];
+  const bgManager = createBackgroundProcessManager({ onChange: () => onStateChange?.() });
   let currentPlan = Array.isArray(initialPlan)
     ? initialPlan.map(item => ({ step: String(item.step || '').trim(), status: String(item.status || 'pending') })).filter(i => i.step)
     : [];
@@ -1695,8 +2002,45 @@ export function createAgentSession({
         }
       }
 
+      if (args?.background === true) {
+        const bgJob = bgManager.start(command, { cwd: execCwd, secrets: shellSecrets });
+        const payload = {
+          jobId: bgJob.id,
+          pid: bgJob.pid,
+          status: bgJob.status,
+          background: true,
+          cwd: relCwd,
+          command,
+        };
+        audit?.record('tool.result', {
+          tool: 'shell',
+          callId,
+          command,
+          cwd: execCwd,
+          background: true,
+          jobId: bgJob.id,
+          pid: bgJob.pid,
+          status: 'ok',
+          durationMs: 0,
+          result: payload,
+        }, callMeta);
+        hooks?.onToolEvent?.({
+          phase: 'done',
+          tool: 'shell',
+          command,
+          background: true,
+          jobId: bgJob.id,
+          pid: bgJob.pid,
+          exitCode: 0,
+          durationMs: 0,
+          ...eventMeta,
+        });
+        return payload;
+      }
+
       const trackFileChanges = Boolean(shouldTrackFileChanges?.());
-      const { modelResult, auditDetail, durationMs, fileChanges } = await executeAuditedShellCommand(command, workspace, signal, {
+      const shellStartedAt = Date.now();
+      const { pid: shellPid, modelResult, auditDetail, durationMs, fileChanges } = await executeAuditedShellCommand(command, workspace, signal, {
         audit,
         timeoutSeconds,
         cwd: execCwd,
@@ -1707,6 +2051,12 @@ export function createAgentSession({
           hooks?.onToolEvent?.({ phase: 'output', tool: 'shell', command, line, ...eventMeta });
         },
       });
+      if (!signal?.aborted && !auditDetail.timedOut && shellPid) {
+        const trackedBg = await bgManager.detectSurvivingPgid(shellPid, { command, cwd: execCwd, startedAt: shellStartedAt }).catch(() => []);
+        if (trackedBg.length) {
+          modelResult.backgroundJobs = trackedBg.map(j => ({ jobId: j.id, pid: j.pid, status: j.status }));
+        }
+      }
       const changedCount = fileChanges?.hasChanges ? fileChanges.summary.total : 0;
       if (fileChanges?.hasChanges && Array.isArray(fileChanges.files)) {
         // Invalidate readFileStates for any file changed by shell so stale-file guard notices external mutations.
@@ -2208,6 +2558,42 @@ export function createAgentSession({
       hooks?.onToolEvent?.({ phase: 'done', tool: name, path: result.path, query: args?.query || '', filesOnly: Boolean(result.filesOnly), totalMatches: result.totalMatches, filesScanned: result.filesScanned, truncated: result.truncated, durationMs, ...eventMeta });
       return payload;
     }
+    if (name === 'background_job') {
+      const action = String(args?.action ?? '').trim().toLowerCase();
+      let payload;
+      if (action === 'list') {
+        const jobs = bgManager.list({ includeFinished: true }).map(j => ({
+          jobId: j.id,
+          pid: j.pid,
+          status: j.status,
+          elapsedSeconds: Math.max(0, Math.round(((j.endedAt || Date.now()) - j.startedAt) / 1000)),
+          ...(j.exitCode !== null ? { exitCode: j.exitCode } : {}),
+          command: j.command,
+        }));
+        payload = { jobs, running: jobs.filter(j => j.status === 'running').length, total: jobs.length };
+      } else if (action === 'logs') {
+        if (!args?.jobId) throw Error('Expected jobId for background_job action="logs".');
+        const info = bgManager.getLogs(args.jobId, { tailLines: args?.tailLines ?? 50 });
+        payload = {
+          jobId: info.id,
+          pid: info.pid,
+          status: info.status,
+          exitCode: info.exitCode,
+          linesReturned: info.linesReturned,
+          output: redact(info.output),
+        };
+      } else if (action === 'stop') {
+        if (!args?.jobId) throw Error('Expected jobId for background_job action="stop".');
+        const stopped = bgManager.stop(args.jobId);
+        payload = { jobId: stopped.id, pid: stopped.pid, status: stopped.status, signalled: Boolean(stopped.signalled), ...(stopped.alreadyStopped ? { alreadyStopped: true } : {}) };
+      } else {
+        throw Error('Invalid background_job action. Use "list", "logs", or "stop".');
+      }
+      const durationMs = Math.round(performance.now() - toolStart);
+      audit?.record('tool.result', { tool: name, callId, status: 'ok', durationMs, action, result: payload }, callMeta);
+      hooks?.onToolEvent?.({ phase: 'done', tool: name, action, jobId: args?.jobId || null, durationMs, ...eventMeta });
+      return payload;
+    }
     if (name === 'update_plan') {
       const rawSteps = args?.steps;
       if (!Array.isArray(rawSteps) || rawSteps.length === 0 || rawSteps.length > 20) {
@@ -2483,7 +2869,15 @@ export function createAgentSession({
               if (!showedReply) {
                 showedReply = true;
                 repliedAny = true;
-                hooks?.onStreamStart?.({ turnId, round: rounds, context: liveContext });
+                hooks?.onStreamStart?.({
+                  turnId,
+                  round: rounds,
+                  context: liveContext,
+                  thinkingMs: Math.round(performance.now() - roundStart),
+                  thoughtTokens: Number.isSafeInteger(usage.thoughtsTokenCount) && usage.thoughtsTokenCount > 0
+                    ? usage.thoughtsTokenCount
+                    : null,
+                });
               }
               hooks?.onStreamText?.(safe, { turnId, round: rounds, context: liveContext });
             });
@@ -2858,6 +3252,11 @@ export function createAgentSession({
         : [];
       return currentPlan.map(item => ({ ...item }));
     },
+    getBackgroundJobs: (opts = {}) => bgManager.list(opts),
+    getBackgroundJobLogs: (jobRef, opts = {}) => bgManager.getLogs(jobRef, opts),
+    stopBackgroundJob: jobRef => bgManager.stop(jobRef),
+    clearFinishedBackgroundJobs: () => bgManager.clearFinished(),
+    detachBackgroundJobs: () => bgManager.detachAll(),
     canUndo: () => turnCheckpoints.length > 0,
     async undoLastTurn() {
       const cp = turnCheckpoints.pop();
