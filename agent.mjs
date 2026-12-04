@@ -1019,10 +1019,28 @@ export function executeShellCommand(command, workspace, signal, { timeoutSeconds
   });
 }
 
-export function createBackgroundProcessManager({ onChange = null, maxOutputBytes = 65536 } = {}) {
+export function createBackgroundProcessManager({ onChange = null, onExit = null, maxOutputBytes = 65536 } = {}) {
   let nextId = 0;
   const jobs = new Map();
   let pollTimer = null;
+
+  function emitExit(job) {
+    if (job.exitEmitted) return;
+    job.exitEmitted = true;
+    const tailLines = job.output ? job.output.replace(/\n$/, '').split('\n').slice(-40).join('\n') : '';
+    onExit?.({
+      jobId: job.id,
+      pid: job.pid,
+      command: job.command,
+      cwd: job.cwd,
+      status: job.status,
+      exitCode: job.exitCode,
+      signal: job.signal,
+      durationMs: Math.max(0, (job.endedAt || Date.now()) - job.startedAt),
+      managed: job.managed,
+      outputTail: tailLines ? tailLines.slice(-4000) : null,
+    });
+  }
 
   function isPidAlive(pid) {
     if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -1048,6 +1066,7 @@ export function createBackgroundProcessManager({ onChange = null, maxOutputBytes
         } else {
           job.status = 'exited';
           job.endedAt = Date.now();
+          emitExit(job);
           changed = true;
         }
       }
@@ -1131,6 +1150,7 @@ export function createBackgroundProcessManager({ onChange = null, maxOutputBytes
         job.status = 'failed';
         job.endedAt = Date.now();
         appendOutput(job, `\n${err.message}\n`);
+        emitExit(job);
         onChange?.();
       }
     });
@@ -1140,6 +1160,7 @@ export function createBackgroundProcessManager({ onChange = null, maxOutputBytes
         job.signal = sig || null;
         job.status = code === 0 ? 'exited' : 'failed';
         job.endedAt = Date.now();
+        emitExit(job);
       }
       job.child = null;
       onChange?.();
@@ -1257,6 +1278,7 @@ export function createBackgroundProcessManager({ onChange = null, maxOutputBytes
     }
     job.status = 'stopped';
     job.endedAt = Date.now();
+    emitExit(job);
     if (signalled && job.pid) {
       const killTimer = setTimeout(() => {
         if (isPidAlive(job.pid)) {
@@ -1640,7 +1662,12 @@ export function createAgentSession({
   const readFileStates = new Map(); // relPath -> { mtimeMs, sha256, bytes }
   const turnCheckpoints = []; // stack of up to 10 turn restore points for /undo
   const pendingSteers = [];
-  const bgManager = createBackgroundProcessManager({ onChange: () => onStateChange?.() });
+  const bgManager = createBackgroundProcessManager({
+    onChange: () => onStateChange?.(),
+    onExit: info => {
+      audit?.record('background.exit', info);
+    },
+  });
   let currentPlan = Array.isArray(initialPlan)
     ? initialPlan.map(item => ({ step: String(item.step || '').trim(), status: String(item.status || 'pending') })).filter(i => i.step)
     : [];
@@ -2099,6 +2126,9 @@ export function createAgentSession({
         status: modelResult.exitCode === 0 ? 'ok' : 'error',
         durationMs,
         ...(changedCount ? { filesChanged: changedCount } : {}),
+        ...(Array.isArray(modelResult.backgroundJobs) && modelResult.backgroundJobs.length ? { backgroundJobs: modelResult.backgroundJobs } : {}),
+        ...(modelResult.stdout !== auditDetail.stdout ? { modelStdout: modelResult.stdout } : {}),
+        ...(modelResult.stderr !== auditDetail.stderr ? { modelStderr: modelResult.stderr } : {}),
         ...auditDetail,
       }, callMeta);
       recordShellFileChanges(audit, { callId, command, workspace: execCwd, fileChanges, callMeta });
@@ -2632,12 +2662,22 @@ export function createAgentSession({
       }
       hooks?.onToolEvent?.({ phase: 'start', tool: name, question, path: focusPath, ...eventMeta });
       const subInstruction = 'You are a focused read-only codebase researcher. Use list_directory, find_files, search_files, and read_file (including outline: true and filesOnly: true) to answer the question accurately and concisely. Cite exact file paths and 1-based line numbers. Do not invent facts.';
+      const subEvents = [];
+      const subAudit = audit?.enabled && !audit.paused
+        ? {
+            enabled: true,
+            paused: false,
+            record(type, data = {}, meta = {}) {
+              subEvents.push({ type, data, ...meta });
+            },
+          }
+        : null;
       const subSession = createAgentSession({
         workspace,
         key,
         secrets: shellSecrets,
         redact,
-        audit: null,
+        audit: subAudit,
         initialEffort: 'low',
         initialAutoApprove: true,
         systemInstruction: subInstruction,
@@ -2677,6 +2717,38 @@ export function createAgentSession({
         toolCalls: subRes.toolCalls,
         model: resolvedCompactModel,
       };
+      if (subAudit && subEvents.length) {
+        const subMessages = [{ role: 'system', content: subInstruction }, { role: 'user', content: promptText }];
+        for (const ev of subEvents) {
+          if (ev.type === 'model.response') {
+            subMessages.push({
+              role: 'assistant',
+              content: typeof ev.data?.text === 'string' ? ev.data.text : '',
+              ...(ev.data?.thoughts ? { reasoning: ev.data.thoughts } : {}),
+              ...(Array.isArray(ev.data?.toolCalls) && ev.data.toolCalls.length ? { tool_calls: ev.data.toolCalls } : {}),
+            });
+          } else if (ev.type === 'tool.result') {
+            subMessages.push({
+              role: 'tool',
+              tool_call_id: ev.data?.callId || null,
+              name: ev.data?.tool || 'unknown',
+              content: JSON.stringify(ev.data?.result ?? { error: ev.data?.error || 'Tool failed.' }),
+            });
+          }
+        }
+        audit?.record('subagent.trace', {
+          parentCallId: callId,
+          tool: name,
+          model: resolvedCompactModel,
+          question,
+          path: focusPath,
+          rounds: subRes.rounds,
+          toolCalls: subRes.toolCalls,
+          durationMs,
+          usage: subUsage,
+          messages: subMessages,
+        }, callMeta);
+      }
       audit?.record('tool.result', { tool: name, callId, status: 'ok', durationMs, question, path: focusPath, result: payload }, callMeta);
       hooks?.onToolEvent?.({ phase: 'done', tool: name, question, rounds: subRes.rounds, toolCalls: subRes.toolCalls, durationMs, ...eventMeta });
       return payload;
@@ -2733,6 +2805,18 @@ export function createAgentSession({
   async function turn(parts, signal, turnMeta = {}, hooks = {}) {
     const turnId = ++turnCounter;
     const turnStart = performance.now();
+    const usageBeforeTurn = usageTracker.snapshot();
+    const computeTurnUsageDelta = () => {
+      const after = usageTracker.snapshot();
+      return {
+        calls: Math.max(0, (after.calls || 0) - (usageBeforeTurn.calls || 0)),
+        inputTokens: Math.max(0, (after.inputTokens || 0) - (usageBeforeTurn.inputTokens || 0)),
+        outputTokens: Math.max(0, (after.outputTokens || 0) - (usageBeforeTurn.outputTokens || 0)),
+        thoughtTokens: Math.max(0, (after.thoughtTokens || 0) - (usageBeforeTurn.thoughtTokens || 0)),
+        cachedTokens: Math.max(0, (after.cachedTokens || 0) - (usageBeforeTurn.cachedTokens || 0)),
+        costUsd: Number(Math.max(0, (after.costUsd || 0) - (usageBeforeTurn.costUsd || 0)).toFixed(6)),
+      };
+    };
     const baseTurnMeta = { turnId, ...(turnMeta.taskId !== undefined && { taskId: turnMeta.taskId }) };
     audit?.record('turn.start', {
       inputSource: turnMeta.inputSource || 'agent',
@@ -2772,16 +2856,19 @@ export function createAgentSession({
     };
 
     async function finalizeTurnCheckpointAndPatch() {
-      if (!turnCheckpointFiles.size) return;
-      turnCheckpoints.push({
-        turnId,
-        userText: truncateLabel(userText, 80),
-        files: turnCheckpointFiles,
-      });
-      if (turnCheckpoints.length > 10) turnCheckpoints.shift();
+      if (turnCheckpointFiles.size) {
+        turnCheckpoints.push({
+          turnId,
+          userText: truncateLabel(userText, 80),
+          files: turnCheckpointFiles,
+        });
+        if (turnCheckpoints.length > 10) turnCheckpoints.shift();
+      }
 
       if (!audit?.enabled || audit.paused) return;
+      if (!turnCheckpointFiles.size && !turnFileChanges.length) return;
       const patchFiles = [];
+      const coveredPaths = new Set();
       let totalDiffBytes = 0;
       let diffTruncated = false;
       for (const [relPath, before] of turnCheckpointFiles.entries()) {
@@ -2803,6 +2890,7 @@ export function createAgentSession({
         }
         totalDiffBytes += diffInfo.bytes;
         if (diffInfo.truncated) diffTruncated = true;
+        coveredPaths.add(relPath);
         patchFiles.push({
           path: relPath,
           change: beforeText === null ? 'added' : afterText === null ? 'deleted' : 'modified',
@@ -2810,6 +2898,28 @@ export function createAgentSession({
           deletions: diffInfo.deletions,
           diff: diffInfo.diff,
         });
+      }
+      // Also fold in files modified via shell commands during this turn.
+      for (const changeEvent of turnFileChanges) {
+        if (!Array.isArray(changeEvent?.files)) continue;
+        for (const f of changeEvent.files) {
+          if (!f?.path || coveredPaths.has(f.path) || !f.diff || f.redacted) continue;
+          const bytes = Buffer.byteLength(String(f.diff), 'utf8');
+          if (totalDiffBytes + bytes > 131072) {
+            diffTruncated = true;
+            break;
+          }
+          totalDiffBytes += bytes;
+          if (f.diffTruncated) diffTruncated = true;
+          coveredPaths.add(f.path);
+          patchFiles.push({
+            path: f.path,
+            change: f.change || 'modified',
+            additions: f.additions ?? null,
+            deletions: f.deletions ?? null,
+            diff: f.diff,
+          });
+        }
       }
       if (patchFiles.length) {
         audit.record('turn.patch', {
@@ -3018,14 +3128,17 @@ export function createAgentSession({
           onStateChange?.();
           const durationMs = Math.round(performance.now() - turnStart);
           const replyText = finalReply || collectedReplies.join('\n\n') || (reachedRoundCap ? '[Reached sub-agent round limit.]' : '');
+          const filesChangedCount = turnFileChanges.reduce((sum, item) => sum + (Number(item?.summary?.total) || 0), 0);
           audit?.record('turn.end', {
             status: 'completed',
             rounds,
             toolCalls: toolCallsCount,
             shellCommands: shellCommandsCount,
+            filesChanged: filesChangedCount,
             durationMs,
             finalReply: replyText,
             contextTokens: context.tokens,
+            usage: computeTurnUsageDelta(),
           }, baseTurnMeta);
           if (enableBackgroundCompaction && hooks?.shouldStartBackgroundCompact?.() !== false) {
             bgCompactor.start(context, {
@@ -3040,7 +3153,6 @@ export function createAgentSession({
               },
             });
           }
-          const filesChangedCount = turnFileChanges.reduce((sum, item) => sum + (Number(item?.summary?.total) || 0), 0);
           return {
             turnId,
             repliedAny,
@@ -3131,6 +3243,12 @@ export function createAgentSession({
             failureCounts.set(sig, count);
             if (count >= 2) {
               res.loopGuard = `You have already tried this exact ${c.name} call ${count} times with the same failure. Stop repeating it—re-read the relevant file or change strategy.`;
+              audit?.record('tool.loop_guard', {
+                tool: c.name,
+                callId: c.id || null,
+                count,
+                loopGuard: res.loopGuard,
+              }, { ...roundMeta, callIndex: i });
             }
           }
         }
@@ -3223,9 +3341,11 @@ export function createAgentSession({
         rounds,
         toolCalls: toolCallsCount,
         shellCommands: shellCommandsCount,
+        filesChanged: turnFileChanges.reduce((sum, item) => sum + (Number(item?.summary?.total) || 0), 0),
         durationMs: Math.round(performance.now() - turnStart),
         error: error.message,
         preservedProgress: Boolean(lastCompletedToolRoundContext),
+        usage: computeTurnUsageDelta(),
       }, baseTurnMeta);
       throw error;
     }
@@ -3239,6 +3359,7 @@ export function createAgentSession({
     contextLimit,
     workspace,
     settings,
+    tools: activeDeclarations,
     bgCompactor,
     turn,
     runAuxiliaryPrompt,

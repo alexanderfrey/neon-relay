@@ -13,10 +13,15 @@ export const editStepSchemaVersion = 'neon.training.edit-step.v1';
 export const preferencePairSchemaVersion = 'neon.training.preference.v1';
 
 const secretPatterns = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[redacted-private-key]'],
   [/AIza[0-9A-Za-z_-]{35}/g, '[redacted]'],
   [/ghp_[0-9A-Za-z]{36}/g, '[redacted]'],
   [/github_pat_[0-9A-Za-z_]{20,}/g, '[redacted]'],
-  [/sk-(?:proj-)?[0-9A-Za-z_-]{20,}/g, '[redacted]'],
+  [/AKIA[0-9A-Z]{16}/g, '[redacted]'],
+  [/hf_[A-Za-z0-9]{20,}/g, '[redacted]'],
+  [/xox[baprs]-[0-9A-Za-z-]{10,}/g, '[redacted]'],
+  [/(?:sk|rk|pk)_(?:live|test)_[0-9A-Za-z]{16,}/g, '[redacted]'],
+  [/sk-(?:proj-|ant-|or-v1-)?[0-9A-Za-z_-]{20,}/g, '[redacted]'],
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi, '$1[redacted]'],
   [/\b(x-goog-api-key\s*[:=]\s*)[^\s'"]+/gi, '$1[redacted]'],
   [/\b\d{6,14}:[A-Za-z0-9_-]{30,}\b/g, '[redacted]'],
@@ -1361,7 +1366,57 @@ function userPartsToText(parts) {
 const editToolNames = new Set(['edit_file', 'multi_edit', 'write_file', 'delete_file', 'move_file']);
 const verificationCommandPattern = /\b(?:test|check|lint|tsc|typecheck|pytest|cargo\s+(?:test|check|clippy|build)|go\s+(?:test|vet|build)|jest|vitest|mocha|rspec|phpunit|mvn\s+test|gradle\s+test|npm\s+run\s+(?:test|check|lint|build)|pnpm\s+(?:test|check|lint|build)|yarn\s+(?:test|check|lint|build)|node\s+--(?:test|check)|make\s+(?:test|check))\b/i;
 
+function normalizeJsonSchemaNode(schema) {
+  if (!schema || typeof schema !== 'object') return schema;
+  if (Array.isArray(schema)) return schema.map(normalizeJsonSchemaNode);
+  const out = {};
+  for (const [k, v] of Object.entries(schema)) {
+    if (k === 'type' && typeof v === 'string') {
+      out[k] = v.toLowerCase();
+    } else if (k === 'properties' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const props = {};
+      for (const [pk, pv] of Object.entries(v)) {
+        props[pk] = normalizeJsonSchemaNode(pv);
+      }
+      out[k] = props;
+    } else if (k === 'items' && v && typeof v === 'object') {
+      out[k] = normalizeJsonSchemaNode(v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function normalizeToolsForTraining(tools) {
+  if (!Array.isArray(tools)) return [];
+  return tools.map(tool => {
+    if (!tool || typeof tool !== 'object') return tool;
+    if (tool.type === 'function' && tool.function && typeof tool.function === 'object') {
+      return {
+        type: 'function',
+        function: {
+          name: tool.function.name,
+          description: tool.function.description || '',
+          parameters: normalizeJsonSchemaNode(tool.function.parameters || { type: 'object', properties: {} }),
+        },
+      };
+    }
+    return {
+      type: 'function',
+      function: {
+        name: tool.name,
+        description: tool.description || '',
+        parameters: normalizeJsonSchemaNode(tool.parameters || { type: 'object', properties: {} }),
+      },
+    };
+  });
+}
+
 function toTrainingToolResult(data) {
+  if (data.modelResult && typeof data.modelResult === 'object') {
+    return data.modelResult;
+  }
   if (data.tool === 'shell') {
     if (data.status === 'declined') {
       return { error: data.error || 'User declined the command.' };
@@ -1369,13 +1424,23 @@ function toTrainingToolResult(data) {
     if (data.status === 'cancelled') {
       return { error: 'Command cancelled.', exitCode: data.exitCode ?? null, signal: data.signal ?? null };
     }
+    if (data.background === true) {
+      return data.result ?? {
+        jobId: data.jobId ?? null,
+        pid: data.pid ?? null,
+        status: data.status === 'ok' ? 'running' : data.status,
+        background: true,
+        command: data.command ?? '',
+      };
+    }
     return {
       exitCode: data.exitCode ?? null,
       signal: data.signal ?? null,
       ...(data.timedOut ? { timedOut: true } : {}),
       ...(data.error ? { error: data.error } : {}),
-      stdout: data.stdout ?? '',
-      stderr: data.stderr ?? '',
+      stdout: data.modelStdout ?? data.stdout ?? '',
+      stderr: data.modelStderr ?? data.stderr ?? '',
+      ...(Array.isArray(data.backgroundJobs) && data.backgroundJobs.length ? { backgroundJobs: data.backgroundJobs } : {}),
     };
   }
   if (data.status === 'declined') {
@@ -1408,6 +1473,8 @@ function computeTrajectorySignals(segment, tracking) {
   const hadUndo = segment.stats.undos > 0;
   const hadCancel = segment.stats.cancelledTurns > 0;
   const hadDeclinedTool = segment.stats.declinedToolCalls > 0;
+  const hadTruncation = segment.stats.truncatedResponses > 0;
+  const hadLoopGuard = segment.stats.loopGuards > 0;
 
   let tier = 'silver';
   if (segment.stats.completedTurns === 0 || (segment.stats.failedTurns > 0 && segment.stats.completedTurns === 0)) {
@@ -1416,11 +1483,12 @@ function computeTrajectorySignals(segment, tracking) {
     !hadUndo &&
     !hadCancel &&
     !hadDeclinedTool &&
+    !hadTruncation &&
     segment.stats.failedTurns === 0 &&
     (finalReviewVerdict === 'lgtm' || (hasFileChanges && verifiedAfterLastEdit) || (!hasFileChanges && !hadSteer && segment.annotations.some(a => a.label === 'good')))
   ) {
     tier = 'gold';
-  } else if (hadUndo || hadSteer || hadDeclinedTool || finalReviewVerdict === 'issues') {
+  } else if (hadUndo || hadSteer || hadDeclinedTool || hadTruncation || hadLoopGuard || finalReviewVerdict === 'issues') {
     tier = 'mixed';
   }
 
@@ -1436,6 +1504,8 @@ function computeTrajectorySignals(segment, tracking) {
     hadUndo,
     hadCancel,
     hadDeclinedTool,
+    hadTruncation,
+    hadLoopGuard,
     tier,
   };
 }
@@ -1445,10 +1515,12 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
   const trajectories = [];
   let sessionMeta = {
     sessionId: null,
+    provider: null,
     model: null,
     effort: null,
     environment: null,
     baseline: null,
+    resumedFrom: null,
     systemInstruction: null,
     tools: [],
   };
@@ -1457,12 +1529,14 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
   let tracking = null;
   let eventSeq = 0;
   const callIdMap = new Map();
+  const toolMessageByKey = new Map();
 
   function startSegment() {
     const messages = [];
     if (sessionMeta.systemInstruction) {
       messages.push({ role: 'system', content: sessionMeta.systemInstruction });
     }
+    toolMessageByKey.clear();
     tracking = {
       lastEditSeq: -1,
       lastVerificationSeq: -1,
@@ -1478,30 +1552,47 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
       startedAt: null,
       endedAt: null,
       turnIds: [],
+      provider: sessionMeta.provider,
       environment: sessionMeta.environment,
       baseline: sessionMeta.baseline,
+      resumedFrom: sessionMeta.resumedFrom,
       model: sessionMeta.model,
       effort: sessionMeta.effort,
-      tools: sessionMeta.tools,
+      tools: normalizeToolsForTraining(sessionMeta.tools),
       messages,
       fileChanges: [],
       netPatches: [],
       reviews: [],
+      subagentTraces: [],
+      backgroundEvents: [],
       compressions: [],
       prunings: [],
       undos: [],
       plan: [],
       annotations: [],
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        thoughtTokens: 0,
+        cachedTokens: 0,
+        costUsd: 0,
+        modelDurationMs: 0,
+      },
       stats: {
         turns: 0,
         completedTurns: 0,
         failedTurns: 0,
         cancelledTurns: 0,
         modelCalls: 0,
+        modelErrors: 0,
+        retries: 0,
+        truncatedResponses: 0,
+        loopGuards: 0,
         toolCalls: 0,
         shellCalls: 0,
         shellSuccesses: 0,
         shellFailures: 0,
+        backgroundShellCalls: 0,
         declinedShellCalls: 0,
         declinedToolCalls: 0,
         editCalls: 0,
@@ -1519,6 +1610,7 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
 
   function finalizeSegment() {
     if (!segment || segment.stats.turns === 0) return;
+    segment.usage.costUsd = Number(segment.usage.costUsd.toFixed(6));
     segment.signals = computeTrajectorySignals(segment, tracking);
     trajectories.push(segment);
     segment = null;
@@ -1533,10 +1625,12 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
       finalizeSegment();
       sessionMeta = {
         sessionId: event.sessionId || null,
+        provider: data.provider || null,
         model: data.model || null,
         effort: data.effort || null,
         environment: data.environment || null,
         baseline: null,
+        resumedFrom: data.resumedFrom || null,
         systemInstruction: data.systemInstruction || null,
         tools: Array.isArray(data.tools) ? data.tools : [],
       };
@@ -1592,6 +1686,41 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
       continue;
     }
 
+    if (type === 'subagent.trace') {
+      segment.subagentTraces.push({
+        ts: ts || null,
+        turnId: event.turnId ?? null,
+        round: event.round ?? null,
+        parentCallId: data.parentCallId || null,
+        tool: data.tool || 'delegate_explore',
+        model: data.model || null,
+        question: data.question || '',
+        path: data.path || '.',
+        rounds: data.rounds ?? 0,
+        toolCalls: data.toolCalls ?? 0,
+        durationMs: data.durationMs ?? null,
+        usage: data.usage || null,
+        messages: Array.isArray(data.messages) ? data.messages : [],
+      });
+      continue;
+    }
+
+    if (type === 'background.exit') {
+      segment.backgroundEvents.push({
+        ts: ts || null,
+        jobId: data.jobId || null,
+        pid: data.pid ?? null,
+        command: data.command || '',
+        status: data.status || null,
+        exitCode: data.exitCode ?? null,
+        signal: data.signal ?? null,
+        durationMs: data.durationMs ?? null,
+        managed: Boolean(data.managed),
+        outputTail: data.outputTail ?? null,
+      });
+      continue;
+    }
+
     if (type === 'plan.updated') {
       if (Array.isArray(data.steps)) {
         segment.plan = data.steps;
@@ -1640,7 +1769,7 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
           nextMsgs.push({ role: 'system', content: sessionMeta.systemInstruction });
         }
         nextMsgs.push({ role: 'user', content: 'Recall the summary of our earlier conversation.' });
-        nextMsgs.push({ role: 'model', content: data.summary.trim() });
+        nextMsgs.push({ role: 'assistant', content: data.summary.trim() });
         segment.messages = nextMsgs;
       }
       continue;
@@ -1655,6 +1784,7 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
       segment.messages.push({
         role: 'user',
         content: userPartsToText(data.parts),
+        ...(data.inputSource ? { inputSource: data.inputSource } : {}),
       });
       continue;
     }
@@ -1682,8 +1812,30 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
       continue;
     }
 
+    if (type === 'model.retry') {
+      segment.stats.retries++;
+      continue;
+    }
+
+    if (type === 'model.error') {
+      segment.stats.modelErrors++;
+      continue;
+    }
+
     if (type === 'model.response') {
       segment.stats.modelCalls++;
+      if (data.truncated) segment.stats.truncatedResponses++;
+      const u = data.usage && typeof data.usage === 'object' ? data.usage : null;
+      if (u) {
+        segment.usage.inputTokens += Number(u.promptTokenCount ?? u.inputTokens ?? 0) || 0;
+        segment.usage.outputTokens += Number(u.candidatesTokenCount ?? u.outputTokens ?? 0) || 0;
+        segment.usage.thoughtTokens += Number(u.thoughtsTokenCount ?? u.thoughtTokens ?? 0) || 0;
+        segment.usage.cachedTokens += Number(u.cachedContentTokenCount ?? u.cachedTokens ?? 0) || 0;
+        segment.usage.costUsd += Number(u.costUsd ?? 0) || 0;
+      }
+      if (typeof data.durationMs === 'number' && Number.isFinite(data.durationMs)) {
+        segment.usage.modelDurationMs += data.durationMs;
+      }
       const turnId = event.turnId ?? 0;
       const round = event.round ?? 0;
       const msg = {
@@ -1693,6 +1845,12 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
       if (typeof data.thoughts === 'string' && data.thoughts) {
         msg.reasoning = data.thoughts;
       }
+      if (data.truncated) {
+        msg.truncated = true;
+        if (data.finishReason) msg.finishReason = data.finishReason;
+      }
+      if (typeof data.durationMs === 'number') msg.durationMs = data.durationMs;
+      if (u && Object.keys(u).length) msg.usage = u;
       if (Array.isArray(data.toolCalls) && data.toolCalls.length) {
         msg.tool_calls = data.toolCalls.map((call, idx) => {
           const id = call.id || `call_${turnId}_${round}_${idx}`;
@@ -1712,21 +1870,47 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
       continue;
     }
 
+    if (type === 'tool.loop_guard') {
+      segment.stats.loopGuards++;
+      const key = `${event.turnId ?? 0}:${event.round ?? 0}:${event.callIndex ?? 0}`;
+      const toolMsg = toolMessageByKey.get(key);
+      if (toolMsg && typeof data.loopGuard === 'string') {
+        try {
+          const parsed = JSON.parse(toolMsg.content);
+          if (parsed && typeof parsed === 'object') {
+            parsed.loopGuard = data.loopGuard;
+            toolMsg.content = JSON.stringify(parsed);
+          }
+        } catch {}
+      }
+      continue;
+    }
+
     if (type === 'tool.result') {
       segment.stats.toolCalls++;
       const turnId = event.turnId ?? 0;
       const round = event.round ?? 0;
       const callIndex = event.callIndex ?? 0;
-      const callId = data.callId || callIdMap.get(`${turnId}:${round}:${callIndex}`) || `call_${turnId}_${round}_${callIndex}`;
+      const key = `${turnId}:${round}:${callIndex}`;
+      const callId = data.callId || callIdMap.get(key) || `call_${turnId}_${round}_${callIndex}`;
       if (data.status === 'declined') {
         segment.stats.declinedToolCalls++;
       }
       if (data.tool === 'shell') {
         segment.stats.shellCalls++;
-        if (data.status === 'declined') segment.stats.declinedShellCalls++;
-        else if (data.status === 'ok' && data.exitCode === 0) segment.stats.shellSuccesses++;
-        else segment.stats.shellFailures++;
-        if (typeof data.command === 'string' && verificationCommandPattern.test(data.command)) {
+        if (data.background === true) {
+          segment.stats.backgroundShellCalls++;
+          if (data.status === 'declined') segment.stats.declinedShellCalls++;
+          else if (data.status === 'ok') segment.stats.shellSuccesses++;
+          else segment.stats.shellFailures++;
+        } else if (data.status === 'declined') {
+          segment.stats.declinedShellCalls++;
+        } else if (data.status === 'ok' && data.exitCode === 0) {
+          segment.stats.shellSuccesses++;
+        } else {
+          segment.stats.shellFailures++;
+        }
+        if (data.background !== true && typeof data.command === 'string' && verificationCommandPattern.test(data.command)) {
           tracking.lastVerificationSeq = eventSeq;
           tracking.lastVerificationPassed = data.status === 'ok' && data.exitCode === 0;
           tracking.lastVerificationCommand = data.command;
@@ -1742,12 +1926,14 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
           segment.stats.editFailures++;
         }
       }
-      segment.messages.push({
+      const toolMsg = {
         role: 'tool',
         tool_call_id: callId,
         name: data.tool || 'unknown',
         content: JSON.stringify(toTrainingToolResult(data)),
-      });
+      };
+      toolMessageByKey.set(key, toolMsg);
+      segment.messages.push(toolMsg);
       continue;
     }
 
@@ -2064,8 +2250,12 @@ export function buildPreferencePairs(events) {
   let sessionId = null;
   let model = null;
   let environment = null;
+  let systemInstruction = null;
+  const historyMessages = [];
   const turns = new Map();
   const reviews = [];
+  const undos = [];
+  const annotations = [];
 
   for (const event of events) {
     if (!event || typeof event !== 'object') continue;
@@ -2074,16 +2264,29 @@ export function buildPreferencePairs(events) {
       sessionId = event.sessionId || sessionId;
       model = data.model || model;
       environment = data.environment || environment;
+      systemInstruction = data.systemInstruction || systemInstruction;
+      historyMessages.length = 0;
+      if (systemInstruction) historyMessages.push({ role: 'system', content: systemInstruction });
+      continue;
+    }
+    if (type === 'session.reset') {
+      historyMessages.length = 0;
+      if (systemInstruction) historyMessages.push({ role: 'system', content: systemInstruction });
       continue;
     }
     if (type === 'turn.start') {
       const turnId = event.turnId ?? 0;
+      const promptText = userPartsToText(data.parts);
+      const contextSnapshot = historyMessages.map(m => ({ ...m }));
+      historyMessages.push({ role: 'user', content: promptText });
       turns.set(turnId, {
         turnId,
         ts: ts || null,
-        userPrompt: userPartsToText(data.parts),
+        userPrompt: promptText,
+        contextMessages: [...contextSnapshot, { role: 'user', content: promptText }],
         rounds: [],
         fileChanges: [],
+        netPatch: null,
         steers: [],
         declinedCalls: [],
         approvedCalls: [],
@@ -2096,13 +2299,29 @@ export function buildPreferencePairs(events) {
     const turn = turnId !== null ? turns.get(turnId) : null;
 
     if (type === 'model.response' && turn) {
-      turn.rounds.push({
+      const roundObj = {
         round: event.round ?? turn.rounds.length + 1,
         text: typeof data.text === 'string' ? data.text : '',
         thoughts: typeof data.thoughts === 'string' ? data.thoughts : '',
         toolCalls: Array.isArray(data.toolCalls) ? data.toolCalls : [],
+      };
+      turn.rounds.push(roundObj);
+      if (roundObj.text.trim()) turn.finalReply = roundObj.text.trim();
+      historyMessages.push({
+        role: 'assistant',
+        content: roundObj.text,
+        ...(roundObj.thoughts ? { reasoning: roundObj.thoughts } : {}),
+        ...(roundObj.toolCalls.length ? { tool_calls: roundObj.toolCalls } : {}),
       });
-      if (typeof data.text === 'string' && data.text.trim()) turn.finalReply = data.text.trim();
+      continue;
+    }
+    if (type === 'tool.result' && turn) {
+      historyMessages.push({
+        role: 'tool',
+        tool_call_id: data.callId || `call_${turnId}_${event.round ?? 0}_${event.callIndex ?? 0}`,
+        name: data.tool || 'unknown',
+        content: JSON.stringify(toTrainingToolResult(data)),
+      });
       continue;
     }
     if (type === 'file.changes' && turn) {
@@ -2110,6 +2329,10 @@ export function buildPreferencePairs(events) {
         tool: data.tool || 'shell',
         files: Array.isArray(data.files) ? data.files : [],
       });
+      continue;
+    }
+    if (type === 'turn.patch' && turn) {
+      turn.netPatch = data;
       continue;
     }
     if (type === 'tool.approval' && turn) {
@@ -2138,6 +2361,22 @@ export function buildPreferencePairs(events) {
           notes,
         });
       }
+      continue;
+    }
+    if (type === 'turn.undo') {
+      undos.push({
+        undoneTurnId: data.undoneTurnId ?? event.turnId ?? null,
+        files: Array.isArray(data.files) ? data.files : [],
+        ts: ts || null,
+      });
+      continue;
+    }
+    if (type === 'turn.annotation') {
+      annotations.push({
+        turnId: event.turnId ?? data.turnId ?? null,
+        label: String(data.label || '').toLowerCase(),
+        note: data.note || null,
+      });
       continue;
     }
     if (type === 'turn.end' && turn) {
@@ -2176,6 +2415,7 @@ export function buildPreferencePairs(events) {
       model,
       environment,
       prompt: rejectedTurn.userPrompt,
+      contextMessages: rejectedTurn.contextMessages,
       critique: rev.text,
       critiqueBackend: rev.backend,
       critiqueVerdict: rev.verdict,
@@ -2184,12 +2424,14 @@ export function buildPreferencePairs(events) {
         reply: rejectedTurn.finalReply,
         rounds: rejectedTurn.rounds,
         fileChanges: rejectedTurn.fileChanges,
+        ...(rejectedTurn.netPatch ? { netPatch: rejectedTurn.netPatch } : {}),
       },
       chosen: {
         turnId: chosenTurn.turnId,
         reply: chosenTurn.finalReply,
         rounds: chosenTurn.rounds,
         fileChanges: chosenTurn.fileChanges,
+        ...(chosenTurn.netPatch ? { netPatch: chosenTurn.netPatch } : {}),
       },
     });
   }
@@ -2208,6 +2450,7 @@ export function buildPreferencePairs(events) {
           environment,
           turnId: turn.turnId,
           prompt: turn.userPrompt,
+          contextMessages: turn.contextMessages,
           critique: steer.notes.join('\n'),
           rejected: { rounds: beforeRounds },
           chosen: { rounds: afterRounds, reply: turn.finalReply },
@@ -2226,11 +2469,46 @@ export function buildPreferencePairs(events) {
             environment,
             turnId: turn.turnId,
             prompt: turn.userPrompt,
+            contextMessages: turn.contextMessages,
             rejected: declined,
             chosen: laterApproved,
           });
         }
       }
+    }
+  }
+
+  // 3. Human /undo pairs: undone turn paired with the next completed turn that produced accepted edits.
+  const turnList = [...turns.values()].sort((a, b) => a.turnId - b.turnId);
+  for (const undo of undos) {
+    const undoneTurn = undo.undoneTurnId != null ? turns.get(undo.undoneTurnId) : null;
+    if (!undoneTurn) continue;
+    const followUp = turnList.find(t => t.turnId > undoneTurn.turnId && t.status === 'completed');
+    if (followUp) {
+      pairs.push({
+        schema: preferencePairSchemaVersion,
+        source: 'user_undo',
+        sessionId,
+        model,
+        environment,
+        prompt: undoneTurn.userPrompt,
+        contextMessages: undoneTurn.contextMessages,
+        critique: followUp.userPrompt,
+        rejected: {
+          turnId: undoneTurn.turnId,
+          reply: undoneTurn.finalReply,
+          rounds: undoneTurn.rounds,
+          fileChanges: undoneTurn.fileChanges,
+          ...(undoneTurn.netPatch ? { netPatch: undoneTurn.netPatch } : {}),
+        },
+        chosen: {
+          turnId: followUp.turnId,
+          reply: followUp.finalReply,
+          rounds: followUp.rounds,
+          fileChanges: followUp.fileChanges,
+          ...(followUp.netPatch ? { netPatch: followUp.netPatch } : {}),
+        },
+      });
     }
   }
 

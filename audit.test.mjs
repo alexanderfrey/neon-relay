@@ -1266,3 +1266,137 @@ test('createAgentSession manages background shell jobs (start, list, logs, stop)
   const allJobs = session.getBackgroundJobs();
   assert.ok(allJobs.some(j => j.status === 'running' && j.command.includes('nohup sleep 30')));
 });
+
+test('audit captures subagent traces, background exits, loopGuard, turn usage, normalized tools, exactContext assistant role, expanded redaction, and user_undo DPO context', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-train-quality-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Expanded secret redaction catches AWS, HF, Slack, Stripe, and PEM keys
+  const sanitized = sanitizeValue({
+    aws: 'AKIAIOSFODNN7EXAMPLE',
+    hf: 'hf_abcdefghijklmnopqrstuvwxyz123456',
+    slack: 'xoxb-1234567890-abcdefghijk',
+    stripe: 'rk_live_1234567890abcdef1234',
+    pem: '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----',
+  });
+  assert.equal(sanitized.aws, '[redacted]');
+  assert.equal(sanitized.hf, '[redacted]');
+  assert.equal(sanitized.slack, '[redacted]');
+  assert.equal(sanitized.stripe, '[redacted]');
+  assert.equal(sanitized.pem, '[redacted-private-key]');
+
+  // 2. End-to-end session recording: delegate_explore subagent.trace, background.exit, loop_guard, turn.end usage
+  await writeFile(join(dir, 'app.js'), 'export const v = 1;\n', 'utf8');
+  const auditPath = join(dir, 'session.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'train-q-1' });
+  audit.record('session.start', {
+    provider: 'gemini',
+    model: 'gemini-4-neon',
+    systemInstruction: 'sys',
+    resumedFrom: { sessionId: 'prev-1', turnsRestored: 2 },
+    tools: [{ name: 'shell', description: 'Run shell', parameters: { type: 'OBJECT', properties: { command: { type: 'STRING' } }, required: ['command'] } }],
+  });
+
+  const sse = (parts, usage = { promptTokenCount: 100, candidatesTokenCount: 25, thoughtsTokenCount: 10 }) =>
+    new Response(`data: ${JSON.stringify({ candidates: [{ content: { parts }, finishReason: 'STOP' }], usageMetadata: usage })}\n\n`, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+
+  let call = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    audit,
+    fetchImpl: async (_url, init) => {
+      call++;
+      const body = JSON.parse(init.body);
+      const sysText = body.systemInstruction?.parts?.[0]?.text || '';
+      if (sysText.includes('read-only codebase researcher')) {
+        if (!body.contents.some(m => m.parts?.some(p => p.functionResponse))) {
+          return sse([{ functionCall: { id: 'sub1', name: 'read_file', args: { path: 'app.js' } } }]);
+        }
+        return sse([{ text: 'app.js exports v = 1.' }]);
+      }
+      if (call === 1) {
+        return sse([
+          { functionCall: { id: 'c1', name: 'delegate_explore', args: { question: 'What does app.js export?' } } },
+          { functionCall: { id: 'c2', name: 'shell', args: { command: 'echo bg-ok', background: true } } },
+        ]);
+      }
+      if (call === 4) {
+        return sse([{ functionCall: { id: 'c3', name: 'edit_file', args: { path: 'app.js', oldText: 'MISSING', newText: 'X' } } }]);
+      }
+      if (call === 5) {
+        return sse([{ functionCall: { id: 'c4', name: 'edit_file', args: { path: 'app.js', oldText: 'MISSING', newText: 'X' } } }]);
+      }
+      return sse([{ text: 'Finished audit check.' }]);
+    },
+  });
+
+  await session.turn([{ text: 'Explore and run background job' }]);
+  // Wait briefly for `echo bg-ok` background job to exit and emit background.exit
+  await new Promise(r => setTimeout(r, 120));
+  session.detachBackgroundJobs();
+  await audit.close({ exitReason: 'normal', usage: session.getUsage() });
+
+  const events = parseAuditJsonl(await readFile(auditPath, 'utf8'));
+  const subTrace = events.find(e => e.type === 'subagent.trace');
+  assert.ok(subTrace, 'expected subagent.trace event from delegate_explore');
+  assert.ok(subTrace.data.messages.length >= 4);
+  assert.ok(events.some(e => e.type === 'background.exit' && e.data.status === 'exited'));
+  assert.ok(events.some(e => e.type === 'tool.loop_guard'));
+  const turnEnd = events.find(e => e.type === 'turn.end');
+  assert.ok(turnEnd.data.usage.inputTokens >= 100);
+
+  // 3. Trajectory export checks
+  const [traj] = buildTrajectories(events);
+  assert.equal(traj.provider, 'gemini');
+  assert.deepEqual(traj.resumedFrom, { sessionId: 'prev-1', turnsRestored: 2 });
+  // Normalized OpenAI JSON Schema tools (lowercase types)
+  assert.equal(traj.tools[0].type, 'function');
+  assert.equal(traj.tools[0].function.parameters.type, 'object');
+  assert.equal(traj.tools[0].function.parameters.properties.command.type, 'string');
+  // Background shell launch preserved exact payload & counted as shellSuccess (not failure)
+  assert.equal(traj.stats.backgroundShellCalls, 1);
+  assert.equal(traj.stats.shellSuccesses, 1);
+  assert.equal(traj.stats.shellFailures, 0);
+  const bgToolMsg = traj.messages.find(m => m.role === 'tool' && m.name === 'shell');
+  assert.equal(JSON.parse(bgToolMsg.content).background, true);
+  assert.equal(JSON.parse(bgToolMsg.content).jobId, 'bg-1');
+  // loopGuard merged directly into tool message content
+  const guardedToolMsg = traj.messages.filter(m => m.role === 'tool' && m.name === 'edit_file').at(-1);
+  assert.match(JSON.parse(guardedToolMsg.content).loopGuard, /tried this exact edit_file call 2 times/i);
+  assert.equal(traj.signals.hadLoopGuard, true);
+  assert.equal(traj.subagentTraces.length, 1);
+  assert.ok(traj.backgroundEvents.length >= 1);
+  assert.ok(traj.usage.inputTokens >= 300);
+
+  // 4. exactContext emits role: 'assistant' (not 'model'), and truncation disqualifies gold tier
+  const synthetic = [
+    { type: 'session.start', sessionId: 's2', data: { model: 'm', systemInstruction: 'sys', tools: [] } },
+    { type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Old turn' }] } },
+    { type: 'model.response', turnId: 1, round: 1, data: { text: 'Old reply', toolCalls: [] } },
+    { type: 'turn.end', turnId: 1, data: { status: 'completed' } },
+    { type: 'context.compressed', data: { mode: 'manual', summary: 'Earlier summary' } },
+    { type: 'turn.start', turnId: 2, data: { parts: [{ text: 'New turn' }] } },
+    { type: 'model.response', turnId: 2, round: 1, data: { text: 'Cut off...', truncated: true, finishReason: 'MAX_TOKENS', toolCalls: [] } },
+    { type: 'turn.end', turnId: 2, data: { status: 'completed' } },
+    { type: 'turn.undo', turnId: 2, data: { undoneTurnId: 1, files: [{ path: 'a.js', action: 'restored' }] } },
+    { type: 'turn.start', turnId: 3, data: { parts: [{ text: 'Try again cleanly' }] } },
+    { type: 'model.response', turnId: 3, round: 1, data: { text: 'Clean reply', toolCalls: [] } },
+    { type: 'turn.end', turnId: 3, data: { status: 'completed' } },
+  ];
+  const [exactTraj] = buildTrajectories(synthetic, { contextMode: 'exact' });
+  assert.equal(exactTraj.messages[2].role, 'assistant');
+  assert.equal(exactTraj.signals.hadTruncation, true);
+  assert.notEqual(exactTraj.signals.tier, 'gold');
+
+  // 5. buildPreferencePairs emits user_undo pairs with full contextMessages
+  const prefs = buildPreferencePairs(synthetic);
+  const undoPair = prefs.find(p => p.source === 'user_undo');
+  assert.ok(undoPair, 'expected user_undo preference pair');
+  assert.ok(Array.isArray(undoPair.contextMessages) && undoPair.contextMessages.length >= 2);
+  assert.equal(undoPair.rejected.turnId, 1);
+  assert.equal(undoPair.chosen.turnId, 2);
+});

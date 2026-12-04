@@ -342,6 +342,14 @@ async function main() {
       autoApprove: initialAutoApprove,
       interactive: false,
       interface: 'telegram',
+      ...(resumedSession ? {
+        resumedFrom: {
+          sessionId: resumedSession.sessionId,
+          filePath: resumedSession.filePath,
+          turnsRestored: resumedSession.turnsRestored,
+          hadSummary: resumedSession.hadSummary,
+        },
+      } : {}),
       environment,
       systemInstruction,
       tools: declarations,
@@ -469,7 +477,12 @@ async function main() {
       await relay.shutdown();
       reviewer.cancel();
       await reviewer.waitForIdle();
-      await audit.close({ exitReason });
+      const finalEnv = audit.enabled ? await captureEnvironment(workspace).catch(() => null) : null;
+      await audit.close({
+        exitReason,
+        usage: session.getUsage(),
+        ...(finalEnv?.git ? { finalGit: finalEnv.git } : {}),
+      });
     }
     return;
   }
@@ -698,9 +711,17 @@ async function main() {
     autoApprove: session.getAutoApprove(),
     interactive: chat,
     ...(telegramEnabled && { interface: 'terminal+telegram' }),
+    ...(resumedSession ? {
+      resumedFrom: {
+        sessionId: resumedSession.sessionId,
+        filePath: resumedSession.filePath,
+        turnsRestored: resumedSession.turnsRestored,
+        hadSummary: resumedSession.hadSummary,
+      },
+    } : {}),
     environment,
     systemInstruction,
-    tools: declarations,
+    tools: session.tools ?? declarations,
   });
   if (baseline) audit.record('workspace.baseline', baseline);
 
@@ -2171,7 +2192,12 @@ async function main() {
     session.detachBackgroundJobs?.();
     reviewer?.cancel();
     await reviewer?.waitForIdle();
-    await audit.close({ exitReason });
+    const finalEnv = audit.enabled ? await captureEnvironment(workspace).catch(() => null) : null;
+    await audit.close({
+      exitReason,
+      usage: session.getUsage(),
+      ...(finalEnv?.git ? { finalGit: finalEnv.git } : {}),
+    });
     live.close();
     rl?.close();
     footer?.close();
