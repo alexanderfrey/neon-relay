@@ -428,6 +428,223 @@ function visualRows(text, columns) {
   return Math.max(1, Math.ceil(displayWidth(text) / cols));
 }
 
+function decodeExtendedKey(codepoint, shiftedCodepoint, modParam, eventType) {
+  // Kitty event types: 1 = press, 2 = repeat, 3 = release (ignore releases).
+  if (eventType === 3) return '';
+  const mods = Math.max(0, (modParam || 1) - 1) & 0x0f; // 1=Shift, 2=Alt, 4=Ctrl, 8=Super
+  const hasShift = Boolean(mods & 1);
+  const hasAlt = Boolean(mods & 2);
+  const hasCtrl = Boolean(mods & 4);
+
+  // Enter / Return (13): Shift+Enter, Alt+Enter, or Ctrl+Enter -> newline sentinel (\x1b\r).
+  if (codepoint === 13) {
+    return (hasShift || hasAlt || hasCtrl) ? '\x1b\r' : '\r';
+  }
+  // Escape (27): preserve unambiguous Kitty Esc sequence so it never fuses with following chars.
+  if (codepoint === 27 && !hasCtrl && !hasAlt && !hasShift) {
+    return '\x1b[27u';
+  }
+  // Tab (9)
+  if (codepoint === 9) {
+    if (hasShift && !hasCtrl && !hasAlt) return '\x1b[Z';
+    if (!hasCtrl && !hasAlt) return '\t';
+  }
+  // Backspace (127 or 8)
+  if (codepoint === 127 || codepoint === 8) {
+    if (hasAlt && !hasCtrl) return '\x1b\x7f';
+    if (hasCtrl && !hasAlt) return '\x17';
+    return '\x7f';
+  }
+  // Ctrl+key combinations (e.g. Ctrl+C -> \x03, Ctrl+D -> \x04, Ctrl+A -> \x01, Ctrl+J -> \n)
+  if (hasCtrl) {
+    let ctrlByte = null;
+    if ((codepoint >= 97 && codepoint <= 122) || (codepoint >= 65 && codepoint <= 90)) {
+      ctrlByte = String.fromCharCode(codepoint & 0x1f);
+    } else if (codepoint === 64 || codepoint === 32) {
+      ctrlByte = '\x00';
+    } else if (codepoint >= 91 && codepoint <= 95) {
+      ctrlByte = String.fromCharCode(codepoint - 64);
+    }
+    if (ctrlByte !== null) {
+      return hasAlt ? '\x1b' + ctrlByte : ctrlByte;
+    }
+  }
+  // Alt/Meta + printable ASCII (e.g. Alt+B, Alt+F, Alt+D)
+  if (hasAlt && !hasCtrl && codepoint >= 32 && codepoint <= 126) {
+    const ch = hasShift && shiftedCodepoint && shiftedCodepoint >= 32 && shiftedCodepoint <= 0x10ffff
+      ? String.fromCodePoint(shiftedCodepoint)
+      : (hasShift && codepoint >= 97 && codepoint <= 122)
+        ? String.fromCharCode(codepoint - 32)
+        : String.fromCharCode(codepoint);
+    return '\x1b' + ch;
+  }
+  // Unmodified or Shift + printable Unicode character
+  if (!hasCtrl && !hasAlt && codepoint >= 32 && codepoint <= 0x10ffff) {
+    if (hasShift && shiftedCodepoint && shiftedCodepoint >= 32 && shiftedCodepoint <= 0x10ffff) {
+      return String.fromCodePoint(shiftedCodepoint);
+    }
+    if (hasShift && codepoint >= 97 && codepoint <= 122) {
+      return String.fromCharCode(codepoint - 32);
+    }
+    return String.fromCodePoint(codepoint);
+  }
+  return null;
+}
+
+const pasteStartSeq = '\x1b[200~';
+const pasteEndSeq = '\x1b[201~';
+
+function trailingPrefixLength(text, marker) {
+  const max = Math.min(text.length, marker.length - 1);
+  for (let len = max; len >= 1; len--) {
+    if (text.endsWith(marker.slice(0, len))) return len;
+  }
+  return 0;
+}
+
+export function createExtendedKeyNormalizer({ onData, timeoutMs = 50 } = {}) {
+  let pending = '';
+  let inPaste = false;
+  let flushTimer = null;
+
+  function clearTimer() {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  }
+
+  function emit(text) {
+    if (text) onData(text);
+  }
+
+  function flushPending() {
+    clearTimer();
+    if (!pending) return;
+    const leftover = pending;
+    pending = '';
+    emit(leftover);
+  }
+
+  function scheduleFlush() {
+    clearTimer();
+    flushTimer = setTimeout(flushPending, Math.max(10, timeoutMs));
+    flushTimer.unref?.();
+  }
+
+  function write(chunk) {
+    clearTimer();
+    let buf = pending + String(chunk ?? '');
+    pending = '';
+
+    while (buf.length > 0) {
+      if (inPaste) {
+        const endIdx = buf.indexOf(pasteEndSeq);
+        if (endIdx !== -1) {
+          emit(buf.slice(0, endIdx + pasteEndSeq.length));
+          buf = buf.slice(endIdx + pasteEndSeq.length);
+          inPaste = false;
+          continue;
+        }
+        const hold = trailingPrefixLength(buf, pasteEndSeq);
+        if (hold > 0) {
+          emit(buf.slice(0, buf.length - hold));
+          pending = buf.slice(buf.length - hold);
+          scheduleFlush();
+        } else {
+          emit(buf);
+        }
+        break;
+      }
+
+      const escIdx = buf.indexOf('\x1b');
+      if (escIdx === -1) {
+        emit(buf);
+        break;
+      }
+      if (escIdx > 0) {
+        emit(buf.slice(0, escIdx));
+        buf = buf.slice(escIdx);
+      }
+
+      // Standalone Esc at end of chunk: pass through immediately (no extra Esc latency).
+      if (buf.length === 1) {
+        emit('\x1b');
+        break;
+      }
+
+      if (buf[1] !== '[') {
+        emit(buf.slice(0, 2));
+        buf = buf.slice(2);
+        continue;
+      }
+
+      if (buf.startsWith(pasteStartSeq)) {
+        emit(pasteStartSeq);
+        buf = buf.slice(pasteStartSeq.length);
+        inPaste = true;
+        continue;
+      }
+
+      // Incomplete numeric CSI sequence split across chunks (e.g. "\x1b[13;" or "\x1b[27;2;").
+      if (/^\x1b\[[0-9:;]*$/.test(buf) && buf.length < 32) {
+        pending = buf;
+        scheduleFlush();
+        break;
+      }
+
+      // Kitty CSI u: \x1b[codepoint(:shifted)?(:base)?(;modifiers(:eventType)?)?u
+      const csiU = buf.match(/^\x1b\[(\d+)(?::(\d*))?(?::\d*)?(?:;(\d+)(?::(\d+))?)?u/);
+      if (csiU) {
+        const cp = Number(csiU[1]);
+        const shiftedCp = csiU[2] ? Number(csiU[2]) : 0;
+        const modParam = csiU[3] ? Number(csiU[3]) : 1;
+        const eventType = csiU[4] ? Number(csiU[4]) : 1;
+        const decoded = decodeExtendedKey(cp, shiftedCp, modParam, eventType);
+        emit(decoded !== null ? decoded : csiU[0]);
+        buf = buf.slice(csiU[0].length);
+        continue;
+      }
+
+      // xterm modifyOtherKeys: \x1b[27;modifiers;codepoint~
+      const mok = buf.match(/^\x1b\[27;(\d+);(\d+)~/);
+      if (mok) {
+        const decoded = decodeExtendedKey(Number(mok[2]), 0, Number(mok[1]), 1);
+        emit(decoded !== null ? decoded : mok[0]);
+        buf = buf.slice(mok[0].length);
+        continue;
+      }
+
+      // Any other complete CSI sequence (arrows, Home/End, Delete, etc.): pass through unchanged.
+      const otherCsi = buf.match(/^\x1b\[[0-?]*[ -/]*[@-~]/);
+      if (otherCsi) {
+        emit(otherCsi[0]);
+        buf = buf.slice(otherCsi[0].length);
+        continue;
+      }
+
+      // Incomplete non-numeric CSI prefix (e.g. "\x1b[?200"): wait briefly for rest of sequence.
+      if (/^\x1b\[[0-?]*[ -/]*$/.test(buf) && buf.length < 32) {
+        pending = buf;
+        scheduleFlush();
+        break;
+      }
+
+      // Unrecognized escape byte: emit Esc and advance so we can never stall.
+      emit('\x1b');
+      buf = buf.slice(1);
+    }
+  }
+
+  function reset() {
+    clearTimer();
+    pending = '';
+    inPaste = false;
+  }
+
+  return { write, flush: flushPending, reset };
+}
+
 export function createChatInput(input, output, {
   editorOutput = output,
   onEscape = null,
@@ -437,58 +654,119 @@ export function createChatInput(input, output, {
   if (!input.isTTY) return null;
   if (!output.isTTY || process.env.TERM === 'dumb') return createInterface({ input, output });
 
-  // Route keystrokes to readline only after distinguishing a paste from a typed Enter.
+  // Route keystrokes to readline only after normalizing extended keys and distinguishing pastes.
   const editorInput = new PassThrough();
   editorInput.setRawMode = mode => input.setRawMode?.(mode);
   const rl = createInterface({ input: editorInput, output: editorOutput, terminal: true });
+  const decodedInput = new PassThrough();
+  const normalizer = createExtendedKeyNormalizer({
+    timeoutMs: Math.min(50, escapeCodeTimeout),
+    onData: chunk => decodedInput.write(chunk),
+  });
   let paste = null;
-  let pasteEnabled = false;
+  let modesEnabled = false;
   let capturing = true;
-  function enablePaste() {
-    if (pasteEnabled) return;
-    pasteEnabled = true;
-    output.write('\x1b[?2004h');
+  function enableInputModes() {
+    if (modesEnabled) return;
+    modesEnabled = true;
+    // Enable bracketed paste, xterm modifyOtherKeys=1, and Kitty keyboard protocol (flag 1)
+    // so Shift+Enter is distinguishable from plain Enter across modern terminals.
+    output.write('\x1b[?2004h\x1b[>4;1m\x1b[>1u');
   }
-  function disablePaste() {
-    if (!pasteEnabled) return;
-    pasteEnabled = false;
-    output.write('\x1b[?2004l');
+  function disableInputModes() {
+    if (!modesEnabled) return;
+    modesEnabled = false;
+    output.write('\x1b[<u\x1b[>4;0m\x1b[?2004l');
+  }
+  function insertText(inserted) {
+    if (!inserted) return;
+    rl.line = rl.line.slice(0, rl.cursor) + inserted + rl.line.slice(rl.cursor);
+    rl.cursor += inserted.length;
+    rl.prompt(true);
+  }
+  function moveMultilineVertical(direction) {
+    if (!rl.line.includes('\n')) return false;
+    const lineStart = rl.line.lastIndexOf('\n', rl.cursor - 1) + 1;
+    const col = rl.cursor - lineStart;
+    if (direction === 'up') {
+      if (lineStart === 0) return false;
+      const prevEnd = lineStart - 1;
+      const prevStart = rl.line.lastIndexOf('\n', prevEnd - 1) + 1;
+      rl.cursor = prevStart + Math.min(col, prevEnd - prevStart);
+      rl.prompt(true);
+      return true;
+    }
+    const nextNl = rl.line.indexOf('\n', rl.cursor);
+    if (nextNl === -1) return false;
+    const nextStart = nextNl + 1;
+    const nextEnd = rl.line.indexOf('\n', nextStart);
+    const nextLen = (nextEnd === -1 ? rl.line.length : nextEnd) - nextStart;
+    rl.cursor = nextStart + Math.min(col, nextLen);
+    rl.prompt(true);
+    return true;
+  }
+  function onData(chunk) {
+    if (!capturing) return;
+    normalizer.write(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
   }
   function onKey(text, key) {
     if (!capturing) return;
     if (paste !== null) {
       if (key?.name === 'paste-end') {
-        const inserted = sanitize(paste.replace(/\r\n?/g, '\n'));
-        rl.line = rl.line.slice(0, rl.cursor) + inserted + rl.line.slice(rl.cursor);
-        rl.cursor += inserted.length;
-        rl.prompt(true);
+        insertText(sanitize(paste.replace(/\r\n?/g, '\n')));
         paste = null;
       } else {
         paste += key?.sequence ?? text ?? '';
       }
-    } else if (key?.name === 'paste-start') {
-      paste = '';
-    } else if (key?.name === 'escape' && !key.ctrl && !key.shift) {
-      onEscape?.();
-    } else {
-      rl.write(text, key);
+      return;
     }
+    if (key?.name === 'paste-start') {
+      paste = '';
+      return;
+    }
+    if ((key?.name === 'escape' && !key.ctrl && !key.shift) || key?.sequence === '\x1b[27u') {
+      onEscape?.();
+      return;
+    }
+    const isNewlineKey =
+      ((key?.name === 'return' || key?.name === 'enter') && (key.shift || key.meta || key.ctrl)) ||
+      (key?.name === 'enter' && key?.sequence === '\n');
+    if (isNewlineKey) {
+      insertText('\n');
+      return;
+    }
+    if ((key?.name === 'up' || key?.name === 'down') && !key.ctrl && !key.meta && !key.shift) {
+      if (moveMultilineVertical(key.name)) return;
+    }
+    rl.write(text, key);
   }
   emitKeypressEvents(input, { escapeCodeTimeout });
-  input.on('keypress', onKey);
+  emitKeypressEvents(decodedInput, { escapeCodeTimeout });
+  input.on('data', onData);
+  decodedInput.on('keypress', onKey);
   const close = () => rl.close();
   input.once('end', close);
-  process.once('exit', disablePaste);
-  enablePaste();
-  rl.suspendPaste = disablePaste;
-  rl.resumePaste = enablePaste;
-  rl.clearPaste = () => { paste = null; };
-  rl.pauseInput = () => { capturing = false; paste = null; };
-  rl.resumeInput = () => { capturing = true; };
+  process.once('exit', disableInputModes);
+  enableInputModes();
+  rl.suspendPaste = disableInputModes;
+  rl.resumePaste = enableInputModes;
+  rl.clearPaste = () => { paste = null; normalizer.reset(); };
+  rl.pauseInput = () => {
+    capturing = false;
+    paste = null;
+    normalizer.reset();
+    disableInputModes();
+  };
+  rl.resumeInput = () => {
+    capturing = true;
+    enableInputModes();
+  };
   rl.once('close', () => {
-    disablePaste();
-    process.off('exit', disablePaste);
-    input.off('keypress', onKey);
+    normalizer.reset();
+    disableInputModes();
+    process.off('exit', disableInputModes);
+    input.off('data', onData);
+    decodedInput.off('keypress', onKey);
     input.off('end', close);
     input.pause();
   });
@@ -714,7 +992,7 @@ export function welcome(model, workspace, autoApprove = false, effort = '', audi
     : '';
   return '\n' + ui.accent('◆ Neon') + '  ' + ui.muted(model + (effort ? ' · effort: ' + effort : '')) +
     (autoApprove ? '  ' + ui.attention('auto-approve') : '') +
-    '\n  ' + path + backendLine + telegramLine + reviewerLine + auditLine + '\n  ' + ui.muted('Enter to send (prompt stays active) · Esc to cancel · Ctrl-C to interrupt · /help for commands');
+    '\n  ' + path + backendLine + telegramLine + reviewerLine + auditLine + '\n  ' + ui.muted('Enter to send · Shift+Enter for newline · Esc to cancel · /help for commands');
 }
 
 export function helpText(output) {
@@ -743,7 +1021,7 @@ export function helpText(output) {
   return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--compact-model MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--reviewer codex|api] [--resume [latest|FILE]] [--confirm] ["prompt"]\n' +
     '  neon --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
     '  neon --export-audit PATH [--export-format trajectories|shell] [--export-out FILE]\n\n' +
-    'Type or paste a message, then press Enter. The prompt stays active while instructions run; press Esc to cancel the current request.\n' +
+    'Type or paste a message, then press Enter (Shift+Enter / Alt+Enter for a newline). The prompt stays active while instructions run; press Esc to cancel the current request.\n' +
     commands.map(([key, description]) => output.columns && output.columns < 52
       ? '  ' + style.accent(key) + '\n    ' + description
       : '  ' + style.accent(key.padEnd(18)) + description).join('\n');

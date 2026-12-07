@@ -1,6 +1,6 @@
 {
   "name": "neon-relay",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Lightweight terminal coding agent for Gemini 4 Neon with Telegram remote relay, rich Chalk Markdown rendering, step-by-step audit protocoling, and Linux/shell training dataset export.",
   "type": "module",
   "license": "MIT",

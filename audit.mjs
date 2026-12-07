@@ -3053,6 +3053,9 @@ export async function loadAuditSessionContext(target = 'latest', {
     lastPrompt = turn.userText.replace(/\s+/g, ' ').trim().slice(0, 140);
   }
 
+  if (restoredPlan.length && restoredPlan.every(item => item.status === 'done')) {
+    restoredPlan = [];
+  }
   if (restoredPlan.length) {
     const planLines = restoredPlan.map(item => `- [${item.status === 'done' ? 'x' : item.status === 'in_progress' ? '~' : ' '}] ${item.step}`).join('\n');
     contents.push({ role: 'user', parts: [{ text: '[Restored active task checklist]\n' + planLines }] });

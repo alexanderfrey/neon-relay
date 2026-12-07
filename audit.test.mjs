@@ -1511,3 +1511,41 @@ test('listAuditSessions, ID-prefix resolution, excludeFile, and mid-session sess
   assert.equal(formatRelativeTime(now - 3 * 3600_000, now), '3h ago');
   assert.equal(formatRelativeTime(now - 4 * 86400_000, now), '4d ago');
 });
+
+test('completed plans clear automatically at the start of the next turn and are not restored as active on resume', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-plan-clear-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const auditPath = join(dir, 'plan.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'plan-clear-1' });
+  const sse = parts => new Response(
+    `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts }, finishReason: 'STOP' }] })}\n\n`,
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
+  let call = 0;
+  const session = createAgentSession({
+    key: 'test-key',
+    workspace: dir,
+    audit,
+    fetchImpl: async () => {
+      call++;
+      if (call === 1) {
+        return sse([{ functionCall: { id: 'p1', name: 'update_plan', args: { steps: [{ step: 'Task A', status: 'done' }] } } }]);
+      }
+      return sse([{ text: `reply ${call}` }]);
+    },
+  });
+
+  // Turn 1 marks the plan 100% done; plan remains visible through the end of turn 1
+  await session.turn([{ text: 'Finish task A' }]);
+  assert.equal(session.getPlan().length, 1);
+
+  // Resume should not re-inject a 100%-done plan as an active checklist
+  await audit.flush();
+  const resumedDone = await loadAuditSessionContext(auditPath);
+  assert.equal(resumedDone.plan.length, 0);
+
+  // Starting an unrelated Turn 2 clears the completed plan automatically
+  await session.turn([{ text: 'Start unrelated task B' }]);
+  assert.equal(session.getPlan().length, 0);
+  await audit.close();
+});

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 import { createActivityPanel, createStatusBar, formatReviewCard, formatShellCommand, statusLine, taskNotice, terminal } from './terminal.mjs';
 
@@ -991,4 +991,98 @@ test('createStatusBar displays live background process rows below a divider and 
   assert.ok(latest.some(l => l.includes('● Build V8 continuous encoder')));
   assert.ok(latest.some(l => l.includes('○ Launch V8 training')));
   panel.collapse({ status: 'ok' });
+});
+
+test('createChatInput supports Shift+Enter newlines across Kitty CSI u, xterm modifyOtherKeys, Alt+Enter, Ctrl+J, and multiline cursor navigation', async t => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { createChatInput } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  let outputText = '';
+  const output = Object.assign(new Writable({
+    decodeStrings: false,
+    write(chunk, _enc, done) { outputText += chunk; done(); },
+  }), { isTTY: true, rows: 24, columns: 80 });
+
+  let escapeCount = 0;
+  let sigintCount = 0;
+  const rl = createChatInput(input, output, {
+    escapeCodeTimeout: 20,
+    onEscape() { escapeCount++; },
+  });
+  rl.on('SIGINT', () => { sigintCount++; });
+  t.after(() => rl.close());
+
+  // Enables bracketed paste, xterm modifyOtherKeys=1, and Kitty keyboard protocol flag 1
+  assert.ok(outputText.includes('\x1b[?2004h'));
+  assert.ok(outputText.includes('\x1b[>4;1m'));
+  assert.ok(outputText.includes('\x1b[>1u'));
+
+  // 1. Kitty CSI u Shift+Enter (\x1b[13;2u), split-chunk xterm modifyOtherKeys (\x1b[27;2;13~),
+  //    Kitty event-type press + ignored release (\x1b[13;2:1u / \x1b[13;2:3u), Alt+Enter (\x1b\r), Ctrl+J (\n)
+  const firstPrompt = rl.question('› ');
+  input.write('line1');
+  input.write('\x1b[13;2u'); // Kitty Shift+Enter
+  input.write('line2');
+  input.write('\x1b[27;2;'); // split-chunk xterm modifyOtherKeys Shift+Enter
+  input.write('13~');
+  input.write('line3');
+  input.write('\x1b[13;2:1u\x1b[13;2:3u'); // Kitty Shift+Enter press + release (release ignored)
+  input.write('line4');
+  input.write('\x1b\r'); // Alt/Option+Enter
+  input.write('line5');
+  input.write('\n'); // Ctrl+J
+  input.write('line6');
+  await delay(30);
+  assert.equal(rl.line, 'line1\nline2\nline3\nline4\nline5\nline6');
+  assert.equal(escapeCount, 0);
+
+  // Submit multiline message with Kitty plain Enter (\x1b[13u)
+  input.write('\x1b[13u');
+  const submitted1 = await firstPrompt;
+  assert.equal(submitted1, 'line1\nline2\nline3\nline4\nline5\nline6');
+
+  // 2. Mid-line Shift+Enter insertion + Up/Down vertical cursor navigation inside multiline draft
+  const secondPrompt = rl.question('› ');
+  input.write('alpha');
+  input.write('\x1b[13;2u');
+  input.write('beta');
+  await delay(20);
+  assert.equal(rl.line, 'alpha\nbeta');
+  // Move up from end of "beta" (col 4) -> col 4 of "alpha" (before 'a'), insert '!'
+  input.write('\x1b[A');
+  input.write('!');
+  // Move down back to "beta" -> insert '?'
+  input.write('\x1b[B');
+  input.write('?');
+  await delay(20);
+  assert.equal(rl.line, 'alph!a\nbeta?');
+
+  // 3. Kitty Esc (\x1b[27u) fires onEscape immediately without fusing with following chars,
+  //    and Kitty Ctrl+C (\x1b[99;5u) emits SIGINT cleanly!
+  input.write('\x1b[27u');
+  input.write('Z');
+  input.write('\x1b[99;5u');
+  await delay(20);
+  assert.equal(escapeCount, 1);
+  assert.equal(sigintCount, 1);
+  assert.equal(rl.line, 'alph!a\nbeta?Z');
+
+  // Submit with plain \r
+  input.write('\r');
+  const submitted2 = await secondPrompt;
+  assert.equal(submitted2, 'alph!a\nbeta?Z');
+
+  // 4. Closing cleanly disables Kitty protocol, modifyOtherKeys, and bracketed paste
+  outputText = '';
+  rl.close();
+  assert.ok(outputText.includes('\x1b[<u'));
+  assert.ok(outputText.includes('\x1b[>4;0m'));
+  assert.ok(outputText.includes('\x1b[?2004l'));
 });

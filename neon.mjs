@@ -890,6 +890,8 @@ async function main() {
         if (repliedInTurn && useStructuredReply) {
           log('');
         }
+        const existingPlan = session.getPlan?.() ?? [];
+        const activePlan = existingPlan.some(item => item.status !== 'done') ? existingPlan : [];
         panel = createActivityPanel({
           live,
           output: process.stderr,
@@ -897,7 +899,7 @@ async function main() {
           rememberCollapsed: chat ? rememberCollapsed : null,
           taskId: turnMeta.taskId ?? null,
           label: turnMeta.showPanelLabel ? (turnMeta.label || '') : '',
-          plan: session.getPlan?.() ?? [],
+          plan: activePlan,
         });
       }
       return panel;

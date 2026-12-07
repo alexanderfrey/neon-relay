@@ -1793,7 +1793,8 @@ export function createAgentSession({
     const focusNote = focus && String(focus).trim()
       ? ' Pay special attention to preserving details about: ' + String(focus).trim() + '.'
       : '';
-    const planText = formatPlanMarkdown();
+    const activePlan = currentPlan.some(item => item.status !== 'done') ? currentPlan : [];
+    const planText = formatPlanMarkdown(activePlan);
     const planNote = planText
       ? `\n\nActive task checklist to preserve accurately:\n${planText}`
       : '';
@@ -2803,6 +2804,9 @@ export function createAgentSession({
   }
 
   async function turn(parts, signal, turnMeta = {}, hooks = {}) {
+    if (currentPlan.length > 0 && currentPlan.every(item => item.status === 'done')) {
+      currentPlan = [];
+    }
     const turnId = ++turnCounter;
     const turnStart = performance.now();
     const usageBeforeTurn = usageTracker.snapshot();
