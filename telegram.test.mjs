@@ -1577,3 +1577,108 @@ test('relay supports /update to show local version vs. upstream release', async 
   assert.match(msg, /v0\.2\.0/);
   assert.match(msg, /GitHub Release/);
 });
+
+test('relay supports /resume picker buttons, direct /resume latest and ID prefix, and cancel', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-resume-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const ws = join(dir, 'project');
+  const prevPath = join(dir, '2026-04-10_12-00-00Z_abcd1234.jsonl');
+  const prevAudit = createAuditLogger({ filePath: prevPath, sessionId: 'abcd1234-1111-2222-3333-444444444444' });
+  prevAudit.record('session.start', { model: 'gemini-4-neon', provider: 'gemini', environment: { workspace: ws } });
+  prevAudit.record('turn.start', { parts: [{ text: 'Implement dark mode toggle' }] }, { turnId: 1 });
+  prevAudit.record('model.response', { text: 'Implemented dark mode.', toolCalls: [] }, { turnId: 1, round: 1 });
+  prevAudit.record('turn.end', { status: 'completed', finalReply: 'Implemented dark mode.' }, { turnId: 1 });
+  prevAudit.record('review.result', { reviewId: 1, turnIds: [1], backend: 'codex', threadId: 'thr_dark_99', verdict: 'lgtm', text: 'VERDICT: LGTM' });
+  await prevAudit.close();
+
+  const currentPath = join(dir, '2026-04-11_12-00-00Z_ffff9999.jsonl');
+  const currentAudit = createAuditLogger({ filePath: currentPath, sessionId: 'ffff9999-1111-2222-3333-444444444444' });
+  currentAudit.record('session.start', { model: 'gemini-4-neon', provider: 'gemini', environment: { workspace: ws } });
+  await currentAudit.flush();
+
+  const api = createFakeTelegramApi();
+  let resumedPayload = null;
+  let currentContext = { contents: [], tokens: 0, estimated: false, hasSummary: false };
+  let reviewerResetCount = 0;
+  let restoredThreadId = null;
+
+  const session = {
+    model: 'gemini-4-neon',
+    workspace: ws,
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => currentContext,
+    getUsage: () => ({ calls: 0, inputTokens: 0, outputTokens: 0, costUsd: 0 }),
+    resumeSession(loaded) {
+      resumedPayload = loaded;
+      currentContext = loaded.context;
+      return currentContext;
+    },
+  };
+  const reviewer = {
+    reset() { reviewerResetCount++; restoredThreadId = null; },
+    setThreadId(id) { restoredThreadId = id; },
+  };
+  const relay = createTelegramRelay({
+    api,
+    session,
+    audit: currentAudit,
+    reviewer,
+    auditDirs: [dir],
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // 1. /resume lists previous sessions (excluding current active audit file) with inline buttons
+  assert.ok(telegramBotCommands.some(c => c.command === 'resume'));
+  await relay.handleUpdate({ update_id: 401, message: { chat: { id: 42 }, from: { id: 42 }, text: '/resume' } });
+  const picker = api.sent.at(-1);
+  assert.match(picker.text, /abcd1234/);
+  assert.match(picker.text, /Implement dark mode toggle/);
+  assert.doesNotMatch(picker.text, /ffff9999/);
+  const buttons = picker.extra.reply_markup.inline_keyboard;
+  assert.equal(buttons.length, 2); // 1 session button + cancel button
+  const pickData = buttons[0][0].callback_data;
+  assert.match(pickData, /^res:[a-z0-9-]+:0$/i);
+
+  // 2. Tapping the session button resumes context and restores Codex reviewer thread
+  await relay.handleUpdate({
+    update_id: 402,
+    callback_query: {
+      id: 'cb-res-1',
+      from: { id: 42 },
+      data: pickData,
+      message: { message_id: picker.message_id, chat: { id: 42 } },
+    },
+  });
+  assert.equal(resumedPayload?.sessionId, 'abcd1234-1111-2222-3333-444444444444');
+  assert.equal(reviewerResetCount, 1);
+  assert.equal(restoredThreadId, 'thr_dark_99');
+  assert.match(api.edits.at(-1).text, /Resumed session.*abcd1234/s);
+
+  // 3. Direct /resume latest and /resume <idPrefix> work too
+  resumedPayload = null;
+  await relay.handleUpdate({ update_id: 403, message: { chat: { id: 42 }, from: { id: 42 }, text: '/resume abcd12' } });
+  assert.equal(resumedPayload?.sessionId, 'abcd1234-1111-2222-3333-444444444444');
+  assert.match(api.sent.at(-1).text, /Resumed session.*abcd1234/s);
+
+  // 4. Picker cancel button works cleanly
+  await relay.handleUpdate({ update_id: 404, message: { chat: { id: 42 }, from: { id: 42 }, text: '/resume' } });
+  const picker2 = api.sent.at(-1);
+  const cancelData = picker2.extra.reply_markup.inline_keyboard.at(-1)[0].callback_data;
+  await relay.handleUpdate({
+    update_id: 405,
+    callback_query: {
+      id: 'cb-res-cancel',
+      from: { id: 42 },
+      data: cancelData,
+      message: { message_id: picker2.message_id, chat: { id: 42 } },
+    },
+  });
+  assert.match(api.edits.at(-1).text, /Resume cancelled/);
+  await currentAudit.close();
+});

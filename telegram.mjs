@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CancelledError, display, effortLevels, formatUsageDetail, formatUsageStats, isCancelled, truncateLabel } from './agent.mjs';
-import { defaultAuditDir, defaultExportPath, exportAuditFile } from './audit.mjs';
+import { defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext } from './audit.mjs';
 import { compressionThreshold } from './context.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { collectUsageStats, parseStatsArgs, renderTelegramUsageStats } from './stats.mjs';
@@ -29,6 +29,7 @@ export const telegramBotCommands = [
   { command: 'review', description: 'Run or manage Codex/API code reviewer' },
   { command: 'audit', description: 'Audit log status, pause/resume, tag or export' },
   { command: 'compact', description: 'Summarize history to free context space' },
+  { command: 'resume', description: 'List or resume a previous session' },
   { command: 'cancel', description: 'Cancel active task and clear queue' },
   { command: 'reset', description: 'Clear conversation history' },
   { command: 'help', description: 'Show commands and usage' },
@@ -675,6 +676,8 @@ export function createTelegramRelay({
 } = {}) {
   const pendingApprovals = new Map();
   const pendingQuestions = new Map();
+  const pendingResumes = new Map();
+  let lastListedSessions = [];
   let feedbackButtons = Boolean(initialFeedbackButtons);
 
   function helpMessage() {
@@ -697,6 +700,7 @@ export function createTelegramRelay({
       '<code>/review</code> [focus|apply|auto|rounds|on|off|changes|always|manual|status|reset] — Codex code reviewer',
       '<code>/audit</code> [status|on|off|tag|note|export] — manage audit log',
       '<code>/compact</code> [focus] — summarize history to free context space',
+      '<code>/resume</code> [latest|all|id|number] — list or resume a previous session',
       '<code>/cancel</code> — cancel active task and clear queue',
       '<code>/reset</code> — clear conversation history',
       '<code>/help</code> — show this message',
@@ -1265,6 +1269,122 @@ export function createTelegramRelay({
       return true;
     }
 
+    const resumeCmd = normalized.match(/^\/resume(?:\s+([\s\S]+))?$/i);
+    if (resumeCmd) {
+      const arg = (resumeCmd[1] || '').trim();
+      const lower = arg.toLowerCase();
+      const dirs = Array.isArray(auditDirs) && auditDirs.length
+        ? auditDirs
+        : [...new Set([audit?.filePath ? dirname(audit.filePath) : null, defaultAuditDir()].filter(Boolean))];
+      const excludeFile = audit?.enabled ? audit.filePath : null;
+
+      const fetchSessions = async ({ allWorkspaces = false } = {}) => {
+        if (audit?.enabled && typeof audit.flush === 'function') await audit.flush();
+        if (allWorkspaces) {
+          const list = await listAuditSessions({ auditDirs: dirs, workspace: null, excludeFile, limit: 8 });
+          return { list, allWorkspaces: true };
+        }
+        const wsList = await listAuditSessions({ auditDirs: dirs, workspace: session.workspace || null, excludeFile, limit: 8 });
+        if (wsList.length) return { list: wsList, allWorkspaces: false };
+        const anyList = await listAuditSessions({ auditDirs: dirs, workspace: null, excludeFile, limit: 8 });
+        return { list: anyList, allWorkspaces: true };
+      };
+
+      if (!arg || lower === 'list' || lower === 'ls' || lower === 'all') {
+        try {
+          const { list, allWorkspaces } = await fetchSessions({ allWorkspaces: lower === 'all' });
+          if (!list.length) {
+            await api.sendMessage(chatId, 'No previous sessions found to resume.');
+            return true;
+          }
+          lastListedSessions = list;
+          const reqId = randomUUID().slice(0, 8);
+          pendingResumes.set(reqId, { sessions: list, allWorkspaces });
+          while (pendingResumes.size > 16) {
+            const oldestKey = pendingResumes.keys().next().value;
+            pendingResumes.delete(oldestKey);
+          }
+          const title = allWorkspaces ? 'Recent sessions (all workspaces)' : 'Recent sessions (this workspace)';
+          const lines = [`<b>${escapeHtml(title)}</b>`, ''];
+          const rows = [];
+          for (const [i, item] of list.entries()) {
+            const when = formatRelativeTime(item.updatedAt || item.startedAt);
+            const turnLabel = `${item.turns} ${item.turns === 1 ? 'turn' : 'turns'}${item.hadSummary ? ' + summary' : ''}`;
+            const meta = [
+              `<code>${escapeHtml(item.shortId)}</code>`,
+              escapeHtml(when),
+              escapeHtml(turnLabel),
+              ...(item.model ? [escapeHtml(item.model)] : []),
+            ].join(' · ');
+            const preview = item.lastPrompt || item.firstPrompt;
+            lines.push(`<b>${i + 1}.</b> ${meta}${preview ? `\n   <i>${escapeHtml(truncateLabel(display(preview), 90))}</i>` : ''}`);
+            const btnLabel = `${i + 1} · ${when} · ${item.turns}t${preview ? ' · ' + truncateLabel(display(preview), 28) : ''}`;
+            rows.push([{ text: truncateLabel(btnLabel, 60), callback_data: `res:${reqId}:${i}` }]);
+          }
+          rows.push([{ text: '❌ Cancel', callback_data: `res:${reqId}:cancel` }]);
+          await api.sendMessage(chatId, lines.join('\n'), {
+            format: 'html',
+            reply_markup: { inline_keyboard: rows },
+          });
+        } catch (error) {
+          await api.sendMessage(chatId, `❌ Failed to list sessions: ${display(redact(error.message))}`);
+        }
+        return true;
+      }
+
+      if (turnQueue.snapshot().busy) {
+        await api.sendMessage(chatId, 'Wait for the active task to finish (or /cancel it) before running /resume.');
+        return true;
+      }
+
+      try {
+        let resolvedTarget = arg;
+        if (/^#?\d+$/.test(arg)) {
+          const idx = Number(arg.replace(/^#/, ''));
+          if (!lastListedSessions.length) {
+            const { list } = await fetchSessions({ allWorkspaces: false });
+            lastListedSessions = list;
+          }
+          if (idx < 1 || idx > lastListedSessions.length) {
+            await api.sendMessage(chatId, `Session #${idx} not found (available: 1-${lastListedSessions.length || 0}). Send /resume to list sessions.`);
+            return true;
+          }
+          resolvedTarget = lastListedSessions[idx - 1].filePath;
+        }
+
+        const loaded = await loadAuditSessionContext(resolvedTarget, {
+          auditDirs: dirs,
+          workspace: session.workspace || null,
+          excludeFile,
+        });
+        if (typeof session.resumeSession === 'function') {
+          session.resumeSession(loaded);
+        } else if (typeof session.restoreContext === 'function') {
+          session.restoreContext(loaded.context);
+        }
+        reviewer?.reset?.();
+        if (loaded.reviewerThreadId) {
+          reviewer?.setThreadId?.(loaded.reviewerThreadId);
+        }
+        const ctx = session.getContext();
+        onPhase?.(null, ctx, session.getUsage?.());
+        const shortId = String(loaded.sessionId || '').slice(0, 8) || 'session';
+        const turnLabel = `${loaded.turnsRestored} ${loaded.turnsRestored === 1 ? 'turn' : 'turns'}${loaded.hadSummary ? ' + summary' : ''}`;
+        const summaryMsg = `✓ Resumed session ${shortId} · ${turnLabel} · ~${ctx.tokens.toLocaleString('en-US')} tokens`;
+        log(`[telegram] ${summaryMsg}`);
+        const detailLines = [
+          `<b>✓ Resumed session</b> <code>${escapeHtml(shortId)}</code>`,
+          `${escapeHtml(turnLabel)} · ~${ctx.tokens.toLocaleString('en-US')} tokens`,
+          ...(loaded.lastPrompt ? [`<i>Last prompt:</i> ${escapeHtml(truncateLabel(display(loaded.lastPrompt), 120))}`] : []),
+          ...(loaded.plan?.length ? [`<i>Checklist:</i> ${loaded.plan.length} ${loaded.plan.length === 1 ? 'step' : 'steps'} restored`] : []),
+        ];
+        await api.sendMessage(chatId, detailLines.join('\n'), { format: 'html' });
+      } catch (error) {
+        await api.sendMessage(chatId, `❌ Resume failed: ${display(redact(error.message))}`);
+      }
+      return true;
+    }
+
     const compactCmd = normalized.match(/^\/compact(?:\s+([\s\S]+))?$/i);
     if (compactCmd) {
       if (turnQueue.snapshot().busy) {
@@ -1783,6 +1903,73 @@ export function createTelegramRelay({
         await api.editMessageReplyMarkup(chatId, messageId, {
           inline_keyboard: [[{ text: '✓ Sent to Neon', callback_data: 'noop' }]],
         }).catch(() => {});
+      }
+      return;
+    }
+
+    const resumePickMatch = data.match(/^res:([a-zA-Z0-9_-]+):(cancel|\d+)$/);
+    if (resumePickMatch) {
+      const [, reqId, action] = resumePickMatch;
+      const entry = pendingResumes.get(reqId);
+      const chatId = query.message?.chat?.id;
+      const messageId = query.message?.message_id;
+      if (!entry) {
+        await api.answerCallbackQuery(queryId, 'Session list expired. Send /resume again.');
+        return;
+      }
+      if (action === 'cancel') {
+        pendingResumes.delete(reqId);
+        await api.answerCallbackQuery(queryId, 'Resume cancelled');
+        if (chatId && messageId) {
+          await api.editMessageText(chatId, messageId, 'Resume cancelled.').catch(() => {});
+        }
+        return;
+      }
+      if (turnQueue.snapshot().busy) {
+        await api.answerCallbackQuery(queryId, 'Wait for the active task to finish first.');
+        return;
+      }
+      const chosen = entry.sessions[Number(action)];
+      if (!chosen) {
+        await api.answerCallbackQuery(queryId, 'Invalid session selection.');
+        return;
+      }
+      try {
+        const dirs = Array.isArray(auditDirs) && auditDirs.length
+          ? auditDirs
+          : [...new Set([audit?.filePath ? dirname(audit.filePath) : null, defaultAuditDir()].filter(Boolean))];
+        const loaded = await loadAuditSessionContext(chosen.filePath, {
+          auditDirs: dirs,
+          workspace: session.workspace || null,
+          excludeFile: audit?.enabled ? audit.filePath : null,
+        });
+        if (typeof session.resumeSession === 'function') {
+          session.resumeSession(loaded);
+        } else if (typeof session.restoreContext === 'function') {
+          session.restoreContext(loaded.context);
+        }
+        reviewer?.reset?.();
+        if (loaded.reviewerThreadId) {
+          reviewer?.setThreadId?.(loaded.reviewerThreadId);
+        }
+        pendingResumes.delete(reqId);
+        const ctx = session.getContext();
+        onPhase?.(null, ctx, session.getUsage?.());
+        const shortId = String(loaded.sessionId || '').slice(0, 8) || chosen.shortId;
+        const turnLabel = `${loaded.turnsRestored} ${loaded.turnsRestored === 1 ? 'turn' : 'turns'}${loaded.hadSummary ? ' + summary' : ''}`;
+        log(`[telegram] ✓ Resumed session ${shortId} · ${turnLabel} · ~${ctx.tokens.toLocaleString('en-US')} tokens`);
+        await api.answerCallbackQuery(queryId, `Resumed ${shortId}`);
+        if (chatId && messageId) {
+          const detailLines = [
+            `<b>✓ Resumed session</b> <code>${escapeHtml(shortId)}</code>`,
+            `${escapeHtml(turnLabel)} · ~${ctx.tokens.toLocaleString('en-US')} tokens`,
+            ...(loaded.lastPrompt ? [`<i>Last prompt:</i> ${escapeHtml(truncateLabel(display(loaded.lastPrompt), 120))}`] : []),
+            ...(loaded.plan?.length ? [`<i>Checklist:</i> ${loaded.plan.length} ${loaded.plan.length === 1 ? 'step' : 'steps'} restored`] : []),
+          ];
+          await api.editMessageText(chatId, messageId, detailLines.join('\n'), { parse_mode: 'HTML' }).catch(() => {});
+        }
+      } catch (error) {
+        await api.answerCallbackQuery(queryId, `Resume failed: ${truncateLabel(display(redact(error.message)), 160)}`);
       }
       return;
     }

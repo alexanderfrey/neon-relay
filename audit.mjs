@@ -1728,11 +1728,16 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
       continue;
     }
 
-    if (type === 'session.reset') {
+    if (type === 'session.reset' || type === 'session.resumed') {
       segment.endedAt = ts || segment.endedAt;
       finalizeSegment();
       startSegment();
       segment.startedAt = ts || null;
+      if (type === 'session.resumed') {
+        segment.resumedFrom = data.resumedFrom || null;
+      } else {
+        segment.resumedFrom = null;
+      }
       continue;
     }
 
@@ -2269,7 +2274,7 @@ export function buildPreferencePairs(events) {
       if (systemInstruction) historyMessages.push({ role: 'system', content: systemInstruction });
       continue;
     }
-    if (type === 'session.reset') {
+    if (type === 'session.reset' || type === 'session.resumed') {
       historyMessages.length = 0;
       if (systemInstruction) historyMessages.push({ role: 'system', content: systemInstruction });
       continue;
@@ -2619,57 +2624,280 @@ export function defaultExportPath(auditFilePath, format = 'trajectories') {
   return join(dir, `${base}.${format}.jsonl`);
 }
 
-export async function loadAuditSessionContext(target = 'latest', { defaultDir = defaultAuditDir(), workspace = null } = {}) {
-  let filePath = null;
-  const rawTarget = String(target || 'latest').trim();
-  const isLatest = !rawTarget || rawTarget.toLowerCase() === 'latest';
+export function formatRelativeTime(isoOrMs, nowMs = Date.now()) {
+  const ts = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(String(isoOrMs || ''));
+  if (!Number.isFinite(ts)) return 'unknown';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 45) return 'just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  if (diffSec < 30 * 86400) return `${Math.floor(diffSec / 86400)}d ago`;
+  return new Date(ts).toISOString().slice(0, 10);
+}
 
-  if (isLatest) {
-    const dir = resolve(defaultDir);
+function isAuditLogFilename(name) {
+  return /\.(?:jsonl|ndjson)$/i.test(name) && !/\.(?:trajectories|shell|edit-steps|preference)\.jsonl$/i.test(name);
+}
+
+async function collectAuditCandidateFiles({ defaultDir = defaultAuditDir(), auditDirs = null, excludeFile = null } = {}) {
+  const rawDirs = Array.isArray(auditDirs) && auditDirs.length ? auditDirs : [defaultDir];
+  const uniqueDirs = [...new Set(rawDirs.filter(Boolean).map(d => resolve(d)))];
+  const excludedReal = excludeFile ? await realpath(excludeFile).catch(() => resolve(excludeFile)) : null;
+  const seenFiles = new Set();
+  const files = [];
+
+  for (const dir of uniqueDirs) {
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
     } catch {
-      throw Error(`No audit logs found in ${dir}.`);
+      continue;
     }
-    const candidates = entries
-      .filter(e => e.isFile() && /\.(?:jsonl|ndjson)$/i.test(e.name) && !/\.(?:trajectories|shell|edit-steps|preference)\.jsonl$/i.test(e.name))
-      .map(e => join(dir, e.name))
-      .sort()
-      .reverse();
-    if (!candidates.length) {
-      throw Error(`No audit sessions found in ${dir}.`);
+    for (const entry of entries) {
+      if (!entry.isFile() || !isAuditLogFilename(entry.name)) continue;
+      const fullPath = join(dir, entry.name);
+      const real = await realpath(fullPath).catch(() => resolve(fullPath));
+      if (excludedReal && real === excludedReal) continue;
+      if (seenFiles.has(real)) continue;
+      seenFiles.add(real);
+      const info = await stat(fullPath).catch(() => null);
+      files.push({
+        filePath: fullPath,
+        name: entry.name,
+        mtimeMs: info?.mtimeMs ?? 0,
+      });
     }
-    const targetWorkspaceReal = workspace ? await realpath(workspace).catch(() => resolve(workspace)) : null;
-    for (const candidate of candidates) {
-      const raw = await readFile(candidate, 'utf8').catch(() => '');
-      const events = parseAuditJsonl(raw);
-      if (!events.length || !String(events[0]?.schema || '').startsWith('neon.audit.')) continue;
-      if (targetWorkspaceReal) {
-        const startEvent = events.find(e => e.type === 'session.start');
-        const loggedWs = startEvent?.data?.environment?.workspace;
-        if (loggedWs) {
-          const loggedReal = await realpath(loggedWs).catch(() => resolve(loggedWs));
-          if (loggedReal !== targetWorkspaceReal) continue;
-        }
-      }
-      filePath = candidate;
+  }
+
+  // Sort newest first: prefer timestamp-prefixed audit names, then mtime descending.
+  files.sort((a, b) => {
+    const aIso = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}Z_/.test(a.name);
+    const bIso = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}Z_/.test(b.name);
+    if (aIso && bIso && a.name !== b.name) return b.name.localeCompare(a.name);
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+    return b.name.localeCompare(a.name);
+  });
+  return files;
+}
+
+function extractUserPartsPreview(parts, fallbackLabel = '') {
+  const userParts = Array.isArray(parts) ? parts : [];
+  const text = userParts
+    .map(p => (typeof p?.text === 'string' ? p.text : p?.inlineData ? `[attachment: ${p.inlineData.mimeType || 'media'}]` : ''))
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return text || String(fallbackLabel || '').replace(/\s+/g, ' ').trim();
+}
+
+function summarizeAuditEvents(events, filePath, mtimeMs = 0) {
+  if (!events.length || !String(events[0]?.schema || '').startsWith('neon.audit.')) return null;
+  const sessionStart = events.find(e => e.type === 'session.start');
+  let startIdx = 0;
+  let resumedFrom = sessionStart?.data?.resumedFrom || null;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i]?.type === 'session.reset' || events[i]?.type === 'session.resumed') {
+      startIdx = i + 1;
+      resumedFrom = events[i]?.type === 'session.resumed' ? (events[i]?.data?.resumedFrom || null) : null;
       break;
     }
+  }
+  const activeEvents = events.slice(startIdx);
+  let hadSummary = false;
+  let planCount = 0;
+  const turnMap = new Map();
+  const turnOrder = [];
+
+  for (const ev of activeEvents) {
+    if (!ev || typeof ev !== 'object') continue;
+    const { type, data = {} } = ev;
+    const turnId = ev.turnId ?? null;
+    if (type === 'context.compressed' && typeof data.summary === 'string' && data.summary.trim()) {
+      hadSummary = true;
+    } else if (type === 'plan.updated' && Array.isArray(data.steps)) {
+      planCount = data.steps.length;
+    } else if (type === 'turn.start' && turnId !== null) {
+      const prompt = extractUserPartsPreview(data.parts, data.label);
+      const entry = { prompt, hasOutcome: false };
+      turnMap.set(turnId, entry);
+      turnOrder.push(entry);
+    } else if (turnId !== null) {
+      const entry = turnMap.get(turnId);
+      if (!entry) continue;
+      if (type === 'tool.result') entry.hasOutcome = true;
+      else if (type === 'file.changes' && Array.isArray(data.files) && data.files.length) entry.hasOutcome = true;
+      else if (type === 'model.response' && typeof data.text === 'string' && data.text.trim()) entry.hasOutcome = true;
+      else if (type === 'turn.end') {
+        if ((typeof data.finalReply === 'string' && data.finalReply.trim()) || (data.status && data.status !== 'completed')) {
+          entry.hasOutcome = true;
+        }
+      }
+    }
+  }
+
+  const resumableTurns = turnOrder.filter(t => t.prompt && t.hasOutcome);
+  const firstPrompt = resumableTurns[0]?.prompt || turnOrder.find(t => t.prompt)?.prompt || '';
+  const lastPrompt = resumableTurns.at(-1)?.prompt || turnOrder.filter(t => t.prompt).at(-1)?.prompt || '';
+  const sessionId = sessionStart?.sessionId || events[0]?.sessionId || basename(filePath, extname(filePath));
+  const startedAt = sessionStart?.ts || events[0]?.ts || (mtimeMs ? new Date(mtimeMs).toISOString() : null);
+  const updatedAt = events.at(-1)?.ts || startedAt;
+
+  return {
+    filePath,
+    sessionId,
+    shortId: String(sessionId).slice(0, 8),
+    startedAt,
+    updatedAt,
+    workspace: sessionStart?.data?.environment?.workspace || null,
+    model: sessionStart?.data?.model || null,
+    provider: sessionStart?.data?.provider || null,
+    turns: resumableTurns.length,
+    hadSummary,
+    resumedFrom,
+    planCount,
+    firstPrompt: firstPrompt.slice(0, 140),
+    lastPrompt: lastPrompt.slice(0, 140),
+  };
+}
+
+export async function listAuditSessions({
+  defaultDir = defaultAuditDir(),
+  auditDirs = null,
+  workspace = null,
+  excludeFile = null,
+  limit = 10,
+  includeEmpty = false,
+} = {}) {
+  const candidates = await collectAuditCandidateFiles({ defaultDir, auditDirs, excludeFile });
+  const targetWorkspaceReal = workspace ? await realpath(workspace).catch(() => resolve(workspace)) : null;
+  const maxItems = Math.max(1, Number(limit) || 10);
+  const sessions = [];
+
+  for (const candidate of candidates) {
+    const raw = await readFile(candidate.filePath, 'utf8').catch(() => '');
+    const events = parseAuditJsonl(raw);
+    const info = summarizeAuditEvents(events, candidate.filePath, candidate.mtimeMs);
+    if (!info) continue;
+    const isResumable = info.turns > 0 || info.hadSummary || Boolean(info.resumedFrom?.filePath);
+    if (!includeEmpty && !isResumable) continue;
+    if (targetWorkspaceReal) {
+      if (!info.workspace) continue;
+      const loggedReal = await realpath(info.workspace).catch(() => resolve(info.workspace));
+      if (loggedReal !== targetWorkspaceReal) continue;
+    }
+    sessions.push(info);
+    if (sessions.length >= maxItems) break;
+  }
+
+  return sessions;
+}
+
+export async function loadAuditSessionContext(target = 'latest', {
+  defaultDir = defaultAuditDir(),
+  auditDirs = null,
+  workspace = null,
+  excludeFile = null,
+  _visited = null,
+} = {}) {
+  let filePath = null;
+  const rawTarget = String(target || 'latest').trim();
+  const isLatest = !rawTarget || rawTarget.toLowerCase() === 'latest' || rawTarget.toLowerCase() === 'last';
+
+  if (isLatest) {
+    const candidates = await collectAuditCandidateFiles({ defaultDir, auditDirs, excludeFile });
+    if (!candidates.length) {
+      const dirLabel = Array.isArray(auditDirs) && auditDirs.length ? auditDirs.join(', ') : resolve(defaultDir);
+      throw Error(`No audit sessions found in ${dirLabel}.`);
+    }
+    const targetWorkspaceReal = workspace ? await realpath(workspace).catch(() => resolve(workspace)) : null;
+    let firstValidAny = null;
+    let firstValidWorkspace = null;
+    let firstResumableAny = null;
+
+    for (const candidate of candidates) {
+      const raw = await readFile(candidate.filePath, 'utf8').catch(() => '');
+      const events = parseAuditJsonl(raw);
+      const summary = summarizeAuditEvents(events, candidate.filePath, candidate.mtimeMs);
+      if (!summary) continue;
+      const isResumable = summary.turns > 0 || summary.hadSummary || Boolean(summary.resumedFrom?.filePath);
+      if (!firstValidAny) firstValidAny = candidate.filePath;
+      if (isResumable && !firstResumableAny) firstResumableAny = candidate.filePath;
+
+      if (targetWorkspaceReal) {
+        let wsMatches = false;
+        if (!summary.workspace) {
+          wsMatches = true;
+        } else {
+          const loggedReal = await realpath(summary.workspace).catch(() => resolve(summary.workspace));
+          wsMatches = loggedReal === targetWorkspaceReal;
+        }
+        if (wsMatches) {
+          if (!firstValidWorkspace) firstValidWorkspace = candidate.filePath;
+          if (isResumable) {
+            filePath = candidate.filePath;
+            break;
+          }
+        }
+      } else if (isResumable) {
+        filePath = candidate.filePath;
+        break;
+      }
+    }
     if (!filePath) {
-      filePath = candidates[0];
+      filePath = firstValidWorkspace || firstResumableAny || firstValidAny || candidates[0].filePath;
     }
   } else {
     const resolved = resolve(rawTarget);
-    const info = await stat(resolved);
-    if (info.isDirectory()) {
-      return loadAuditSessionContext('latest', { defaultDir: resolved, workspace });
+    let info = null;
+    try {
+      info = await stat(resolved);
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
     }
-    if (!info.isFile()) {
-      throw Error('Resume target must be an audit JSONL file or directory.');
+    if (info) {
+      if (info.isDirectory()) {
+        return loadAuditSessionContext('latest', { defaultDir: resolved, workspace, excludeFile, _visited });
+      }
+      if (!info.isFile()) {
+        throw Error('Resume target must be an audit JSONL file or directory.');
+      }
+      filePath = resolved;
+    } else {
+      // Try matching by session ID prefix or filename inside audit directories.
+      const candidates = await collectAuditCandidateFiles({ defaultDir, auditDirs, excludeFile });
+      const needle = rawTarget.toLowerCase();
+      const matches = [];
+      for (const candidate of candidates) {
+        const nameLower = candidate.name.toLowerCase();
+        const raw = await readFile(candidate.filePath, 'utf8').catch(() => '');
+        const events = parseAuditJsonl(raw);
+        const summary = summarizeAuditEvents(events, candidate.filePath, candidate.mtimeMs);
+        if (!summary) continue;
+        const idLower = String(summary.sessionId || '').toLowerCase();
+        if (idLower === needle || nameLower === needle) {
+          matches.length = 0;
+          matches.push(summary);
+          break;
+        }
+        if (idLower.startsWith(needle) || nameLower.includes(needle)) {
+          matches.push(summary);
+        }
+      }
+      if (matches.length === 1) {
+        filePath = matches[0].filePath;
+      } else if (matches.length > 1) {
+        const preview = matches.slice(0, 4).map(m => m.shortId).join(', ');
+        throw Error(`Ambiguous session "${rawTarget}" — matches ${preview}. Use a longer ID or list index.`);
+      } else {
+        throw Error(`No audit session matching "${rawTarget}" found.`);
+      }
     }
-    filePath = resolved;
   }
+
+  const realFilePath = await realpath(filePath).catch(() => resolve(filePath));
+  const visited = _visited instanceof Set ? _visited : new Set();
+  visited.add(realFilePath);
 
   const raw = await readFile(filePath, 'utf8');
   const events = parseAuditJsonl(raw);
@@ -2677,11 +2905,15 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
     throw Error(`Audit file ${filePath} is empty.`);
   }
 
-  // Keep only events after the last session.reset.
+  // Keep only events after the last session.reset or session.resumed.
   let startIdx = 0;
+  let midResumedFrom = null;
   for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i]?.type === 'session.reset') {
+    if (events[i]?.type === 'session.reset' || events[i]?.type === 'session.resumed') {
       startIdx = i + 1;
+      if (events[i]?.type === 'session.resumed') {
+        midResumedFrom = events[i]?.data?.resumedFrom || null;
+      }
       break;
     }
   }
@@ -2711,6 +2943,30 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
 
   const contents = [];
   let hasSummary = false;
+  let inheritedTurns = 0;
+  let inheritedLastPrompt = '';
+
+  // If this segment began with a mid-session /resume and was not later compacted, chain-restore parent context (bounded depth).
+  if (!summaryText && midResumedFrom?.filePath && visited.size < 4) {
+    const parentReal = await realpath(midResumedFrom.filePath).catch(() => resolve(midResumedFrom.filePath));
+    if (!visited.has(parentReal)) {
+      const parent = await loadAuditSessionContext(midResumedFrom.filePath, {
+        defaultDir,
+        auditDirs,
+        workspace,
+        _visited: visited,
+      }).catch(() => null);
+      if (parent?.context?.contents?.length) {
+        contents.push(...parent.context.contents);
+        hasSummary = Boolean(parent.hadSummary);
+        inheritedTurns = parent.turnsRestored || 0;
+        inheritedLastPrompt = parent.lastPrompt || '';
+        if (!restoredPlan.length && parent.plan?.length) restoredPlan = parent.plan;
+        if (!restoredReviewerThreadId && parent.reviewerThreadId) restoredReviewerThreadId = parent.reviewerThreadId;
+      }
+    }
+  }
+
   if (summaryText) {
     contents.push({ role: 'user', parts: [{ text: 'Recall the summary of our earlier conversation.' }] });
     contents.push({ role: 'model', parts: [{ text: summaryText }] });
@@ -2770,7 +3026,8 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
     }
   }
 
-  let turnsRestored = 0;
+  let turnsRestored = inheritedTurns;
+  let lastPrompt = inheritedLastPrompt;
   for (let idx = 0; idx < turnOrder.length; idx++) {
     const turn = turnOrder[idx];
     if (!turn.userText) continue;
@@ -2793,6 +3050,7 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
     contents.push({ role: 'user', parts: [{ text: turn.userText }] });
     contents.push({ role: 'model', parts: [{ text: replyBlocks.join('\n\n') }] });
     turnsRestored++;
+    lastPrompt = turn.userText.replace(/\s+/g, ' ').trim().slice(0, 140);
   }
 
   if (restoredPlan.length) {
@@ -2811,6 +3069,12 @@ export async function loadAuditSessionContext(target = 'latest', { defaultDir = 
     hadSummary: hasSummary,
     plan: restoredPlan,
     reviewerThreadId: restoredReviewerThreadId,
+    model: sessionStart?.data?.model || null,
+    provider: sessionStart?.data?.provider || null,
+    workspace: sessionStart?.data?.environment?.workspace || null,
+    startedAt: sessionStart?.ts || events[0]?.ts || null,
+    updatedAt: events.at(-1)?.ts || sessionStart?.ts || null,
+    lastPrompt,
     context: {
       contents,
       tokens: estTokens,

@@ -21,6 +21,8 @@ import {
   defaultExportPath,
   editStepSchemaVersion,
   exportAuditFile,
+  formatRelativeTime,
+  listAuditSessions,
   loadAuditSessionContext,
   parseAuditJsonl,
   preferencePairSchemaVersion,
@@ -1399,4 +1401,113 @@ test('audit captures subagent traces, background exits, loopGuard, turn usage, n
   assert.ok(Array.isArray(undoPair.contextMessages) && undoPair.contextMessages.length >= 2);
   assert.equal(undoPair.rejected.turnId, 1);
   assert.equal(undoPair.chosen.turnId, 2);
+});
+
+test('listAuditSessions, ID-prefix resolution, excludeFile, and mid-session session.resumeSession work end-to-end', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'neon-resume-list-'));
+  const auditDir = join(root, 'audit');
+  const wsA = join(root, 'ws-a');
+  const wsB = join(root, 'ws-b');
+  await mkdir(auditDir, { recursive: true });
+  await mkdir(wsA, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const logA1 = join(auditDir, '2026-04-01_10-00-00Z_aaaa1111.jsonl');
+  const a1 = createAuditLogger({ filePath: logA1, sessionId: 'aaaa1111-0000-0000-0000-000000000001' });
+  a1.record('session.start', { model: 'gemini-4-neon', provider: 'gemini', environment: { workspace: wsA } });
+  a1.record('turn.start', { parts: [{ text: 'Fix auth redirect bug' }] }, { turnId: 1 });
+  a1.record('model.response', { text: 'Fixed the auth redirect.', toolCalls: [] }, { turnId: 1, round: 1 });
+  a1.record('turn.end', { status: 'completed', finalReply: 'Fixed the auth redirect.' }, { turnId: 1 });
+  a1.record('plan.updated', { steps: [{ step: 'Verify redirect', status: 'in_progress' }] }, { turnId: 1 });
+  a1.record('review.result', { reviewId: 1, turnIds: [1], backend: 'codex', threadId: 'thr_a1_codex', verdict: 'lgtm', text: 'VERDICT: LGTM' });
+  await a1.close();
+
+  const logB1 = join(auditDir, '2026-04-02_10-00-00Z_bbbb2222.jsonl');
+  const b1 = createAuditLogger({ filePath: logB1, sessionId: 'bbbb2222-0000-0000-0000-000000000002' });
+  b1.record('session.start', { model: 'claude-sonnet-4', provider: 'openrouter', environment: { workspace: wsB } });
+  b1.record('turn.start', { parts: [{ text: 'Add billing webhook' }] }, { turnId: 1 });
+  b1.record('model.response', { text: 'Added billing webhook.', toolCalls: [] }, { turnId: 1, round: 1 });
+  b1.record('turn.end', { status: 'completed', finalReply: 'Added billing webhook.' }, { turnId: 1 });
+  await b1.close();
+
+  const logEmpty = join(auditDir, '2026-04-03_10-00-00Z_cccc3333.jsonl');
+  const c1 = createAuditLogger({ filePath: logEmpty, sessionId: 'cccc3333-0000-0000-0000-000000000003' });
+  c1.record('session.start', { model: 'gemini-4-neon', provider: 'gemini', environment: { workspace: wsA } });
+  await c1.close();
+
+  const logCurrent = join(auditDir, '2026-04-04_10-00-00Z_dddd4444.jsonl');
+  const currentAudit = createAuditLogger({ filePath: logCurrent, sessionId: 'dddd4444-0000-0000-0000-000000000004' });
+  currentAudit.record('session.start', { model: 'gemini-4-neon', provider: 'gemini', environment: { workspace: wsA } });
+  currentAudit.record('turn.start', { parts: [{ text: 'Unrelated draft prompt' }] }, { turnId: 1 });
+  currentAudit.record('model.response', { text: 'Draft reply.', toolCalls: [] }, { turnId: 1, round: 1 });
+  currentAudit.record('turn.end', { status: 'completed', finalReply: 'Draft reply.' }, { turnId: 1 });
+  await currentAudit.flush();
+
+  // 1. listAuditSessions filters by workspace, excludes current active file, and skips empty sessions
+  const wsSessions = await listAuditSessions({ auditDirs: [auditDir], workspace: wsA, excludeFile: logCurrent });
+  assert.equal(wsSessions.length, 1);
+  assert.equal(wsSessions[0].shortId, 'aaaa1111');
+  assert.equal(wsSessions[0].turns, 1);
+  assert.equal(wsSessions[0].lastPrompt, 'Fix auth redirect bug');
+
+  const allSessions = await listAuditSessions({ auditDirs: [auditDir], workspace: null, excludeFile: logCurrent });
+  assert.equal(allSessions.length, 2);
+  assert.equal(allSessions[0].shortId, 'bbbb2222');
+  assert.equal(allSessions[1].shortId, 'aaaa1111');
+
+  // 2. loadAuditSessionContext resolves 'latest' skipping current & empty, and resolves by session ID prefix
+  const latestA = await loadAuditSessionContext('latest', { auditDirs: [auditDir], workspace: wsA, excludeFile: logCurrent });
+  assert.equal(latestA.sessionId, 'aaaa1111-0000-0000-0000-000000000001');
+  assert.equal(latestA.reviewerThreadId, 'thr_a1_codex');
+  assert.equal(latestA.plan.length, 1);
+
+  const byPrefix = await loadAuditSessionContext('bbbb22', { auditDirs: [auditDir], workspace: wsA, excludeFile: logCurrent });
+  assert.equal(byPrefix.sessionId, 'bbbb2222-0000-0000-0000-000000000002');
+  assert.equal(byPrefix.lastPrompt, 'Add billing webhook');
+
+  await assert.rejects(
+    () => loadAuditSessionContext('zzzz9999', { auditDirs: [auditDir], workspace: wsA, excludeFile: logCurrent }),
+    /No audit session matching/i,
+  );
+
+  // 3. Mid-session session.resumeSession replaces context, restores plan, records session.resumed,
+  //    starts a clean trajectory segment, and chains parent context on subsequent resume!
+  const session = createAgentSession({
+    key: 'test-key',
+    workspace: wsA,
+    audit: currentAudit,
+    fetchImpl: async () => new Response('', { status: 500 }),
+  });
+  session.resumeSession(latestA);
+  assert.equal(session.getPlan().length, 1);
+  assert.equal(session.getPlan()[0].step, 'Verify redirect');
+  assert.ok(session.getContext().contents.length >= 2);
+
+  currentAudit.record('turn.start', { parts: [{ text: 'Continue with redirect test' }] }, { turnId: 2 });
+  currentAudit.record('model.response', { text: 'Added redirect test.', toolCalls: [] }, { turnId: 2, round: 1 });
+  currentAudit.record('turn.end', { status: 'completed', finalReply: 'Added redirect test.' }, { turnId: 2 });
+  await currentAudit.close();
+
+  const events = parseAuditJsonl(await readFile(logCurrent, 'utf8'));
+  assert.ok(events.some(e => e.type === 'session.resumed' && e.data.resumedFrom?.sessionId === 'aaaa1111-0000-0000-0000-000000000001'));
+
+  const trajectories = buildTrajectories(events);
+  assert.equal(trajectories.length, 2);
+  assert.equal(trajectories[0].resumedFrom, null);
+  assert.equal(trajectories[1].resumedFrom?.sessionId, 'aaaa1111-0000-0000-0000-000000000001');
+
+  const chained = await loadAuditSessionContext(logCurrent);
+  assert.equal(chained.turnsRestored, 2);
+  assert.equal(chained.lastPrompt, 'Continue with redirect test');
+  assert.equal(chained.reviewerThreadId, 'thr_a1_codex');
+  assert.match(JSON.stringify(chained.context.contents), /Fix auth redirect bug/);
+  assert.doesNotMatch(JSON.stringify(chained.context.contents), /Unrelated draft prompt/);
+
+  // 4. formatRelativeTime produces readable labels
+  const now = Date.parse('2026-04-05T12:00:00Z');
+  assert.equal(formatRelativeTime(now - 10_000, now), 'just now');
+  assert.equal(formatRelativeTime(now - 5 * 60_000, now), '5m ago');
+  assert.equal(formatRelativeTime(now - 3 * 3600_000, now), '3h ago');
+  assert.equal(formatRelativeTime(now - 4 * 86400_000, now), '4d ago');
 });

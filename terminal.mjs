@@ -733,6 +733,7 @@ export function helpText(output) {
     ['/review [cmd]', 'Run Codex/API reviewer, apply feedback, or change review mode'],
     ['/audit [cmd]', 'Inspect, pause/resume, tag, or export the session audit log'],
     ['/compact [focus]', 'Summarize conversation history to free context space'],
+    ['/resume [target]', 'List or resume a previous session (latest, number, id, or file)'],
     ['/cancel', 'Cancel the active turn and clear queued instructions'],
     ['/voice [seconds]', 'Record a message (default 10s; Enter to stop)'],
     ['/reset', 'Cancel active work and clear the conversation'],

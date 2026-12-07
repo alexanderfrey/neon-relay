@@ -42,8 +42,16 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
 echo "Downloading ${ASSET} from ${REPO} (${VERSION})..."
-curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+if ! curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"; then
+  echo "Failed to download ${ASSET} from ${BASE_URL}/${ASSET}." >&2
+  echo "Check https://github.com/${REPO}/releases or install via npm:" >&2
+  echo "  npm install -g github:${REPO}" >&2
+  exit 1
+fi
+if ! curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
+  echo "Failed to download SHA256SUMS.txt from ${BASE_URL}/SHA256SUMS.txt." >&2
+  exit 1
+fi
 
 EXPECTED_HASH="$(awk -v name="$ASSET" '$2 == name || $2 == "*" name { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
 if [ -z "$EXPECTED_HASH" ]; then

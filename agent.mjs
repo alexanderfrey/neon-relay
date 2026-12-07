@@ -3464,6 +3464,36 @@ export function createAgentSession({
       onStateChange?.();
       return context;
     },
+    resumeSession(resumed) {
+      if (!resumed || !resumed.context || !Array.isArray(resumed.context.contents)) {
+        throw Error('Invalid resumed session payload.');
+      }
+      const previous = context;
+      bgCompactor.cancel();
+      pendingSteers.length = 0;
+      readFileStates.clear();
+      turnCheckpoints.length = 0;
+      snapshotCache.snapshot = null;
+      snapshotCache.previous = null;
+      currentPlan = Array.isArray(resumed.plan)
+        ? resumed.plan.map(item => ({ step: String(item.step || '').trim(), status: String(item.status || 'pending') })).filter(i => i.step)
+        : [];
+      context = resumed.context;
+      audit?.record('session.resumed', {
+        previousTokens: previous.tokens,
+        previousHadSummary: previous.hasSummary,
+        resumedFrom: {
+          sessionId: resumed.sessionId || null,
+          filePath: resumed.filePath || null,
+          turnsRestored: resumed.turnsRestored ?? 0,
+          hadSummary: Boolean(resumed.hadSummary),
+        },
+        tokensRestored: context.tokens,
+        planCount: currentPlan.length,
+      });
+      onStateChange?.();
+      return context;
+    },
     getEffort: () => effort,
     setEffort(next) {
       const parsed = parseEffort(next);

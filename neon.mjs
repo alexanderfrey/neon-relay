@@ -24,7 +24,7 @@ import {
   resolveBackendConfig,
   truncateLabel,
 } from './agent.mjs';
-import { captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, loadAuditSessionContext, resolveAuditTarget } from './audit.mjs';
+import { captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, resolveAuditTarget } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { collectUsageStats, parseStatsArgs, renderUsageChart } from './stats.mjs';
@@ -546,6 +546,7 @@ async function main() {
   let voiceCancel = null;
   let voiceDone = null;
   let compactCancel = null;
+  let resumeCancel = null;
   let singleShotCancel = null;
   let singleShotSignal = null;
   let pendingAutoFix = null;
@@ -560,6 +561,11 @@ async function main() {
     if (compactCancel) {
       lastIdleInterrupt = 0;
       compactCancel();
+      return;
+    }
+    if (resumeCancel) {
+      lastIdleInterrupt = 0;
+      resumeCancel();
       return;
     }
     if (singleShotCancel) {
@@ -740,6 +746,7 @@ async function main() {
   if (baseline) audit.record('workspace.baseline', baseline);
 
   let compressionNotice = null;
+  let lastListedSessions = [];
   const collapsedStore = [];
   function rememberCollapsed(title, content) {
     const id = (collapsedStore.at(-1)?.id || 0) + 1;
@@ -1518,6 +1525,11 @@ async function main() {
       compactCancel();
       return;
     }
+    if (resumeCancel) {
+      lastIdleInterrupt = 0;
+      resumeCancel();
+      return;
+    }
     if (approvalActive) {
       lastIdleInterrupt = 0;
       turnQueue.cancelActive({ clearQueue: true });
@@ -2039,6 +2051,152 @@ async function main() {
         statusContext = session.getContext();
         refreshFooter(statusContext, idlePhase(), session.getUsage());
         log(ui.success('✓') + ' Conversation cleared.');
+        continue;
+      }
+      const resumeCmd = line.match(/^\/resume(?:\s+([\s\S]+))?$/i);
+      if (resumeCmd) {
+        const arg = (resumeCmd[1] || '').trim();
+        const lower = arg.toLowerCase();
+        const resumeAuditDirs = [...new Set([
+          audit.filePath ? dirname(audit.filePath) : null,
+          defaultAuditDir({ ...localEnv, ...process.env }),
+        ].filter(Boolean))];
+        const excludeFile = audit.enabled ? audit.filePath : null;
+
+        const fetchResumeList = async ({ allWorkspaces = false } = {}) => {
+          if (audit.enabled) await audit.flush();
+          if (allWorkspaces) {
+            const list = await listAuditSessions({ auditDirs: resumeAuditDirs, workspace: null, excludeFile, limit: 10 });
+            return { list, allWorkspaces: true };
+          }
+          const wsList = await listAuditSessions({ auditDirs: resumeAuditDirs, workspace, excludeFile, limit: 10 });
+          if (wsList.length) return { list: wsList, allWorkspaces: false };
+          const anyList = await listAuditSessions({ auditDirs: resumeAuditDirs, workspace: null, excludeFile, limit: 10 });
+          return { list: anyList, allWorkspaces: true };
+        };
+
+        const renderResumeList = (list, { allWorkspaces = false } = {}) => {
+          const header = allWorkspaces ? 'Recent sessions (all workspaces)' : 'Recent sessions (this workspace)';
+          log('  ' + ui.accent(header));
+          for (const [i, item] of list.entries()) {
+            const when = formatRelativeTime(item.updatedAt || item.startedAt);
+            const turnLabel = `${item.turns} ${item.turns === 1 ? 'turn' : 'turns'}${item.hadSummary ? ' + summary' : ''}`;
+            const meta = [
+              item.shortId,
+              when,
+              turnLabel,
+              ...(item.model ? [item.model] : []),
+              ...(allWorkspaces && item.workspace ? [display(item.workspace)] : []),
+            ].join(' · ');
+            log('  ' + ui.accent(`${i + 1})`) + ' ' + ui.muted(meta));
+            const preview = item.lastPrompt || item.firstPrompt;
+            if (preview) {
+              log('     ' + truncateLabel(display(preview), Math.max(40, (process.stderr.columns || 80) - 8)));
+            }
+          }
+        };
+
+        const applyResumed = loaded => {
+          compressionNotice = null;
+          collapsedStore.length = 0;
+          session.resumeSession(loaded);
+          reviewer.reset();
+          if (loaded.reviewerThreadId) {
+            reviewer.setThreadId(loaded.reviewerThreadId);
+          }
+          statusContext = session.getContext();
+          statusUsage = session.getUsage();
+          refreshFooter(statusContext, idlePhase(), statusUsage);
+          const shortId = String(loaded.sessionId || '').slice(0, 8) || display(loaded.filePath);
+          const turnLabel = `${loaded.turnsRestored} ${loaded.turnsRestored === 1 ? 'turn' : 'turns'}${loaded.hadSummary ? ' + summary' : ''}`;
+          log(ui.success('✓') + ` Resumed session ${shortId} · ${turnLabel} · ~${statusContext.tokens.toLocaleString('en-US')} tokens`);
+          if (loaded.lastPrompt) {
+            log('  ' + ui.muted(`last prompt · "${truncateLabel(display(loaded.lastPrompt), 96)}"`));
+          }
+          if (loaded.plan?.length) {
+            log('  ' + ui.muted(`checklist · ${loaded.plan.length} ${loaded.plan.length === 1 ? 'step' : 'steps'} restored`));
+          }
+          if (loaded.reviewerThreadId) {
+            log('  ' + ui.muted(`reviewer · restored Codex thread ${loaded.reviewerThreadId.slice(0, 8)}`));
+          }
+        };
+
+        if (lower === 'list' || lower === 'ls' || lower === 'all') {
+          const { list, allWorkspaces } = await fetchResumeList({ allWorkspaces: lower === 'all' });
+          if (!list.length) {
+            log('  ' + ui.muted('No previous sessions found to resume.'));
+            continue;
+          }
+          lastListedSessions = list;
+          renderResumeList(list, { allWorkspaces });
+          log('  ' + ui.muted('Use /resume <number|id|latest|file> to load a session.'));
+          continue;
+        }
+
+        if (turnQueue.snapshot().busy) {
+          log(ui.attention('Busy') + '  Wait for the active task to finish (or /cancel it) before running /resume. (Use /resume list to browse.)');
+          continue;
+        }
+
+        try {
+          let target = arg;
+          if (!arg) {
+            const { list, allWorkspaces } = await fetchResumeList({ allWorkspaces: false });
+            if (!list.length) {
+              log('  ' + ui.muted('No previous sessions found to resume.'));
+              continue;
+            }
+            lastListedSessions = list;
+            renderResumeList(list, { allWorkspaces });
+            const pickController = new AbortController();
+            resumeCancel = () => pickController.abort(new CancelledError('Resume cancelled.'));
+            let picked = '';
+            try {
+              const pickPrompt = ui.attention('Resume') + ' ' + ui.muted(`[1-${list.length}, latest, or Enter to cancel]`) + ' ';
+              live.setPromptVisible(true);
+              picked = await ask(pickPrompt, pickController.signal);
+              live.setPromptVisible(false);
+            } catch (error) {
+              live.setPromptVisible(false);
+              if (isCancelled(error, pickController.signal) || pickController.signal.aborted) {
+                log('  ' + ui.muted('Resume cancelled.'));
+                continue;
+              }
+              throw error;
+            } finally {
+              resumeCancel = null;
+            }
+            const choice = picked.trim();
+            if (!choice || /^(?:q|quit|cancel|n|no)$/i.test(choice)) {
+              log('  ' + ui.muted('Resume cancelled.'));
+              continue;
+            }
+            target = choice;
+          }
+
+          let resolvedTarget = target;
+          if (/^#?\d+$/.test(target)) {
+            const idx = Number(target.replace(/^#/, ''));
+            if (!lastListedSessions.length) {
+              const { list } = await fetchResumeList({ allWorkspaces: false });
+              lastListedSessions = list;
+            }
+            if (idx < 1 || idx > lastListedSessions.length) {
+              log(ui.error('Error') + `  Session #${idx} not found (available: 1-${lastListedSessions.length || 0}). Run /resume list.`);
+              continue;
+            }
+            resolvedTarget = lastListedSessions[idx - 1].filePath;
+          }
+
+          const loaded = await loadAuditSessionContext(resolvedTarget, {
+            auditDirs: resumeAuditDirs,
+            workspace,
+            excludeFile,
+          });
+          applyResumed(loaded);
+        } catch (error) {
+          log(ui.error('Error') + '  ' + display(redact(error.message)));
+        }
         continue;
       }
       const steerCmd = line.match(/^\/steer(?:\s+([\s\S]+))?$/i);

@@ -326,6 +326,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |
 | `/voice [seconds]` | ✓ | — | Record audio from default macOS mic (1–60s, default 10s; Enter/Space to send) |
 | `/compact [focus]` | ✓ | ✓ | Summarize conversation history on demand to free context space |
+| `/resume [target]` | ✓ | ✓ | List recent sessions or resume a previous session (`latest`, `list`, `all`, number, ID prefix, or file; button picker in Telegram) |
 | `/cancel` | ✓ | ✓ | Cancel the active turn and clear queued instructions |
 | `/reset` | ✓ | ✓ | Cancel active work, clear conversation history, and start a new trajectory segment |
 | `/exit` | ✓ | — | Flush audit log, stop Telegram polling, and exit cleanly |
