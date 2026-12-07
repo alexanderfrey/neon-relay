@@ -1549,3 +1549,62 @@ test('completed plans clear automatically at the start of the next turn and are 
   assert.equal(session.getPlan().length, 0);
   await audit.close();
 });
+
+test('createBackgroundProcessManager streams live output to subscribers and auto-tails redirected log files', async t => {
+  const { createBackgroundProcessManager, detectRedirectedLogFile } = await import('./agent.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'neon-bg-watch-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Log file path detection across common redirection patterns
+  assert.equal(detectRedirectedLogFile('nohup python train.py > train.log 2>&1 &', dir), join(dir, 'train.log'));
+  assert.equal(detectRedirectedLogFile('python train.py >> "logs/run 1.out" 2>&1 &', dir), join(dir, 'logs/run 1.out'));
+  assert.equal(detectRedirectedLogFile('python train.py 2>&1 | tee -a progress.log &', dir), join(dir, 'progress.log'));
+  assert.equal(detectRedirectedLogFile('nohup sleep 30 >/dev/null 2>&1 &', dir), null);
+  assert.equal(detectRedirectedLogFile('python train.py > $LOG_FILE 2>&1 &', dir), null);
+
+  // 2. Managed job live output streaming & SGR preservation
+  const mgr = createBackgroundProcessManager();
+  t.after(() => {
+    for (const j of mgr.list({ includeFinished: false })) {
+      try { mgr.stop(j.id); } catch {}
+    }
+    mgr.detachAll();
+  });
+
+  const events = [];
+  const unsub = mgr.subscribeOutput(null, ev => events.push(ev));
+  t.after(() => unsub());
+
+  const job = mgr.start('printf "\\033[32mEpoch 1: 50%%\\033[0m\\r\\033[32mEpoch 1: 100%%\\033[0m\\n"', { cwd: dir });
+  await new Promise(r => setTimeout(r, 150));
+
+  const displayInfo = mgr.getDisplayOutput(job.id);
+  assert.equal(displayInfo.source, 'pipe');
+  assert.ok(displayInfo.output.includes('\x1b[32mEpoch 1: 100%\x1b[0m'));
+  assert.ok(events.some(e => e.event === 'output' && e.job?.id === job.id));
+
+  // Plain getLogs collapses carriage return progress bar to final state
+  const logsInfo = mgr.getLogs(job.id);
+  assert.equal(logsInfo.output, 'Epoch 1: 100%');
+
+  // 3. External/redirected job auto-tails its log file live
+  const logFile = join(dir, 'train.log');
+  await writeFile(logFile, 'Step 1: loss=1.00\n', 'utf8');
+  const ext = mgr.trackExternal({
+    pid: 99999999,
+    command: 'nohup python train.py > train.log 2>&1 &',
+    cwd: dir,
+  });
+  assert.equal(ext.logFile, logFile);
+  assert.equal(mgr.getLogs(ext.id).output, 'Step 1: loss=1.00');
+  assert.equal(mgr.getDisplayOutput(ext.id).source, 'file');
+
+  // Append to train.log and verify subscriber receives live file-tail notification
+  const extEvents = [];
+  const unsubExt = mgr.subscribeOutput(ext.id, ev => extEvents.push(ev));
+  t.after(() => unsubExt());
+  await writeFile(logFile, 'Step 1: loss=1.00\nStep 2: loss=0.45\n', 'utf8');
+  await new Promise(r => setTimeout(r, 350));
+  assert.ok(extEvents.some(e => e.event === 'output' && e.job?.id === ext.id));
+  assert.ok(mgr.getDisplayOutput(ext.id).output.includes('Step 2: loss=0.45'));
+});

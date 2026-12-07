@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { arch, homedir, platform } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -1019,15 +1020,149 @@ export function executeShellCommand(command, workspace, signal, { timeoutSeconds
   });
 }
 
-export function createBackgroundProcessManager({ onChange = null, onExit = null, maxOutputBytes = 65536 } = {}) {
+const BG_ESC_RE = /\x1b\[[0-9;]*m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+
+export function sanitizeBackgroundDisplayChunk(text) {
+  const raw = Buffer.isBuffer(text) ? text.toString('utf8') : String(text || '');
+  if (!raw) return '';
+  return raw
+    .replace(BG_ESC_RE, match => (/^\x1b\[[0-9;]*m$/.test(match) ? match : ''))
+    .replace(/\x1b(?!\[[0-9;]*m)/g, '')
+    .replace(/[\x00-\x07\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f-\x9f]/g, '');
+}
+
+export function detectRedirectedLogFile(command, cwd = process.cwd()) {
+  const cmd = String(command || '');
+  if (!cmd.trim()) return null;
+  let candidate = null;
+  const check = rawPath => {
+    const p = String(rawPath || '').trim();
+    if (!p || p.startsWith('&') || p.startsWith('-')) return;
+    if (p === '/dev/null' || p === '/dev/stdout' || p === '/dev/stderr' || p === '/dev/tty') return;
+    if (/[$`*?(){}]/.test(p)) return;
+    candidate = p;
+  };
+  const redirRe = /(?:^|[\s;|&])(?:1|2|&)?>>?\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))/g;
+  for (const m of cmd.matchAll(redirRe)) {
+    check(m[1] ?? m[2] ?? m[3]);
+  }
+  const teeRe = /\|\s*tee(?:\s+-[a-zA-Z]+)*\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|<>]+))/g;
+  for (const m of cmd.matchAll(teeRe)) {
+    check(m[1] ?? m[2] ?? m[3]);
+  }
+  if (!candidate) return null;
+  return resolve(cwd || process.cwd(), candidate);
+}
+
+function readFileTailSync(filePath, maxBytes) {
+  let fd = null;
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return null;
+    const size = st.size;
+    if (size <= 0) return { text: '', size: 0, mtimeMs: st.mtimeMs, truncated: false };
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    const buf = Buffer.allocUnsafe(len);
+    fd = openSync(filePath, 'r');
+    const bytesRead = readSync(fd, buf, 0, len, start);
+    return {
+      text: buf.subarray(0, bytesRead).toString('utf8'),
+      size,
+      mtimeMs: st.mtimeMs,
+      truncated: start > 0,
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+function collapseCarriageReturnLines(text) {
+  if (!text) return [];
+  const rawLines = text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
+  return rawLines.map(line => {
+    if (!line.includes('\r')) return line;
+    const segments = line.split('\r');
+    for (let i = segments.length - 1; i >= 0; i--) {
+      if (segments[i].length > 0) return segments[i];
+    }
+    return '';
+  });
+}
+
+export function createBackgroundProcessManager({ onChange = null, onExit = null, maxOutputBytes = 256 * 1024 } = {}) {
   let nextId = 0;
   const jobs = new Map();
+  const subscribers = new Set();
   let pollTimer = null;
+  let fileTailTimer = null;
+
+  function notifySubscribers(job, event = 'output') {
+    if (!subscribers.size) return;
+    const snap = job ? snapshotJob(job) : null;
+    for (const sub of [...subscribers]) {
+      if (sub.jobRef && job) {
+        const target = findJob(sub.jobRef);
+        if (target && target.id !== job.id) continue;
+      }
+      try {
+        sub.listener({ event, job: snap });
+      } catch {}
+    }
+  }
+
+  function syncJobLogFile(job) {
+    if (!job?.logFile) return false;
+    if (job.managed && job.displayOutput) return false;
+    try {
+      const st = statSync(job.logFile);
+      if (!st.isFile()) return false;
+      if (st.size === job.logFileSize && st.mtimeMs === job.logFileMtimeMs) return false;
+    } catch {
+      return false;
+    }
+    const tail = readFileTailSync(job.logFile, maxOutputBytes);
+    if (!tail) return false;
+    job.logFileSize = tail.size;
+    job.logFileMtimeMs = tail.mtimeMs;
+    job.fileOutput = stripVTControlCharacters(tail.text);
+    job.fileDisplayOutput = sanitizeBackgroundDisplayChunk(tail.text);
+    job.fileTruncated = tail.truncated;
+    job.outputVersion++;
+    return true;
+  }
+
+  function syncFileTailTimer() {
+    const needFileTail = subscribers.size > 0 && [...jobs.values()].some(j => j.logFile && (!j.managed || !j.displayOutput));
+    if (needFileTail && !fileTailTimer) {
+      fileTailTimer = setInterval(() => {
+        if (!subscribers.size) {
+          clearInterval(fileTailTimer);
+          fileTailTimer = null;
+          return;
+        }
+        for (const job of jobs.values()) {
+          if (syncJobLogFile(job)) {
+            notifySubscribers(job, 'output');
+          }
+        }
+      }, 250);
+      fileTailTimer.unref?.();
+    } else if (!needFileTail && fileTailTimer) {
+      clearInterval(fileTailTimer);
+      fileTailTimer = null;
+    }
+  }
 
   function emitExit(job) {
     if (job.exitEmitted) return;
     job.exitEmitted = true;
-    const tailLines = job.output ? job.output.replace(/\n$/, '').split('\n').slice(-40).join('\n') : '';
+    const rawOut = job.output || job.fileOutput || '';
+    const tailLines = rawOut ? collapseCarriageReturnLines(rawOut).slice(-40).join('\n') : '';
     onExit?.({
       jobId: job.id,
       pid: job.pid,
@@ -1036,8 +1171,8 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       status: job.status,
       exitCode: job.exitCode,
       signal: job.signal,
-      durationMs: Math.max(0, (job.endedAt || Date.now()) - job.startedAt),
       managed: job.managed,
+      durationMs: Math.max(0, (job.endedAt || Date.now()) - job.startedAt),
       outputTail: tailLines ? tailLines.slice(-4000) : null,
     });
   }
@@ -1064,9 +1199,11 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
         if (isPidAlive(job.pid)) {
           anyExternal = true;
         } else {
+          syncJobLogFile(job);
           job.status = 'exited';
           job.endedAt = Date.now();
           emitExit(job);
+          notifySubscribers(job, 'status');
           changed = true;
         }
       }
@@ -1080,13 +1217,26 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
   }
 
   function appendOutput(job, chunk) {
-    const clean = stripVTControlCharacters(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || ''));
-    if (!clean) return;
-    job.output += clean;
-    if (job.output.length > maxOutputBytes) {
-      job.output = job.output.slice(-maxOutputBytes);
-      job.outputTruncated = true;
+    const raw = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
+    const clean = stripVTControlCharacters(raw);
+    const displayChunk = sanitizeBackgroundDisplayChunk(raw);
+    if (!clean && !displayChunk) return;
+    if (clean) {
+      job.output += clean;
+      if (job.output.length > maxOutputBytes) {
+        job.output = job.output.slice(-maxOutputBytes);
+        job.outputTruncated = true;
+      }
     }
+    if (displayChunk) {
+      job.displayOutput += displayChunk;
+      if (job.displayOutput.length > maxOutputBytes) {
+        job.displayOutput = job.displayOutput.slice(-maxOutputBytes);
+        job.displayOutputTruncated = true;
+      }
+    }
+    job.outputVersion++;
+    notifySubscribers(job, 'output');
   }
 
   function snapshotJob(job) {
@@ -1101,6 +1251,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       exitCode: job.exitCode,
       signal: job.signal,
       managed: job.managed,
+      logFile: job.logFile || null,
     };
   }
 
@@ -1138,8 +1289,17 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       exitCode: null,
       signal: null,
       managed: true,
+      logFile: detectRedirectedLogFile(command, cwd),
+      logFileSize: -1,
+      logFileMtimeMs: -1,
       output: '',
       outputTruncated: false,
+      displayOutput: '',
+      displayOutputTruncated: false,
+      fileOutput: '',
+      fileDisplayOutput: '',
+      fileTruncated: false,
+      outputVersion: 0,
       child,
     };
     jobs.set(id, job);
@@ -1151,11 +1311,13 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
         job.endedAt = Date.now();
         appendOutput(job, `\n${err.message}\n`);
         emitExit(job);
+        notifySubscribers(job, 'status');
         onChange?.();
       }
     });
     child.on('close', (code, sig) => {
       if (job.status === 'running') {
+        syncJobLogFile(job);
         job.exitCode = typeof code === 'number' ? code : null;
         job.signal = sig || null;
         job.status = code === 0 ? 'exited' : 'failed';
@@ -1163,9 +1325,12 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
         emitExit(job);
       }
       job.child = null;
+      notifySubscribers(job, 'status');
       onChange?.();
     });
     child.unref();
+    syncFileTailTimer();
+    notifySubscribers(job, 'status');
     onChange?.();
     return snapshotJob(job);
   }
@@ -1188,12 +1353,23 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       exitCode: null,
       signal: null,
       managed: false,
+      logFile: detectRedirectedLogFile(command, cwd),
+      logFileSize: -1,
+      logFileMtimeMs: -1,
       output: '',
       outputTruncated: false,
+      displayOutput: '',
+      displayOutputTruncated: false,
+      fileOutput: '',
+      fileDisplayOutput: '',
+      fileTruncated: false,
+      outputVersion: 0,
       child: null,
     };
     jobs.set(id, job);
     ensurePollTimer();
+    syncFileTailTimer();
+    notifySubscribers(job, 'status');
     onChange?.();
     return snapshotJob(job);
   }
@@ -1249,15 +1425,52 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
   function getLogs(jobRef, { tailLines = 50 } = {}) {
     const job = findJob(jobRef);
     if (!job) throw Error(`Background job "${jobRef}" not found.`);
+    if ((!job.managed || !job.output) && job.logFile) {
+      syncJobLogFile(job);
+    }
+    const effective = job.output || job.fileOutput || '';
     const limit = Math.max(1, Math.min(200, Number(tailLines) || 50));
-    const lines = job.output ? job.output.replace(/\n$/, '').split('\n') : [];
+    const lines = effective ? collapseCarriageReturnLines(effective) : [];
     const tail = lines.slice(-limit).join('\n');
+    const emptyMsg = !job.managed
+      ? (job.logFile
+          ? `(no output in ${basename(job.logFile)} yet)`
+          : '(external background process — output was redirected by the command; inspect its log file directly)')
+      : '(no output captured yet)';
     return {
       ...snapshotJob(job),
       linesReturned: Math.min(lines.length, limit),
       totalBufferedLines: lines.length,
-      outputTruncated: job.outputTruncated,
-      output: tail || (!job.managed ? '(external background process — output was redirected by the command; inspect its log file directly)' : '(no output captured yet)'),
+      outputTruncated: Boolean(job.output ? job.outputTruncated : job.fileTruncated),
+      output: tail || emptyMsg,
+    };
+  }
+
+  function getDisplayOutput(jobRef) {
+    const job = findJob(jobRef);
+    if (!job) throw Error(`Background job "${jobRef}" not found.`);
+    if ((!job.managed || !job.displayOutput) && job.logFile) {
+      syncJobLogFile(job);
+    }
+    const hasPipe = Boolean(job.displayOutput);
+    const hasFile = Boolean(job.fileDisplayOutput);
+    return {
+      ...snapshotJob(job),
+      output: hasPipe ? job.displayOutput : (hasFile ? job.fileDisplayOutput : ''),
+      outputTruncated: Boolean(hasPipe ? job.displayOutputTruncated : job.fileTruncated),
+      source: hasPipe ? 'pipe' : (hasFile ? 'file' : (job.logFile ? 'file' : (job.managed ? 'pipe' : 'external'))),
+      outputVersion: job.outputVersion,
+    };
+  }
+
+  function subscribeOutput(jobRef, listener) {
+    if (typeof listener !== 'function') return () => {};
+    const entry = { jobRef: jobRef ?? null, listener };
+    subscribers.add(entry);
+    syncFileTailTimer();
+    return () => {
+      subscribers.delete(entry);
+      syncFileTailTimer();
     };
   }
 
@@ -1289,6 +1502,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       }, 3000);
       killTimer.unref?.();
     }
+    notifySubscribers(job, 'status');
     onChange?.();
     return { ...snapshotJob(job), signalled };
   }
@@ -1301,7 +1515,11 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
         removed++;
       }
     }
-    if (removed) onChange?.();
+    if (removed) {
+      syncFileTailTimer();
+      notifySubscribers(null, 'status');
+      onChange?.();
+    }
     return removed;
   }
 
@@ -1310,6 +1528,11 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (fileTailTimer) {
+      clearInterval(fileTailTimer);
+      fileTailTimer = null;
+    }
+    subscribers.clear();
     for (const job of jobs.values()) {
       if (job.child) {
         try { job.child.stdout?.destroy(); } catch {}
@@ -1326,6 +1549,8 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
     detectSurvivingPgid,
     list,
     getLogs,
+    getDisplayOutput,
+    subscribeOutput,
     stop,
     clearFinished,
     detachAll,
@@ -3379,6 +3604,8 @@ export function createAgentSession({
     },
     getBackgroundJobs: (opts = {}) => bgManager.list(opts),
     getBackgroundJobLogs: (jobRef, opts = {}) => bgManager.getLogs(jobRef, opts),
+    getBackgroundJobOutput: jobRef => bgManager.getDisplayOutput(jobRef),
+    subscribeBackgroundOutput: (jobRef, listener) => bgManager.subscribeOutput(jobRef, listener),
     stopBackgroundJob: jobRef => bgManager.stop(jobRef),
     clearFinishedBackgroundJobs: () => bgManager.clearFinished(),
     detachBackgroundJobs: () => bgManager.detachAll(),

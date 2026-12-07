@@ -29,7 +29,7 @@ import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { collectUsageStats, parseStatsArgs, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, startProgress, statusLine, taskNotice, terminal, ui, welcome } from './terminal.mjs';
+import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 
 const rawArgv = process.argv.slice(2);
@@ -545,6 +545,8 @@ async function main() {
   let approvalActive = false;
   let voiceCancel = null;
   let voiceDone = null;
+  let bgWatchClose = null;
+  let bgWatchDone = null;
   let compactCancel = null;
   let resumeCancel = null;
   let singleShotCancel = null;
@@ -553,6 +555,11 @@ async function main() {
   let lastIdleInterrupt = 0;
 
   function onEscape() {
+    if (bgWatchClose) {
+      lastIdleInterrupt = 0;
+      bgWatchClose('escape');
+      return;
+    }
     if (voiceCancel) {
       lastIdleInterrupt = 0;
       voiceCancel();
@@ -604,6 +611,80 @@ async function main() {
   let footer = null;
   let session = null;
   let reviewer = null;
+  let pinnedBgJobId = null;
+  let pinnedBgMaxLines = 6;
+  let pinnedBgUnsub = null;
+  let pinnedBgTimer = null;
+  let pinnedBgPending = false;
+
+  function buildPinnedBgMeta() {
+    if (!pinnedBgJobId || !session) return null;
+    let info;
+    try {
+      info = session.getBackgroundJobOutput(pinnedBgJobId);
+    } catch {
+      pinnedBgJobId = null;
+      if (pinnedBgUnsub) { pinnedBgUnsub(); pinnedBgUnsub = null; }
+      return null;
+    }
+    const raw = info.output ? redact(info.output) : '';
+    const preserveAnsi = Boolean(process.stderr.isTTY && process.env.TERM !== 'dumb' && !process.env.NO_COLOR);
+    const lines = raw ? renderTerminalBufferLines(raw, { preserveAnsi }) : [];
+    return {
+      job: info,
+      lines,
+      maxLines: pinnedBgMaxLines,
+    };
+  }
+
+  function flushPinnedBgFooter() {
+    if (!session || !footer) return;
+    footer.update(
+      statusContext || session.getContext(),
+      formatPhase(turnQueue?.snapshot().busy ? currentPhase : idlePhase()),
+      {
+        effort: session.getEffort(),
+        usage: statusUsage || session.getUsage(),
+        backgroundJobs: session.getBackgroundJobs?.() ?? [],
+        pinnedBgOutput: buildPinnedBgMeta(),
+        ...reviewerStatusMeta(),
+      },
+    );
+  }
+
+  function schedulePinnedBgRefresh() {
+    if (!pinnedBgJobId || bgWatchClose) return;
+    if (pinnedBgTimer) {
+      pinnedBgPending = true;
+      return;
+    }
+    flushPinnedBgFooter();
+    pinnedBgTimer = setTimeout(() => {
+      pinnedBgTimer = null;
+      if (pinnedBgPending && pinnedBgJobId && !bgWatchClose) {
+        pinnedBgPending = false;
+        flushPinnedBgFooter();
+      }
+    }, 100);
+    pinnedBgTimer.unref?.();
+  }
+
+  function setPinnedBgJob(jobRef, maxLines = pinnedBgMaxLines) {
+    if (pinnedBgUnsub) { pinnedBgUnsub(); pinnedBgUnsub = null; }
+    if (pinnedBgTimer) { clearTimeout(pinnedBgTimer); pinnedBgTimer = null; }
+    pinnedBgPending = false;
+    if (!jobRef) {
+      pinnedBgJobId = null;
+      flushPinnedBgFooter();
+      return null;
+    }
+    const info = session.getBackgroundJobOutput(jobRef);
+    pinnedBgJobId = info.id;
+    pinnedBgMaxLines = Math.max(2, Math.min(12, Number(maxLines) || 6));
+    pinnedBgUnsub = session.subscribeBackgroundOutput(info.id, () => schedulePinnedBgRefresh());
+    flushPinnedBgFooter();
+    return info;
+  }
 
   function reviewerStatusMeta() {
     const enabled = reviewer ? reviewer.enabled : reviewerConfig.enabled;
@@ -644,6 +725,7 @@ async function main() {
       effort: session?.getEffort() ?? initialEffort,
       usage: statusUsage,
       backgroundJobs: session?.getBackgroundJobs?.() ?? [],
+      pinnedBgOutput: buildPinnedBgMeta(),
       ...reviewerStatusMeta(),
     });
   }
@@ -683,6 +765,7 @@ async function main() {
           effort: session.getEffort(),
           usage,
           backgroundJobs: session.getBackgroundJobs?.() ?? [],
+          pinnedBgOutput: buildPinnedBgMeta(),
         });
       }
     },
@@ -703,7 +786,23 @@ async function main() {
         onResume: () => rl?.resumePaste?.(),
       })
     : null;
-  rl = createChatInput(process.stdin, process.stderr, { editorOutput: footer?.editorOutput, onEscape });
+  function onBgWatchShortcut() {
+    if (bgWatchClose || voiceCancel || compactCancel || resumeCancel || approvalActive) return false;
+    if (!promptController) return false;
+    const jobs = session?.getBackgroundJobs?.() ?? [];
+    if (!jobs.length) return false;
+    savedDraft = { line: rl.line, cursor: rl.cursor };
+    rl.clearPaste?.();
+    live.clearPrompt();
+    promptController.abort('bg_watch');
+    return true;
+  }
+
+  rl = createChatInput(process.stdin, process.stderr, {
+    editorOutput: footer?.editorOutput,
+    onEscape,
+    onBgWatch: onBgWatchShortcut,
+  });
   const live = createLiveTerminal({ stdout: process.stdout, stderr: process.stderr, footer, rl });
   log = line => live.writeLog(line);
   if (rl) {
@@ -822,9 +921,77 @@ async function main() {
   let promptController = null;
   let savedDraft = null;
 
+  async function openBgWatch(initialJobRef = null) {
+    const jobs = session.getBackgroundJobs();
+    if (!jobs.length) {
+      log('  ' + ui.muted('No background processes tracked in this session.'));
+      return;
+    }
+    let targetId = null;
+    if (initialJobRef) {
+      try {
+        targetId = session.getBackgroundJobOutput(initialJobRef).id;
+      } catch (err) {
+        log(ui.error('Error') + '  ' + display(err.message));
+        return;
+      }
+    } else if (pinnedBgJobId && jobs.some(j => j.id === pinnedBgJobId)) {
+      targetId = pinnedBgJobId;
+    } else {
+      targetId = jobs.find(j => j.status === 'running')?.id || jobs[0].id;
+    }
+
+    if (!process.stdin.isTTY || !process.stderr.isTTY || process.env.TERM === 'dumb') {
+      try {
+        const info = session.getBackgroundJobLogs(targetId, { tailLines: 50 });
+        const elapsed = formatElapsedClock((info.endedAt || Date.now()) - info.startedAt);
+        log(`  ${ui.accent(info.id)}  ${ui.muted(`pid ${info.pid ?? '?'} · ${info.status} · [${elapsed}] · (live watch requires an interactive TTY)`)}`);
+        log(display(redact(info.output)));
+      } catch (err) {
+        log(ui.error('Error') + '  ' + display(err.message));
+      }
+      return;
+    }
+
+    rl?.pauseInput?.();
+    live.suspend();
+    footer?.suspendDisplay?.();
+    const viewer = openBackgroundWatchView({
+      input: process.stdin,
+      output: process.stderr,
+      getJobs: () => session.getBackgroundJobs(),
+      getOutput: id => session.getBackgroundJobOutput(id),
+      subscribe: (ref, fn) => session.subscribeBackgroundOutput(ref, fn),
+      stopJob: id => session.stopBackgroundJob(id),
+      initialJobId: targetId,
+      isPinned: id => pinnedBgJobId === id,
+      onTogglePin: id => {
+        if (pinnedBgJobId === id) setPinnedBgJob(null);
+        else setPinnedBgJob(id);
+      },
+      redact,
+    });
+    bgWatchClose = viewer.close;
+    bgWatchDone = viewer.promise;
+    try {
+      await viewer.promise;
+    } finally {
+      bgWatchClose = null;
+      bgWatchDone = null;
+      footer?.resumeDisplay?.();
+      live.resume();
+      rl?.resumeInput?.();
+      refreshFooter(session.getContext(), turnQueue?.snapshot().busy ? currentPhase : idlePhase(), session.getUsage());
+    }
+  }
+
   async function askApproval(promptText, signal, phaseLabel = 'Approval needed') {
     if (!chat) return ask ? ask(promptText, signal) : '';
     if (!rl || rlClosed) throw new CancelledError();
+    if (bgWatchClose) {
+      bgWatchClose('approval');
+      await bgWatchDone?.catch(() => {});
+    }
     if (voiceDone) {
       await new Promise((resolve, reject) => {
         if (signal?.aborted) return reject(new CancelledError());
@@ -1517,6 +1684,11 @@ async function main() {
   }
 
   function onInterrupt() {
+    if (bgWatchClose) {
+      lastIdleInterrupt = 0;
+      bgWatchClose('interrupt');
+      return;
+    }
     if (voiceCancel) {
       lastIdleInterrupt = 0;
       voiceCancel();
@@ -1696,6 +1868,10 @@ async function main() {
             preempt.handoff.resolve();
             await preempt.release.promise;
           }
+          continue;
+        }
+        if (reason === 'bg_watch') {
+          await openBgWatch();
           continue;
         }
         if (reason === 'clear') {
@@ -2230,10 +2406,16 @@ async function main() {
         log(ui.success('✓') + ` Reverted turn #${undone.turnId}: ${summary}`);
         continue;
       }
-      const bgCmd = line.match(/^\/bg(?:\s+(\S+)(?:\s+(\S+))?)?$/i);
+      const watchCmd = line.match(/^\/watch(?:\s+(\S+))?$/i);
+      if (watchCmd) {
+        await openBgWatch(watchCmd[1] || null);
+        continue;
+      }
+      const bgCmd = line.match(/^\/bg(?:\s+(\S+)(?:\s+(\S+)(?:\s+(\S+))?)?)?$/i);
       if (bgCmd) {
         const sub = (bgCmd[1] || 'list').toLowerCase();
         const arg = bgCmd[2] || '';
+        const arg2 = bgCmd[3] || '';
         if (sub === 'list' || sub === 'ls') {
           const jobs = session.getBackgroundJobs();
           if (!jobs.length) {
@@ -2242,12 +2424,60 @@ async function main() {
           }
           const w = Math.max(40, (process.stderr.columns || 80) - 2);
           for (const j of jobs) {
-            log(formatBackgroundJobLine(j, { width: w, style: ui }) + '  ' + ui.muted(`(${j.id} · pid ${j.pid ?? '?'})`));
+            const pinTag = pinnedBgJobId === j.id ? ' ' + ui.accent('[pinned]') : '';
+            log(formatBackgroundJobLine(j, { width: w, style: ui }) + '  ' + ui.muted(`(${j.id} · pid ${j.pid ?? '?'})`) + pinTag);
+          }
+          log('  ' + ui.muted('Tip: /bg watch [id] (or Ctrl+O) for fullscreen live output · /bg pin [id] for inline tail'));
+          continue;
+        }
+        if (sub === 'watch' || sub === 'tail' || sub === 'follow' || sub === 'attach') {
+          await openBgWatch(arg || null);
+          continue;
+        }
+        if (sub === 'unpin') {
+          if (!pinnedBgJobId) {
+            log('  ' + ui.muted('No background process output is currently pinned.'));
+          } else {
+            const prevId = pinnedBgJobId;
+            setPinnedBgJob(null);
+            log(ui.success('✓') + ` Unpinned inline output for ${prevId} (process continues in the background).`);
+          }
+          continue;
+        }
+        if (sub === 'pin') {
+          if (arg && (arg.toLowerCase() === 'off' || arg.toLowerCase() === 'none')) {
+            if (pinnedBgJobId) {
+              const prevId = pinnedBgJobId;
+              setPinnedBgJob(null);
+              log(ui.success('✓') + ` Unpinned inline output for ${prevId}.`);
+            } else {
+              log('  ' + ui.muted('No background process output is currently pinned.'));
+            }
+            continue;
+          }
+          const jobs = session.getBackgroundJobs();
+          if (!jobs.length) {
+            log('  ' + ui.muted('No background processes tracked in this session.'));
+            continue;
+          }
+          let targetRef = arg;
+          let maxLines = arg2 ? Number(arg2) : pinnedBgMaxLines;
+          if (!targetRef) {
+            targetRef = jobs.find(j => j.status === 'running')?.id || jobs[0].id;
+          }
+          try {
+            const info = setPinnedBgJob(targetRef, maxLines);
+            log(ui.success('✓') + ` Pinned live output for ${info.id} (${pinnedBgMaxLines} lines · Ctrl+O for fullscreen · /bg unpin to hide).`);
+          } catch (err) {
+            log(ui.error('Error') + '  ' + display(err.message));
           }
           continue;
         }
         if (sub === 'clear') {
           const cleared = session.clearFinishedBackgroundJobs();
+          if (pinnedBgJobId && !session.getBackgroundJobs().some(j => j.id === pinnedBgJobId)) {
+            setPinnedBgJob(null);
+          }
           refreshFooter(session.getContext(), turnQueue.snapshot().busy ? currentPhase : idlePhase(), session.getUsage());
           log(cleared
             ? ui.success('✓') + ` Cleared ${cleared} finished background ${cleared === 1 ? 'process' : 'processes'}.`
@@ -2255,12 +2485,15 @@ async function main() {
           continue;
         }
         if (sub === 'logs' || sub === 'log') {
-          if (!arg) {
+          const jobs = session.getBackgroundJobs();
+          const targetRef = arg || (jobs.length === 1 ? jobs[0].id : '');
+          if (!targetRef) {
             log('  ' + ui.muted('Use /bg logs <jobId|pid> (run /bg to see job IDs).'));
             continue;
           }
+          const tailLines = arg2 && Number.isFinite(Number(arg2)) ? Number(arg2) : 40;
           try {
-            const info = session.getBackgroundJobLogs(arg, { tailLines: 40 });
+            const info = session.getBackgroundJobLogs(targetRef, { tailLines });
             const elapsed = formatElapsedClock((info.endedAt || Date.now()) - info.startedAt);
             log(`  ${ui.accent(info.id)}  ${ui.muted(`pid ${info.pid ?? '?'} · ${info.status} · [${elapsed}]`)}`);
             log(display(redact(info.output)));
@@ -2282,7 +2515,7 @@ async function main() {
           }
           continue;
         }
-        log(ui.error('Error') + '  Use /bg [list|logs <id>|stop <id>|clear].');
+        log(ui.error('Error') + '  Use /bg [list|watch [id]|pin [id] [lines]|unpin|logs <id>|stop <id>|clear].');
         continue;
       }
       const updateCmd = line.match(/^\/update(?:\s+(check|apply))?$/i);
@@ -2386,6 +2619,9 @@ async function main() {
       await pollingPromise;
     }
     session.bgCompactor.cancel();
+    bgWatchClose?.('exit');
+    if (pinnedBgUnsub) { pinnedBgUnsub(); pinnedBgUnsub = null; }
+    if (pinnedBgTimer) { clearTimeout(pinnedBgTimer); pinnedBgTimer = null; }
     const stillRunningBg = session.getBackgroundJobs?.({ includeFinished: false }) ?? [];
     session.detachBackgroundJobs?.();
     reviewer?.cancel();

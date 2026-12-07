@@ -1086,3 +1086,244 @@ test('createChatInput supports Shift+Enter newlines across Kitty CSI u, xterm mo
   assert.ok(outputText.includes('\x1b[>4;0m'));
   assert.ok(outputText.includes('\x1b[?2004l'));
 });
+
+test('renderTerminalBufferLines emulates tqdm carriage returns, preserves safe SGR colors, and handles backspaces', async () => {
+  const { renderTerminalBufferLines } = await import('./terminal.mjs');
+  const { sanitizeBackgroundDisplayChunk } = await import('./agent.mjs');
+
+  // tqdm-style progress bar overwriting in place, including trailing \r without blanking active bar
+  const tqdm = 'Starting train.py\nEpoch 1:  10%|#         |\rEpoch 1:  50%|#####     |\rEpoch 1: 100%|##########|\r';
+  assert.deepEqual(renderTerminalBufferLines(tqdm, { preserveAnsi: false }), [
+    'Starting train.py',
+    'Epoch 1: 100%|##########|',
+  ]);
+
+  // Next update after \r replaces previous bar, then \n finalizes it and starts Epoch 2
+  const multiEpoch = 'Epoch 1: 10%\rEpoch 1: 100% loss=0.42\nEpoch 2: 25% loss=0.31';
+  assert.deepEqual(renderTerminalBufferLines(multiEpoch, { preserveAnsi: false }), [
+    'Epoch 1: 100% loss=0.42',
+    'Epoch 2: 25% loss=0.31',
+  ]);
+
+  // SGR colors preserved and terminated cleanly while cursor/OSC escapes are stripped
+  const raw = '\x1b[2J\x1b]0;title\x07\x1b[32mEpoch 1\x1b[0m\r\x1b[32mEpoch 1: loss=0.19\r\nDone\x07';
+  const sanitized = sanitizeBackgroundDisplayChunk(raw);
+  assert.ok(!sanitized.includes('\x1b[2J'));
+  assert.ok(!sanitized.includes('title'));
+  assert.ok(!sanitized.includes('\x07'));
+  const rendered = renderTerminalBufferLines(sanitized, { preserveAnsi: true });
+  assert.equal(rendered.length, 2);
+  assert.equal(rendered[0], '\x1b[32mEpoch 1: loss=0.19\x1b[0m');
+  assert.equal(rendered[1], 'Done');
+
+  // Backspace and tab handling
+  assert.deepEqual(renderTerminalBufferLines('abc\bd\te'), ['abd    e']);
+});
+
+test('createStatusBar pins live background output tail, suspends/resumes cleanly, and createLiveTerminal buffers output while suspended', async t => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const { createLiveTerminal } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  let written = '';
+  const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 90 });
+  tty.on('data', chunk => { written += chunk.toString('utf8'); });
+  const bar = createStatusBar(tty, { tokens: 1000, estimated: false }, { model: 'gemini-4-neon', handleSigint: false });
+  t.after(() => bar.close());
+
+  const now = Date.now();
+  const job = { id: 'bg-1', pid: 4242, command: 'python train.py --epochs 10', startedAt: now - 5000, status: 'running' };
+  written = '';
+  bar.update({ tokens: 1000, estimated: false }, 'Ready', {
+    backgroundJobs: [job],
+    pinnedBgOutput: {
+      job,
+      maxLines: 4,
+      lines: [
+        'Epoch 1/10 loss=0.812',
+        'Epoch 2/10 loss=0.534',
+        'Epoch 3/10:  64%|██████    | 64/100 [00:05<00:03]',
+      ],
+    },
+  });
+  // 1 pinned divider + 3 preview lines + 1 status bar = 5 reserved rows
+  assert.equal(bar.reservedRows, 5);
+  const cleanPinned = stripVTControlCharacters(written);
+  assert.ok(cleanPinned.includes('bg-1'));
+  assert.ok(cleanPinned.includes('Epoch 3/10:  64%'));
+  assert.ok(cleanPinned.includes('Ctrl+O watch'));
+
+  // Suspending display releases scroll region and suppresses updates until resumed
+  written = '';
+  bar.suspendDisplay();
+  assert.equal(bar.pinned, false);
+  assert.equal(bar.reservedRows, 0);
+  written = '';
+  bar.update({ tokens: 2000, estimated: false }, 'Thinking');
+  assert.equal(written, '');
+  bar.resumeDisplay();
+  assert.equal(bar.pinned, true);
+  assert.equal(bar.reservedRows, 5);
+  assert.ok(stripVTControlCharacters(written).includes('2,000'));
+
+  // Unpinning collapses back to standard background summary row (divider + 1 job + status bar = 3)
+  bar.update({ tokens: 2000, estimated: false }, 'Ready', {
+    backgroundJobs: [job],
+    pinnedBgOutput: null,
+  });
+  assert.equal(bar.reservedRows, 3);
+
+  // createLiveTerminal buffers writes while suspended (so alt-screen watch mode is never scribbled on)
+  let outBuf = '';
+  let errBuf = '';
+  const fakeOut = Object.assign(new Writable({ decodeStrings: false, write(c, _e, d) { outBuf += c; d(); } }), { isTTY: true, rows: 24, columns: 80 });
+  const fakeErr = Object.assign(new Writable({ decodeStrings: false, write(c, _e, d) { errBuf += c; d(); } }), { isTTY: true, rows: 24, columns: 80 });
+  const live = createLiveTerminal({ stdout: fakeOut, stderr: fakeErr });
+  t.after(() => live.close());
+  live.suspend();
+  assert.equal(live.suspended, true);
+  live.writeLog('deferred log line');
+  live.writeReply('deferred reply');
+  assert.equal(errBuf, '');
+  assert.equal(outBuf, '');
+  live.resume();
+  assert.equal(live.suspended, false);
+  assert.ok(errBuf.includes('deferred log line'));
+  assert.ok(outBuf.includes('deferred reply'));
+});
+
+test('createChatInput triggers onBgWatch on Ctrl+O (raw and Kitty CSI u) without corrupting draft', async t => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { createChatInput } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  const output = Object.assign(new Writable({ decodeStrings: false, write(_c, _e, d) { d(); } }), { isTTY: true, rows: 24, columns: 80 });
+  let watchCount = 0;
+  const rl = createChatInput(input, output, {
+    escapeCodeTimeout: 20,
+    onBgWatch() { watchCount++; return true; },
+  });
+  t.after(() => rl.close());
+
+  const q = rl.question('› ');
+  input.write('draft text');
+  input.write('\x0f'); // Ctrl+O raw
+  input.write('\x1b[111;5u'); // Kitty Ctrl+O
+  await delay(25);
+  assert.equal(watchCount, 2);
+  assert.equal(rl.line, 'draft text');
+  input.write('\r');
+  assert.equal(await q, 'draft text');
+});
+
+test('openBackgroundWatchView streams live updates, scrolls, switches jobs, pins, confirms stop, and restores screen on exit', async t => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { openBackgroundWatchView } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const input = Object.assign(new PassThrough(), { isTTY: true, isRaw: false, setRawMode(m) { this.isRaw = m; } });
+  let screen = '';
+  const output = Object.assign(new Writable({
+    decodeStrings: false,
+    write(chunk, _e, done) { screen += chunk; done(); },
+  }), { isTTY: true, rows: 12, columns: 84 });
+
+  const now = Date.now();
+  const jobs = [
+    { id: 'bg-1', pid: 1001, command: 'python train.py --lr 3e-4', startedAt: now - 10000, endedAt: null, status: 'running', managed: true, logFile: null },
+    { id: 'bg-2', pid: 1002, command: 'python eval.py', startedAt: now - 5000, endedAt: null, status: 'running', managed: true, logFile: null },
+  ];
+  const outputs = {
+    'bg-1': Array.from({ length: 15 }, (_, i) => `Step ${i + 1}: loss=${(1 / (i + 1)).toFixed(3)}`).join('\n') + '\nEpoch 1: 40%\rEpoch 1: 80%\r',
+    'bg-2': 'Eval accuracy: 91.2%\n',
+  };
+  let pinnedId = null;
+  let stoppedIds = [];
+  let subListener = null;
+
+  const viewer = openBackgroundWatchView({
+    input,
+    output,
+    getJobs: () => jobs,
+    getOutput: id => ({ ...jobs.find(j => j.id === id), output: outputs[id] || '', outputTruncated: false, source: 'pipe' }),
+    subscribe: (_ref, fn) => { subListener = fn; return () => { subListener = null; }; },
+    stopJob: id => {
+      stoppedIds.push(id);
+      const j = jobs.find(x => x.id === id);
+      if (j) { j.status = 'stopped'; j.endedAt = Date.now(); }
+      subListener?.({ event: 'status', job: j });
+    },
+    initialJobId: 'bg-1',
+    isPinned: id => pinnedId === id,
+    onTogglePin: id => { pinnedId = pinnedId === id ? null : id; },
+    escapeCodeTimeout: 20,
+  });
+
+  // Entered alternate screen and rendered initial live progress bar
+  assert.ok(screen.includes('\x1b[?1049h'));
+  assert.ok(screen.includes('\x1b[?25l'));
+  assert.ok(stripVTControlCharacters(screen).includes('Epoch 1: 80%'));
+  assert.ok(stripVTControlCharacters(screen).includes('LIVE'));
+
+  // Live output update streams in smoothly
+  screen = '';
+  outputs['bg-1'] += 'Epoch 1: 100% done!\n';
+  subListener?.({ event: 'output', job: jobs[0] });
+  await delay(50);
+  assert.ok(stripVTControlCharacters(screen).includes('Epoch 1: 100% done!'));
+
+  // Scrolling up switches to PAUSED; pressing 'f' returns to LIVE
+  screen = '';
+  input.write('k');
+  await delay(20);
+  assert.ok(stripVTControlCharacters(screen).includes('PAUSED'));
+  screen = '';
+  input.write('f');
+  await delay(20);
+  assert.ok(stripVTControlCharacters(screen).includes('LIVE'));
+
+  // Pressing 'p' pins the active job
+  screen = '';
+  input.write('p');
+  await delay(20);
+  assert.equal(pinnedId, 'bg-1');
+  assert.ok(stripVTControlCharacters(screen).includes('[pinned]'));
+
+  // Pressing Tab switches to bg-2
+  screen = '';
+  input.write('\t');
+  await delay(20);
+  assert.ok(stripVTControlCharacters(screen).includes('bg-2'));
+  assert.ok(stripVTControlCharacters(screen).includes('Eval accuracy: 91.2%'));
+
+  // Pressing 'K' asks for confirmation; 'n' cancels; 'K' then 'y' stops bg-2
+  screen = '';
+  input.write('K');
+  await delay(20);
+  assert.ok(stripVTControlCharacters(screen).includes('Stop bg-2'));
+  input.write('n');
+  await delay(20);
+  assert.deepEqual(stoppedIds, []);
+  input.write('K');
+  await delay(20);
+  input.write('y');
+  await delay(20);
+  assert.deepEqual(stoppedIds, ['bg-2']);
+
+  // Pressing 'q' exits watch mode and restores cursor + main screen
+  screen = '';
+  input.write('q');
+  const res = await viewer.promise;
+  assert.equal(res.jobId, 'bg-2');
+  assert.equal(res.reason, 'user');
+  assert.ok(screen.includes('\x1b[?25h\x1b[?1049l'));
+  assert.equal(subListener, null);
+});

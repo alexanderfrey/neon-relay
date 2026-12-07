@@ -1,7 +1,7 @@
 import { Chalk, supportsColor, supportsColorStderr } from 'chalk';
 import { performance } from 'node:perf_hooks';
 import { homedir } from 'node:os';
-import { sep } from 'node:path';
+import { basename, sep } from 'node:path';
 import { emitKeypressEvents } from 'node:readline';
 import { createInterface } from 'node:readline/promises';
 import { PassThrough, Writable } from 'node:stream';
@@ -153,6 +153,98 @@ export function formatBackgroundJobLine(job, { width = 80, style = ui, now = Dat
   return `  ${dot} ${style.muted(clock)} ${style.muted(cmdFitted)}${' '.repeat(gap)}${statusStyled}`;
 }
 
+export function renderTerminalBufferLines(text, { preserveAnsi = true, tabWidth = 4 } = {}) {
+  const raw = String(text ?? '');
+  if (!raw) return [];
+  const src = preserveAnsi ? raw : stripVTControlCharacters(raw);
+  const lines = [];
+  let tokens = [];
+  let pendingCR = false;
+
+  const commitLine = () => {
+    if (!tokens.length) {
+      lines.push('');
+      return;
+    }
+    let hasAnsi = false;
+    let out = '';
+    for (const tok of tokens) {
+      if (tok.kind === 'ansi') hasAnsi = true;
+      out += tok.value;
+    }
+    if (hasAnsi && !out.endsWith('\x1b[0m') && !out.endsWith('\x1b[m')) {
+      out += '\x1b[0m';
+    }
+    lines.push(out);
+    tokens = [];
+  };
+
+  const resetIfPendingCR = () => {
+    if (pendingCR) {
+      tokens = [];
+      pendingCR = false;
+    }
+  };
+
+  for (let i = 0; i < src.length; ) {
+    const ch = src[i];
+    if (ch === '\x1b' && src[i + 1] === '[') {
+      const m = src.slice(i).match(/^\x1b\[[0-9;]*m/);
+      if (m) {
+        resetIfPendingCR();
+        tokens.push({ kind: 'ansi', value: m[0] });
+        i += m[0].length;
+        continue;
+      }
+    }
+    if (ch === '\r') {
+      if (src[i + 1] === '\n') {
+        commitLine();
+        pendingCR = false;
+        i += 2;
+      } else {
+        pendingCR = true;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '\n') {
+      commitLine();
+      pendingCR = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '\b') {
+      resetIfPendingCR();
+      for (let j = tokens.length - 1; j >= 0; j--) {
+        if (tokens[j].kind === 'char') {
+          tokens.splice(j, 1);
+          break;
+        }
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '\t') {
+      resetIfPendingCR();
+      const spaces = Math.max(1, Number(tabWidth) || 4);
+      for (let s = 0; s < spaces; s++) tokens.push({ kind: 'char', value: ' ' });
+      i += 1;
+      continue;
+    }
+    resetIfPendingCR();
+    const cp = src.codePointAt(i);
+    const charLen = cp > 0xffff ? 2 : 1;
+    tokens.push({ kind: 'char', value: src.slice(i, i + charLen) });
+    i += charLen;
+  }
+
+  if (tokens.length) {
+    commitLine();
+  }
+  return lines;
+}
+
 export function createStatusBar(output, initialContext, options = {}) {
   if (!output.isTTY || process.env.TERM === 'dumb') return null;
   const { handleSigint = true, onClose, onSuspend, onResume } = options;
@@ -166,11 +258,33 @@ export function createStatusBar(output, initialContext, options = {}) {
   let reviewerActive = Boolean(options.reviewerActive);
   let contextLimit = options.contextLimit;
   let backgroundJobs = Array.isArray(options.backgroundJobs) ? options.backgroundJobs : [];
+  let pinnedBgOutput = options.pinnedBgOutput || null;
   let rows = 0;
   let reservedRows = 0;
   let rendered;
   let closed = false;
+  let displaySuspended = false;
   let bgTickTimer = null;
+
+  function visiblePinnedLayout(termRows) {
+    if (!pinnedBgOutput?.job || !termRows) return null;
+    // Never let pinned output shrink the main scrolling pane below 6 rows.
+    const maxReserved = Math.max(0, termRows - 6);
+    const otherJobsCount = backgroundJobs.filter(j => j.id !== pinnedBgOutput.job.id).length;
+    const overhead = 2 + (otherJobsCount > 0 ? 1 : 0); // header divider + status bar + optional overflow
+    const maxPreview = Math.max(0, Math.min(pinnedBgOutput.maxLines || 6, maxReserved - overhead));
+    if (maxPreview <= 0) return null;
+    const rawLines = Array.isArray(pinnedBgOutput.lines) ? pinnedBgOutput.lines : [];
+    const shownLines = rawLines.length ? rawLines.slice(-maxPreview) : [];
+    const previewRows = Math.max(1, shownLines.length);
+    return {
+      job: pinnedBgOutput.job,
+      shownLines,
+      previewRows,
+      otherJobsCount,
+      reserved: overhead + previewRows,
+    };
+  }
 
   function visibleBgJobs(termRows) {
     if (!backgroundJobs.length || !termRows) return { shown: [], hiddenCount: 0 };
@@ -188,7 +302,9 @@ export function createStatusBar(output, initialContext, options = {}) {
   }
 
   function desiredReservedRows(termRows) {
-    if (termRows < 3 || output.columns < 2) return 0;
+    if (displaySuspended || termRows < 3 || output.columns < 2) return 0;
+    const pinned = visiblePinnedLayout(termRows);
+    if (pinned) return pinned.reserved;
     const { shown, hiddenCount } = visibleBgJobs(termRows);
     if (!shown.length) return 1;
     // 1 top divider + shown job rows + optional overflow line + 1 status bar row
@@ -196,10 +312,13 @@ export function createStatusBar(output, initialContext, options = {}) {
   }
 
   function syncBgTicker() {
-    const anyRunning = !closed && rows > 0 && backgroundJobs.some(j => j.status === 'running');
+    const anyRunning = !closed && !displaySuspended && rows > 0 && (
+      backgroundJobs.some(j => j.status === 'running') ||
+      pinnedBgOutput?.job?.status === 'running'
+    );
     if (anyRunning && !bgTickTimer) {
       bgTickTimer = setInterval(() => {
-        if (!closed && rows > 0) draw(true);
+        if (!closed && !displaySuspended && rows > 0) draw(true);
       }, 1000);
       bgTickTimer.unref?.();
     } else if (!anyRunning && bgTickTimer) {
@@ -249,8 +368,41 @@ export function createStatusBar(output, initialContext, options = {}) {
     rendered = undefined;
   }
 
+  function formatPinnedDivider(job, width, now) {
+    const status = String(job?.status || 'running');
+    const dot = status === 'running'
+      ? style.success('●')
+      : status === 'exited'
+        ? style.muted('✓')
+        : status === 'failed'
+          ? style.error('!')
+          : style.muted('■');
+    const endRef = status === 'running' ? now : (job?.endedAt || now);
+    const clock = `[${formatElapsedClock(endRef - (job?.startedAt || now))}]`;
+    const statusWord = status === 'running'
+      ? 'live'
+      : status === 'exited'
+        ? (job?.exitCode != null ? `exit ${job.exitCode}` : 'done')
+        : status === 'failed'
+          ? (job?.exitCode != null ? `exit ${job.exitCode}` : 'failed')
+          : 'stopped';
+    const cmdSingle = String(job?.command || '').replace(/\s+/g, ' ').trim();
+    const rightHint = width >= 66 ? 'Ctrl+O watch · /bg unpin' : (width >= 44 ? 'Ctrl+O watch' : '');
+    const rightPlain = rightHint ? ` ${rightHint} ──` : ' ──';
+    const leftPrefixPlain = `── ● ${job.id} ${clock} `;
+    const suffixPlain = ` · ${statusWord}`;
+    const cmdBudget = Math.max(0, width - leftPrefixPlain.length - suffixPlain.length - rightPlain.length - 1);
+    const cmdPart = cmdBudget >= 6 ? fitPlain(cmdSingle, cmdBudget) : '';
+    const leftStyled = `${style.muted('──')} ${dot} ${style.accent(job.id)} ${style.muted(clock)}${cmdPart ? ' ' + style.muted(cmdPart) : ''}${style.muted(' · ')}${status === 'running' ? style.success(statusWord) : (status === 'failed' ? style.error(statusWord) : style.muted(statusWord))}`;
+    const leftWidth = displayWidth(leftStyled);
+    const rightStyled = rightHint ? ` ${style.muted(rightHint)} ${style.muted('──')}` : ` ${style.muted('──')}`;
+    const rightWidth = displayWidth(rightStyled);
+    const fill = Math.max(1, width - leftWidth - rightWidth - 1);
+    return `${leftStyled} ${style.muted('─'.repeat(fill))}${rightStyled}`;
+  }
+
   function draw(force = false) {
-    if (!rows) return;
+    if (!rows || displaySuspended) return;
     const nextReserved = desiredReservedRows(rows);
     if (nextReserved !== reservedRows) {
       updateScrollRegion(nextReserved);
@@ -268,15 +420,39 @@ export function createStatusBar(output, initialContext, options = {}) {
     }
 
     const now = Date.now();
-    const { shown, hiddenCount } = visibleBgJobs(rows);
-    const bgLines = [style.muted('─'.repeat(Math.max(1, width)))];
-    for (const job of shown) {
-      bgLines.push(formatBackgroundJobLine(job, { width, style, now }));
+    const pinned = visiblePinnedLayout(rows);
+    const bgLines = [];
+    if (pinned) {
+      bgLines.push(formatPinnedDivider(pinned.job, width, now));
+      const contentWidth = Math.max(8, width - 2);
+      if (pinned.shownLines.length) {
+        for (const outLine of pinned.shownLines) {
+          const wrapped = wrapAnsiLine(String(outLine), contentWidth);
+          const first = wrapped[0] ?? '';
+          const clipped = wrapped.length > 1 ? fitPlain(stripVTControlCharacters(String(outLine)), contentWidth) : first;
+          bgLines.push('  ' + clipped + '\x1b[0m');
+        }
+      } else {
+        const emptyText = pinned.job.status === 'running'
+          ? 'Waiting for terminal output…'
+          : '(no output captured)';
+        bgLines.push('  ' + style.muted(fitPlain(emptyText, contentWidth)));
+      }
+      if (pinned.otherJobsCount > 0) {
+        bgLines.push('  ' + style.muted(`… +${pinned.otherJobsCount} other background ${pinned.otherJobsCount === 1 ? 'process' : 'processes'} (/bg · Ctrl+O)`));
+      }
+      bgLines.push(styleBarLine(line));
+    } else {
+      const { shown, hiddenCount } = visibleBgJobs(rows);
+      bgLines.push(style.muted('─'.repeat(Math.max(1, width))));
+      for (const job of shown) {
+        bgLines.push(formatBackgroundJobLine(job, { width, style, now }));
+      }
+      if (hiddenCount > 0) {
+        bgLines.push('  ' + style.muted(`… +${hiddenCount} more background ${hiddenCount === 1 ? 'process' : 'processes'} (/bg)`));
+      }
+      bgLines.push(styleBarLine(line));
     }
-    if (hiddenCount > 0) {
-      bgLines.push('  ' + style.muted(`… +${hiddenCount} more background ${hiddenCount === 1 ? 'process' : 'processes'} (/bg)`));
-    }
-    bgLines.push(styleBarLine(line));
 
     const startRow = rows - reservedRows + 1;
     let frameSeq = '\x1b7';
@@ -297,7 +473,7 @@ export function createStatusBar(output, initialContext, options = {}) {
     decodeStrings: false,
     write(chunk, encoding, done) {
       output.write(chunk);
-      if (chunk.includes('\x1b[0J')) draw(true);
+      if (!displaySuspended && chunk.includes('\x1b[0J')) draw(true);
       done();
     },
   });
@@ -322,6 +498,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   }
   function layout() {
     release();
+    if (displaySuspended) return;
     if (output.rows >= 3 && output.columns >= 2) {
       rows = output.rows;
       reservedRows = desiredReservedRows(rows);
@@ -335,6 +512,17 @@ export function createStatusBar(output, initialContext, options = {}) {
     editorOutput.emit('resize');
   }
 
+  function suspendDisplay() {
+    if (displaySuspended) return;
+    displaySuspended = true;
+    release();
+  }
+  function resumeDisplay() {
+    if (!displaySuspended) return;
+    displaySuspended = false;
+    if (!closed) layout();
+  }
+
   const signals = handleSigint ? ['SIGHUP', 'SIGINT', 'SIGTERM'] : ['SIGHUP', 'SIGTERM'];
   function suspend() {
     onSuspend?.();
@@ -344,7 +532,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   }
   function resume() {
     process.once('SIGTSTP', suspend);
-    layout();
+    if (!displaySuspended) layout();
     onResume?.();
   }
   function close() {
@@ -369,8 +557,10 @@ export function createStatusBar(output, initialContext, options = {}) {
   layout();
   return {
     editorOutput, close,
-    repaint() { draw(true); },
-    get pinned() { return rows > 0; },
+    suspendDisplay,
+    resumeDisplay,
+    repaint() { if (!displaySuspended) draw(true); },
+    get pinned() { return rows > 0 && !displaySuspended; },
     get reservedRows() { return reservedRows; },
     update(nextContext, nextPhase = phase, nextMeta = {}) {
       context = nextContext;
@@ -385,7 +575,11 @@ export function createStatusBar(output, initialContext, options = {}) {
         backgroundJobs = Array.isArray(nextMeta.backgroundJobs) ? nextMeta.backgroundJobs : [];
         syncBgTicker();
       }
-      draw();
+      if (nextMeta.pinnedBgOutput !== undefined) {
+        pinnedBgOutput = nextMeta.pinnedBgOutput || null;
+        syncBgTicker();
+      }
+      if (!displaySuspended) draw();
     },
   };
 }
@@ -648,6 +842,7 @@ export function createExtendedKeyNormalizer({ onData, timeoutMs = 50 } = {}) {
 export function createChatInput(input, output, {
   editorOutput = output,
   onEscape = null,
+  onBgWatch = null,
   escapeCodeTimeout = 100,
   sanitize = display,
 } = {}) {
@@ -728,6 +923,9 @@ export function createChatInput(input, output, {
       onEscape?.();
       return;
     }
+    if (key?.ctrl && !key.meta && !key.shift && key?.name === 'o') {
+      if (onBgWatch && onBgWatch() !== false) return;
+    }
     const isNewlineKey =
       ((key?.name === 'return' || key?.name === 'enter') && (key.shift || key.meta || key.ctrl)) ||
       (key?.name === 'enter' && key?.sequence === '\n');
@@ -782,6 +980,13 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   let partialRows = 0;
   let liveLines = [];
   let liveRows = 0;
+  let suspended = false;
+  const deferredWrites = [];
+
+  function queueDeferred(kind, text) {
+    deferredWrites.push({ kind, text });
+    if (deferredWrites.length > 1000) deferredWrites.shift();
+  }
 
   function countRows(lines, columns) {
     let total = 0;
@@ -839,6 +1044,11 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   function setLiveBlock(lines) {
     if (!stderrTty) return;
     const next = Array.isArray(lines) ? lines.map(String) : (lines ? [String(lines)] : []);
+    if (suspended) {
+      liveLines = next;
+      liveRows = 0;
+      return;
+    }
     if (!next.length && !liveLines.length) return;
     stderr.write('\x1b[?2026h');
     eraseEphemeral({ includeLive: true, includePartial: true });
@@ -848,6 +1058,11 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   }
 
   function clearLiveBlock() {
+    if (suspended) {
+      liveLines = [];
+      liveRows = 0;
+      return;
+    }
     if (!stderrTty || !liveLines.length) {
       liveLines = [];
       liveRows = 0;
@@ -858,6 +1073,12 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
 
   function commitLiveBlock(lines = []) {
     const finalLines = Array.isArray(lines) ? lines.map(String) : (lines ? [String(lines)] : []);
+    if (suspended) {
+      liveLines = [];
+      liveRows = 0;
+      for (const fl of finalLines) queueDeferred('log', fl);
+      return;
+    }
     if (!stderrTty) {
       if (finalLines.length) stderr.write(finalLines.join('\n') + '\n');
       liveLines = [];
@@ -882,6 +1103,10 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
 
   function writeLog(text = '') {
     const line = String(text);
+    if (suspended) {
+      queueDeferred('log', line);
+      return;
+    }
     const hasPrompt = canRedraw && promptVisible;
     const hasLive = stderrTty && liveLines.length > 0;
     if (!hasPrompt && !hasLive) {
@@ -902,6 +1127,10 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
 
   function writeReply(chunk) {
     if (!chunk) return;
+    if (suspended) {
+      queueDeferred('reply', String(chunk));
+      return;
+    }
     if (!sharedTty || !promptVisible) {
       if (stderrTty && liveLines.length) clearLiveBlock();
       stdout.write(chunk);
@@ -941,6 +1170,33 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     partialRows = 0;
   }
 
+  function suspend() {
+    if (suspended) return;
+    if (stderrTty && liveLines.length) {
+      eraseEphemeral({ includeLive: true, includePartial: true });
+    } else if (canRedraw && promptVisible) {
+      eraseEphemeral({ includeLive: false, includePartial: true });
+    }
+    promptVisible = false;
+    suspended = true;
+  }
+
+  function resume() {
+    if (!suspended) return;
+    suspended = false;
+    const pending = deferredWrites.splice(0, deferredWrites.length);
+    const savedLive = liveLines;
+    liveLines = [];
+    liveRows = 0;
+    for (const item of pending) {
+      if (item.kind === 'log') writeLog(item.text);
+      else if (item.kind === 'reply') writeReply(item.text);
+    }
+    if (savedLive.length) {
+      setLiveBlock(savedLive);
+    }
+  }
+
   function close() {
     if (stderrTty) stderr.off('resize', onResize);
   }
@@ -954,10 +1210,13 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     commitLiveBlock,
     setPromptVisible,
     clearPrompt,
+    suspend,
+    resume,
     close,
     get promptVisible() { return promptVisible; },
     get hasLiveBlock() { return liveLines.length > 0; },
     get canLiveRender() { return stderrTty; },
+    get suspended() { return suspended; },
   };
 }
 
@@ -1004,7 +1263,8 @@ export function helpText(output) {
     ['/auto [on|off]', 'Toggle auto-approval for shell commands'],
     ['/steer <msg>', 'Inject live guidance into the currently running turn'],
     ['/undo', 'Revert file changes from the last turn'],
-    ['/bg [cmd]', 'Inspect, view logs, or stop background processes (/bg logs|stop|clear)'],
+    ['/bg [cmd]', 'Watch live output, pin tail, inspect logs, or stop bg tasks (/bg watch|pin|unpin|logs|stop|clear)'],
+    ['/watch [id]', 'Open fullscreen live terminal viewer for a background task (shortcut: Ctrl+O)'],
     ['/update [apply]', 'Check current version vs. upstream release (and optionally install)'],
     ['/queue [clear]', 'Show or clear queued instructions'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
@@ -2414,4 +2674,411 @@ export function formatReviewCard(review, { width = null, output = process.stderr
   }
   lines.push(`  ${style.muted('╰' + '─'.repeat(Math.max(1, boxWidth - 2)) + '╯')}`);
   return lines.join('\n');
+}
+
+export function openBackgroundWatchView({
+  input = process.stdin,
+  output = process.stderr,
+  getJobs,
+  getOutput,
+  subscribe = null,
+  stopJob = null,
+  initialJobId = null,
+  isPinned = () => false,
+  onTogglePin = null,
+  redact = s => s,
+  escapeCodeTimeout = 50,
+} = {}) {
+  const style = terminal(output);
+  const preserveAnsi = detectColorLevel(output) > 0;
+  const decodedInput = new PassThrough();
+  const normalizer = createExtendedKeyNormalizer({
+    timeoutMs: Math.min(50, escapeCodeTimeout),
+    onData: chunk => decodedInput.write(chunk),
+  });
+  emitKeypressEvents(decodedInput, { escapeCodeTimeout });
+
+  let activeJobId = initialJobId || null;
+  let follow = true;
+  let scrollOffset = 0;
+  let lastMaxScroll = 0;
+  let lastViewportHeight = 10;
+  let confirmStop = false;
+  let closed = false;
+  let renderTimer = null;
+  let renderPending = false;
+  let clockTimer = null;
+  let unsubscribe = null;
+  let resolveDone;
+  const promise = new Promise(r => { resolveDone = r; });
+
+  function selectActiveJob(jobs) {
+    if (!jobs.length) {
+      activeJobId = null;
+      return { job: null, index: -1 };
+    }
+    if (activeJobId) {
+      const idx = jobs.findIndex(j => j.id === activeJobId || String(j.pid) === String(activeJobId));
+      if (idx !== -1) {
+        activeJobId = jobs[idx].id;
+        return { job: jobs[idx], index: idx };
+      }
+    }
+    const runningIdx = jobs.findIndex(j => j.status === 'running');
+    const chosenIdx = runningIdx !== -1 ? runningIdx : 0;
+    activeJobId = jobs[chosenIdx].id;
+    return { job: jobs[chosenIdx], index: chosenIdx };
+  }
+
+  function statusLabel(job) {
+    const status = String(job?.status || 'running');
+    if (status === 'running') return { dot: style.success('●'), plain: 'running', styled: style.success('running') };
+    if (status === 'exited') {
+      const plain = job?.exitCode != null ? `exit ${job.exitCode}` : 'done';
+      return { dot: style.muted('✓'), plain, styled: style.muted(plain) };
+    }
+    if (status === 'failed') {
+      const plain = job?.exitCode != null ? `exit ${job.exitCode}` : 'failed';
+      return { dot: style.error('!'), plain, styled: style.error(plain) };
+    }
+    return { dot: style.muted('■'), plain: 'stopped', styled: style.muted('stopped') };
+  }
+
+  function render() {
+    if (closed) return;
+    const cols = Math.max(20, output.columns || 80);
+    const rows = Math.max(7, output.rows || 24);
+    const viewportHeight = Math.max(1, rows - 5);
+    lastViewportHeight = viewportHeight;
+
+    const jobs = getJobs?.() || [];
+    const { job, index } = selectActiveJob(jobs);
+    let info = null;
+    if (job) {
+      try {
+        info = getOutput?.(job.id) || null;
+      } catch {
+        info = null;
+      }
+    }
+
+    const now = Date.now();
+    const rawOutput = info?.output ? redact(info.output) : '';
+    const logicalLines = rawOutput ? renderTerminalBufferLines(rawOutput, { preserveAnsi }) : [];
+    const visualLines = [];
+    for (const line of logicalLines) {
+      const wrapped = wrapAnsiLine(line, cols);
+      if (wrapped.length) {
+        for (const w of wrapped) visualLines.push(w);
+      } else {
+        visualLines.push('');
+      }
+    }
+
+    const maxScroll = Math.max(0, visualLines.length - viewportHeight);
+    lastMaxScroll = maxScroll;
+    if (follow) {
+      scrollOffset = maxScroll;
+    } else {
+      scrollOffset = Math.max(0, Math.min(scrollOffset, maxScroll));
+    }
+
+    // Row 1: Header
+    let headerLine;
+    if (job) {
+      const st = statusLabel(job);
+      const endRef = job.status === 'running' ? now : (job.endedAt || now);
+      const clock = `[${formatElapsedClock(endRef - (job.startedAt || now))}]`;
+      const pos = jobs.length > 1 ? ` (${index + 1}/${jobs.length})` : '';
+      const pinnedBadge = isPinned(job.id) ? '  ' + style.accent('[pinned]') : '';
+      const left = `${style.accent('◆ Background Watch')}  ${style.strong(job.id)}${style.muted(pos)}  ${st.dot} ${st.styled}  ${style.muted(clock)}  ${style.muted(`pid ${job.pid ?? '?'}`)}${pinnedBadge}`;
+      headerLine = displayWidth(left) <= cols ? left : fitPlain(stripVTControlCharacters(left), cols);
+    } else {
+      headerLine = `${style.accent('◆ Background Watch')}  ${style.muted('No background processes tracked')}`;
+    }
+
+    // Row 2: Command / source
+    let cmdLine;
+    if (job) {
+      const cmdSingle = String(job.command || '').replace(/\s+/g, ' ').trim();
+      const sourceTag = info?.logFile && info?.source === 'file' ? `  ·  log: ${basename(info.logFile)}` : '';
+      const budget = Math.max(8, cols - 4 - sourceTag.length);
+      cmdLine = `  ${style.muted('$')} ${fitPlain(cmdSingle, budget)}${sourceTag ? style.muted(sourceTag) : ''}`;
+    } else {
+      cmdLine = '  ' + style.muted('Start a background command (or press q / Esc to return to chat).');
+    }
+
+    const divider = style.muted('─'.repeat(cols));
+
+    // Viewport rows
+    const bodyRows = [];
+    if (!job) {
+      bodyRows.push('  ' + style.muted('No active or finished background processes in this session.'));
+    } else if (!visualLines.length) {
+      let waiting;
+      if (info?.source === 'external') {
+        waiting = 'External background process — output was redirected and no readable log file was detected.';
+      } else if (info?.source === 'file' && info?.logFile) {
+        waiting = `Waiting for output in ${basename(info.logFile)}…`;
+      } else if (job.status === 'running') {
+        waiting = 'Waiting for terminal output…';
+      } else {
+        waiting = '(process exited with no captured output)';
+      }
+      bodyRows.push('  ' + style.muted(fitPlain(waiting, Math.max(8, cols - 2))));
+    } else {
+      const slice = visualLines.slice(scrollOffset, scrollOffset + viewportHeight);
+      for (const vl of slice) {
+        bodyRows.push(vl + '\x1b[0m');
+      }
+    }
+    while (bodyRows.length < viewportHeight) bodyRows.push('');
+
+    // Footer row
+    let footerLine;
+    if (confirmStop && job) {
+      footerLine = '  ' + style.attention(fitPlain(`Stop ${job.id} (pid ${job.pid ?? '?'})? Press y to confirm, any other key to cancel`, Math.max(8, cols - 2)));
+    } else {
+      let leftBadge;
+      if (!job) {
+        leftBadge = style.muted('IDLE');
+      } else if (job.status === 'running') {
+        if (follow) {
+          leftBadge = `${style.success('● LIVE')} ${style.muted(`· ${visualLines.length} ${visualLines.length === 1 ? 'line' : 'lines'}${info?.outputTruncated ? ' (tail)' : ''}`)}`;
+        } else {
+          const from = scrollOffset + 1;
+          const to = Math.min(visualLines.length, scrollOffset + viewportHeight);
+          leftBadge = `${style.attention('⏸ PAUSED')} ${style.muted(`· ${from}-${to}/${visualLines.length}`)}`;
+        }
+      } else {
+        const st = statusLabel(job);
+        const range = !follow && visualLines.length > viewportHeight
+          ? ` · ${scrollOffset + 1}-${Math.min(visualLines.length, scrollOffset + viewportHeight)}/${visualLines.length}`
+          : ` · ${visualLines.length} ${visualLines.length === 1 ? 'line' : 'lines'}`;
+        leftBadge = `${st.dot} ${st.styled}${style.muted(range)}`;
+      }
+      const candidates = [
+        [
+          '↑↓/PgUpDn scroll',
+          'f live',
+          jobs.length > 1 ? 'Tab switch' : null,
+          onTogglePin ? 'p pin' : null,
+          job?.status === 'running' && stopJob ? 'K stop' : null,
+          'q/Esc back',
+        ].filter(Boolean).join(' · '),
+        [
+          '↑↓ scroll',
+          'f live',
+          jobs.length > 1 ? 'Tab next' : null,
+          onTogglePin ? 'p pin' : null,
+          'q/Esc back',
+        ].filter(Boolean).join(' · '),
+        '↑↓ · f · q/Esc',
+      ];
+      const leftWidth = displayWidth(leftBadge);
+      const chosenHint = candidates.find(h => leftWidth + 3 + h.length <= cols) || '';
+      if (chosenHint) {
+        const gap = Math.max(2, cols - leftWidth - chosenHint.length - 1);
+        footerLine = ` ${leftBadge}${' '.repeat(gap)}${style.muted(chosenHint)}`;
+      } else {
+        footerLine = ` ${leftBadge}`;
+      }
+    }
+
+    const screenRows = [headerLine, cmdLine, divider, ...bodyRows, divider, footerLine];
+    let frame = '\x1b[?2026h';
+    for (let r = 0; r < rows; r++) {
+      const content = screenRows[r] ?? '';
+      frame += `\x1b[${r + 1};1H\x1b[2K${content}`;
+    }
+    frame += '\x1b[?2026l';
+    output.write(frame);
+  }
+
+  function scheduleRender() {
+    if (closed) return;
+    if (renderTimer) {
+      renderPending = true;
+      return;
+    }
+    render();
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      if (renderPending && !closed) {
+        renderPending = false;
+        render();
+      }
+    }, 33);
+    renderTimer.unref?.();
+  }
+
+  function switchJob(delta) {
+    const jobs = getJobs?.() || [];
+    if (jobs.length <= 1) return;
+    const cur = jobs.findIndex(j => j.id === activeJobId);
+    const nextIdx = cur === -1 ? 0 : (cur + delta + jobs.length) % jobs.length;
+    activeJobId = jobs[nextIdx].id;
+    follow = true;
+    confirmStop = false;
+    render();
+  }
+
+  function onData(chunk) {
+    if (closed) return;
+    normalizer.write(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+  }
+
+  function onKey(text, key) {
+    if (closed) return;
+    if (confirmStop) {
+      if (text === 'y' || text === 'Y') {
+        confirmStop = false;
+        if (activeJobId && stopJob) {
+          try { stopJob(activeJobId); } catch {}
+        }
+        render();
+        return;
+      }
+      confirmStop = false;
+      render();
+      return;
+    }
+
+    if (
+      (key?.name === 'escape' && !key.ctrl && !key.shift) ||
+      key?.sequence === '\x1b[27u' ||
+      (key?.ctrl && (key?.name === 'c' || key?.name === 'o')) ||
+      (!key?.ctrl && !key?.meta && text === 'q')
+    ) {
+      close('user');
+      return;
+    }
+
+    const halfPage = Math.max(1, Math.floor(lastViewportHeight / 2));
+    if (key?.name === 'up' || (!key?.ctrl && !key?.meta && text === 'k')) {
+      follow = false;
+      scrollOffset = Math.max(0, scrollOffset - 1);
+      render();
+      return;
+    }
+    if (key?.name === 'down' || (!key?.ctrl && !key?.meta && text === 'j')) {
+      scrollOffset = Math.min(lastMaxScroll, scrollOffset + 1);
+      if (scrollOffset >= lastMaxScroll) follow = true;
+      render();
+      return;
+    }
+    if (key?.name === 'pageup' || (key?.ctrl && key?.name === 'u') || (!key?.ctrl && !key?.meta && text === 'b')) {
+      follow = false;
+      scrollOffset = Math.max(0, scrollOffset - halfPage);
+      render();
+      return;
+    }
+    if (key?.name === 'pagedown' || (key?.ctrl && key?.name === 'd')) {
+      scrollOffset = Math.min(lastMaxScroll, scrollOffset + halfPage);
+      if (scrollOffset >= lastMaxScroll) follow = true;
+      render();
+      return;
+    }
+    if (key?.name === 'home' || (!key?.ctrl && !key?.meta && text === 'g')) {
+      follow = false;
+      scrollOffset = 0;
+      render();
+      return;
+    }
+    if (key?.name === 'end' || (!key?.ctrl && !key?.meta && (text === 'G' || text === 'f' || text === ' '))) {
+      follow = true;
+      scrollOffset = lastMaxScroll;
+      render();
+      return;
+    }
+    if ((key?.name === 'tab' && !key?.shift) || key?.name === 'right' || (!key?.ctrl && !key?.meta && (text === 'l' || text === 'n'))) {
+      switchJob(1);
+      return;
+    }
+    if ((key?.name === 'tab' && key?.shift) || key?.name === 'left' || (!key?.ctrl && !key?.meta && text === 'h')) {
+      switchJob(-1);
+      return;
+    }
+    if (!key?.ctrl && !key?.meta && /^[1-9]$/.test(text || '')) {
+      const jobs = getJobs?.() || [];
+      const idx = Number(text) - 1;
+      if (idx < jobs.length) {
+        activeJobId = jobs[idx].id;
+        follow = true;
+        confirmStop = false;
+        render();
+      }
+      return;
+    }
+    if (!key?.ctrl && !key?.meta && text === 'p' && activeJobId && onTogglePin) {
+      onTogglePin(activeJobId);
+      render();
+      return;
+    }
+    if (!key?.ctrl && !key?.meta && text === 'K' && activeJobId && stopJob) {
+      const jobs = getJobs?.() || [];
+      const active = jobs.find(j => j.id === activeJobId);
+      if (active?.status === 'running') {
+        confirmStop = true;
+        render();
+      }
+    }
+  }
+
+  function onResize() {
+    render();
+  }
+
+  const prevRawMode = Boolean(input.isRaw);
+
+  function cleanupTerminal() {
+    if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+    if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+    if (unsubscribe) {
+      try { unsubscribe(); } catch {}
+      unsubscribe = null;
+    }
+    normalizer.reset();
+    input.off('data', onData);
+    decodedInput.off('keypress', onKey);
+    output.off?.('resize', onResize);
+    process.off('exit', cleanupSync);
+    try { input.setRawMode?.(prevRawMode); } catch {}
+    output.write('\x1b[?25h\x1b[?1049l');
+  }
+
+  function cleanupSync() {
+    if (closed) return;
+    closed = true;
+    cleanupTerminal();
+  }
+
+  function close(reason = 'external') {
+    if (closed) return;
+    closed = true;
+    cleanupTerminal();
+    resolveDone({ jobId: activeJobId, reason });
+  }
+
+  output.write('\x1b[?1049h\x1b[?25l');
+  try {
+    input.setRawMode?.(true);
+    input.resume?.();
+  } catch {}
+  input.on('data', onData);
+  decodedInput.on('keypress', onKey);
+  output.on?.('resize', onResize);
+  process.once('exit', cleanupSync);
+
+  if (typeof subscribe === 'function') {
+    unsubscribe = subscribe(null, () => scheduleRender());
+  }
+  clockTimer = setInterval(() => {
+    if (!closed) render();
+  }, 1000);
+  clockTimer.unref?.();
+
+  render();
+
+  return { promise, close };
 }
