@@ -6,6 +6,7 @@ import { defaultAuditDir, defaultExportPath, exportAuditFile } from './audit.mjs
 import { compressionThreshold } from './context.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { collectUsageStats, parseStatsArgs, renderTelegramUsageStats } from './stats.mjs';
+import { checkForUpdate, formatUpdateSource } from './update.mjs';
 
 const maxTelegramMessageLength = 4000;
 const maxTelegramHtmlLength = 4096;
@@ -23,6 +24,7 @@ export const telegramBotCommands = [
   { command: 'steer', description: 'Inject live guidance into the running task' },
   { command: 'undo', description: 'Revert file changes from the last turn' },
   { command: 'bg', description: 'List, view logs, or stop background processes' },
+  { command: 'update', description: 'Check local version vs. latest upstream release' },
   { command: 'queue', description: 'Show or clear queued tasks' },
   { command: 'review', description: 'Run or manage Codex/API code reviewer' },
   { command: 'audit', description: 'Audit log status, pause/resume, tag or export' },
@@ -1385,6 +1387,29 @@ export function createTelegramRelay({
         return true;
       }
       await api.sendMessage(chatId, 'Use /bg [list|logs <id>|stop <id>|clear].');
+      return true;
+    }
+
+    if (/^\/update(?:\s+check)?$/i.test(normalized)) {
+      try {
+        const checker = typeof session.checkForUpdate === 'function' ? session.checkForUpdate : checkForUpdate;
+        const info = await checker();
+        const header = info.status === 'update_available'
+          ? '🆕 <b>Update available</b>'
+          : info.status === 'ahead'
+            ? '⚡ <b>Local version is ahead of upstream</b>'
+            : '✅ <b>Up to date</b>';
+        const src = escapeHtml(formatUpdateSource(info.source));
+        const lines = [
+          header,
+          `Current: <code>v${escapeHtml(info.currentVersion)}</code>`,
+          `Upstream: <code>v${escapeHtml(info.latestVersion)}</code> (${src})`,
+        ];
+        if (info.releaseUrl) lines.push(`Release: ${escapeHtml(info.releaseUrl)}`);
+        await api.sendMessage(chatId, lines.join('\n'), { format: 'html' });
+      } catch (err) {
+        await api.sendMessage(chatId, `❌ Update check failed: ${display(redact(err.message))}`);
+      }
       return true;
     }
 

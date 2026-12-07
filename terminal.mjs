@@ -727,6 +727,7 @@ export function helpText(output) {
     ['/steer <msg>', 'Inject live guidance into the currently running turn'],
     ['/undo', 'Revert file changes from the last turn'],
     ['/bg [cmd]', 'Inspect, view logs, or stop background processes (/bg logs|stop|clear)'],
+    ['/update [apply]', 'Check current version vs. upstream release (and optionally install)'],
     ['/queue [clear]', 'Show or clear queued instructions'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
     ['/review [cmd]', 'Run Codex/API reviewer, apply feedback, or change review mode'],

@@ -29,7 +29,8 @@ import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { collectUsageStats, parseStatsArgs, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, startProgress, statusLine, taskNotice, ui, welcome } from './terminal.mjs';
+import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, startProgress, statusLine, taskNotice, terminal, ui, welcome } from './terminal.mjs';
+import { applyUpdate, checkForUpdate, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 
 const rawArgv = process.argv.slice(2);
 const normalizedArgv = [];
@@ -82,11 +83,14 @@ const { values, positionals } = parseArgs({
     'review-auto-apply-level': { type: 'string' },
     'review-max-rounds': { type: 'string' },
     'codex-bin': { type: 'string' },
+    update: { type: 'boolean' },
+    version: { type: 'boolean', short: 'v' },
     help: { type: 'boolean', short: 'h' },
   },
   allowPositionals: true,
 });
 if (values.help) { console.log(helpText(process.stdout)); process.exit(0); }
+if (values.version) { console.log(`neon-relay v${readLocalVersion()}`); process.exit(0); }
 
 function compactPhaseLabel(label) {
   if (label.startsWith('Waiting for ')) return 'Waiting';
@@ -205,6 +209,16 @@ async function microphone(seconds, { rl, signal, emit = console.error } = {}) {
 }
 
 async function main() {
+  if (values.update) {
+    const info = await checkForUpdate();
+    console.log(formatUpdateCheckTerminal(info, terminal(process.stdout)));
+    if (info.status === 'update_available') {
+      const applied = await applyUpdate(info);
+      console.log(applied.applied ? `Updated to v${applied.version}. ${applied.detail}` : applied.detail);
+    }
+    return;
+  }
+
   if (values['export-audit']) {
     const result = await exportAuditFile(values['export-audit'], {
       format: values['export-format'] || 'trajectories',
@@ -2109,6 +2123,30 @@ async function main() {
           continue;
         }
         log(ui.error('Error') + '  Use /bg [list|logs <id>|stop <id>|clear].');
+        continue;
+      }
+      const updateCmd = line.match(/^\/update(?:\s+(check|apply))?$/i);
+      if (updateCmd) {
+        const mode = (updateCmd[1] || 'check').toLowerCase();
+        try {
+          log('  ' + ui.muted('Checking upstream release…'));
+          const info = await checkForUpdate();
+          log(formatUpdateCheckTerminal(info, ui));
+          if (mode === 'apply') {
+            if (info.status !== 'update_available') {
+              log('  ' + ui.muted('Already on the latest version.'));
+            } else {
+              const res = await applyUpdate(info);
+              if (res.applied) {
+                log(ui.success('✓') + ` ${res.detail}${res.restartRequired ? ' Restart neon to run the new version.' : ''}`);
+              } else {
+                log('  ' + ui.muted(res.detail));
+              }
+            }
+          }
+        } catch (err) {
+          log(ui.error('Error') + '  ' + display(redact(err.message)));
+        }
         continue;
       }
       const effortCmd = line.match(/^\/effort(?:\s+(\S+))?$/i);

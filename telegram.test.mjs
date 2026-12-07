@@ -1543,3 +1543,37 @@ test('relay supports /bg to list, inspect logs, stop, and clear background proce
   await relay.handleUpdate({ update_id: 323, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg clear' } });
   assert.match(api.sent.at(-1).text, /Cleared 1 finished/);
 });
+
+test('relay supports /update to show local version vs. upstream release', async () => {
+  const api = createFakeTelegramApi();
+  const session = {
+    model: 'gemini-4-neon',
+    workspace: '/tmp/ws',
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => ({ tokens: 0, estimated: false }),
+    checkForUpdate: async () => ({
+      currentVersion: '0.1.0',
+      latestVersion: '0.2.0',
+      source: 'release',
+      status: 'update_available',
+      releaseUrl: 'https://github.com/alexanderfrey/neon-relay/releases/tag/v0.2.0',
+    }),
+  };
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({ update_id: 330, message: { chat: { id: 42 }, from: { id: 42 }, text: '/update' } });
+  const msg = api.sent.at(-1).text;
+  assert.match(msg, /Update available/);
+  assert.match(msg, /v0\.1\.0/);
+  assert.match(msg, /v0\.2\.0/);
+  assert.match(msg, /GitHub Release/);
+});
