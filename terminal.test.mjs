@@ -1435,3 +1435,63 @@ test('SSH flicker prevention: single atomic write per live redraw, identical fra
   ac.abort('done');
   await q;
 });
+
+test('createChatInput onTab toggles steer/queue prompt mode via refreshPrompt without losing draft text', async t => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { createChatInput, createLiveTerminal } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  let written = '';
+  const tty = Object.assign(new Writable({
+    decodeStrings: false,
+    write(chunk, _enc, done) { written += chunk; done(); },
+  }), { isTTY: true, rows: 24, columns: 80 });
+  const footer = createStatusBar(tty, { tokens: 100 }, { model: 'gemini-4-neon', handleSigint: false });
+
+  let mode = 'steer';
+  let live = null;
+  let rl = null;
+  rl = createChatInput(input, tty, {
+    editorOutput: footer.editorOutput,
+    escapeCodeTimeout: 20,
+    onTab() {
+      mode = mode === 'steer' ? 'queue' : 'steer';
+      rl.setPrompt(mode === 'queue' ? 'queue › ' : 'steer › ');
+      live.refreshPrompt();
+      return true;
+    },
+  });
+  live = createLiveTerminal({ stdout: tty, stderr: tty, footer, rl });
+  t.after(() => { live.close(); rl.close(); footer.close(); });
+
+  const q = rl.question('steer › ');
+  live.setPromptVisible(true);
+  input.write('add unit tests');
+  await delay(15);
+  assert.equal(rl.line, 'add unit tests');
+
+  // Press Tab -> toggles to queue › in-place without inserting a tab character
+  written = '';
+  input.write('\t');
+  await delay(15);
+  assert.equal(mode, 'queue');
+  assert.equal(rl.line, 'add unit tests');
+  assert.ok(written.includes('queue › add unit tests'));
+  assert.ok(!written.includes('\x1b[0J'));
+
+  // Press Kitty Tab -> toggles back to steer ›
+  written = '';
+  input.write('\x1b[9u');
+  await delay(15);
+  assert.equal(mode, 'steer');
+  assert.equal(rl.line, 'add unit tests');
+  assert.ok(written.includes('steer › add unit tests'));
+
+  // Press Tab + Enter -> submits in queue mode with intact text
+  input.write('\t\r');
+  assert.equal(await q, 'add unit tests');
+  assert.equal(mode, 'queue');
+});

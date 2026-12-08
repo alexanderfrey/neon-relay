@@ -915,6 +915,7 @@ export function createChatInput(input, output, {
   editorOutput = output,
   onEscape = null,
   onBgWatch = null,
+  onTab = null,
   escapeCodeTimeout = 100,
   sanitize = display,
 } = {}) {
@@ -997,6 +998,9 @@ export function createChatInput(input, output, {
     }
     if (key?.ctrl && !key.meta && !key.shift && key?.name === 'o') {
       if (onBgWatch && onBgWatch() !== false) return;
+    }
+    if (key?.name === 'tab' && !key.ctrl && !key.meta) {
+      if (onTab && onTab({ shift: Boolean(key.shift) }) !== false) return;
     }
     const isNewlineKey =
       ((key?.name === 'return' || key?.name === 'enter') && (key.shift || key.meta || key.ctrl)) ||
@@ -1373,6 +1377,16 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     lastPromptTotalRows = promptVisible ? measurePromptTotalRows(stderr.columns || 80) : 0;
   }
 
+  function refreshPrompt() {
+    if (!canRedraw || !promptVisible || suspended) return;
+    renderAtomicFrame({
+      includeLive: false,
+      includePartial: false,
+      drawLive: false,
+      drawPrompt: true,
+    });
+  }
+
   function clearPrompt() {
     if (canRedraw && promptVisible) {
       renderAtomicFrame({
@@ -1445,6 +1459,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     clearLiveBlock,
     commitLiveBlock,
     setPromptVisible,
+    refreshPrompt,
     clearPrompt,
     clearScreen,
     suspend,
@@ -1499,12 +1514,12 @@ export function helpText(output) {
     ['/stats [range]', 'Show usage stats in a GitHub contribution chart'],
     ['/effort [level]', 'Set thinking effort (default, minimal, low, medium, high)'],
     ['/auto [on|off]', 'Toggle auto-approval for shell commands'],
-    ['/steer <msg>', 'Inject live guidance into the currently running turn'],
+    ['/steer <msg>', 'Inject live guidance into the running turn (default Enter while busy)'],
     ['/undo', 'Revert file changes from the last turn'],
     ['/bg [cmd]', 'Watch live output, pin tail, inspect logs, or stop bg tasks (/bg watch|pin|unpin|logs|stop|clear)'],
     ['/watch [id]', 'Open fullscreen live terminal viewer for a background task (shortcut: Ctrl+O)'],
     ['/update [apply]', 'Check current version vs. upstream release (and optionally install)'],
-    ['/queue [clear]', 'Show or clear queued instructions'],
+    ['/queue [msg|clear]', 'Show, clear, or add queued follow-ups (while busy: Tab + Enter to queue)'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
     ['/review [cmd]', 'Run Codex/API reviewer, apply feedback, or change review mode'],
     ['/audit [cmd]', 'Inspect, pause/resume, tag, or export the session audit log'],
@@ -1520,7 +1535,7 @@ export function helpText(output) {
   return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--compact-model MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--reviewer codex|api] [--resume [latest|FILE]] [--confirm] ["prompt"]\n' +
     '  neon --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
     '  neon --export-audit PATH [--export-format trajectories|shell] [--export-out FILE]\n\n' +
-    'Type or paste a message, then press Enter (Shift+Enter / Alt+Enter for a newline). The prompt stays active while instructions run; press Esc to cancel the current request.\n' +
+    'Type or paste a message, then press Enter (Shift+Enter / Alt+Enter for a newline). While a task is running, Enter steers it live (Tab + Enter queues a follow-up); press Esc to cancel.\n' +
     commands.map(([key, description]) => output.columns && output.columns < 52
       ? '  ' + style.accent(key) + '\n    ' + description
       : '  ' + style.accent(key.padEnd(18)) + description).join('\n');

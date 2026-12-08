@@ -1712,3 +1712,33 @@ test('relay supports /version and /clear commands', async () => {
   assert.equal(resetCalls, 1);
   assert.match(api.sent.at(-1).text, /Conversation cleared/);
 });
+
+test('relay supports /queue <message> to enqueue follow-up instructions explicitly', async () => {
+  const api = createFakeTelegramApi();
+  const seen = [];
+  const session = {
+    bgCompactor: { awaitPending: async () => {} },
+    getContext: () => ({ contents: [], tokens: 0 }),
+    getUsage: () => ({ requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0, costUsd: null }),
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    settings: () => ({ model: 'gemini-4-neon', provider: 'gemini' }),
+    async turn(parts) {
+      seen.push(parts[0].text);
+      return { turnId: seen.length, replyText: 'Done: ' + parts[0].text, rounds: 1, toolCalls: 0, shellCommands: 0, durationMs: 5, context: { tokens: 10, estimated: false } };
+    },
+  };
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({ update_id: 601, message: { chat: { id: 42 }, from: { id: 42 }, text: '/queue run tests after' } });
+  await relay.turnQueue.waitForIdle();
+  assert.deepEqual(seen, ['run tests after']);
+  assert.ok(api.sent.some(m => m.text.includes('Done: run tests after')));
+});

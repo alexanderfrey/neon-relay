@@ -699,7 +699,7 @@ export function createTelegramRelay({
       '<code>/effort</code> [level] — default | minimal | low | medium | high',
       '<code>/auto</code> [on|off] — toggle shell auto-approval',
       '<code>/feedback</code> [on|off] — toggle 👍/👎 training buttons on replies',
-      '<code>/queue</code> [clear] — show or clear queued tasks',
+      '<code>/queue</code> [msg|clear] — show, clear, or add queued tasks',
       '<code>/review</code> [focus|apply|auto|rounds|on|off|changes|always|manual|status|reset] — Codex code reviewer',
       '<code>/audit</code> [status|on|off|tag|note|export] — manage audit log',
       '<code>/compact</code> [focus] — summarize history to free context space',
@@ -1242,9 +1242,10 @@ export function createTelegramRelay({
       return true;
     }
 
-    const queueCmd = normalized.match(/^\/queue(?:\s+(\S+))?$/i);
+    const queueCmd = normalized.match(/^\/queue(?:\s+([\s\S]+))?$/i);
     if (queueCmd) {
-      const arg = queueCmd[1]?.toLowerCase();
+      const rawArg = (queueCmd[1] || '').trim();
+      const arg = rawArg.toLowerCase();
       if (arg === 'clear') {
         const cleared = turnQueue.clearPending();
         await api.sendMessage(chatId, cleared
@@ -1252,8 +1253,18 @@ export function createTelegramRelay({
           : 'No queued tasks.');
         return true;
       }
-      if (arg) {
-        await api.sendMessage(chatId, 'Use /queue or /queue clear.');
+      if (rawArg) {
+        reviewer?.notifyUserActivity?.();
+        const item = turnQueue.enqueue({
+          label: rawArg,
+          parts: [{ text: rawArg }],
+          inputSource: 'telegram',
+          chatId,
+        });
+        const pos = turnQueue.snapshot().pendingCount;
+        await api.sendMessage(chatId, pos > 0
+          ? `⏳ Queued #${pos} (Task #${item.id}) · ${truncateLabel(display(rawArg), 70)}`
+          : `▸ Started Task #${item.id} · ${truncateLabel(display(rawArg), 70)}`);
         return true;
       }
       const state = turnQueue.snapshot();

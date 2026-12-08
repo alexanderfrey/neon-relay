@@ -3626,6 +3626,7 @@ export function createAgentSession({
             signal,
             log: hooks?.log || (() => {}),
             isCancelled: hooks?.isCancelled || isCancelled,
+            shouldInterrupt: () => pendingSteers.length > 0,
             parallelizeWrites: autoApprove,
             onBatchStart(batch, total) {
               hooks?.onBatchStart?.(batch, total, pending);

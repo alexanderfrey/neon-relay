@@ -598,3 +598,27 @@ test('readWorkspaceFile outline mode, searchFiles filesOnly/pagination, stale-fi
   await assert.rejects(resolveWorkspaceDirectory(dir, 'mod.mjs'), /Expected a directory/i);
   await assert.rejects(resolveWorkspaceDirectory(dir, '..'), /outside the workspace/i);
 });
+
+test('executeToolCalls skips remaining sequential tool batches when mid-turn steer interrupts', async () => {
+  let steered = false;
+  const ran = [];
+  const calls = [
+    { name: 'shell', args: { command: 'echo first' } },
+    { name: 'edit_file', args: { path: 'a.mjs', oldText: '1', newText: '2' } },
+    { name: 'shell', args: { command: 'echo third' } },
+  ];
+  const results = await executeToolCalls(
+    calls,
+    async call => {
+      ran.push(call.name);
+      steered = true;
+      return { ok: true };
+    },
+    { shouldInterrupt: () => steered },
+  );
+  assert.deepEqual(ran, ['shell']);
+  assert.deepEqual(results[0], { ok: true });
+  assert.equal(results[1].skipped, true);
+  assert.match(results[1].reason, /steering guidance/i);
+  assert.equal(results[2].skipped, true);
+});

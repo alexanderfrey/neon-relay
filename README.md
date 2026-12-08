@@ -317,8 +317,8 @@ Slash commands execute immediately—even while a background task is running:
 | `/effort [level]` | ✓ | ✓ | Show/pick thinking effort (`default`, `minimal`, `low`, `medium`, `high`; opens button picker in Telegram) |
 | `/auto [on\|off]` | ✓ | ✓ | Toggle shell auto-approval (opens button picker in Telegram when called without args) |
 | `/feedback [on\|off]` | — | ✓ | Toggle 👍/👎 training feedback buttons on completed Telegram replies |
-| `/queue [clear]` | ✓ | ✓ | Inspect or clear queued follow-up instructions |
-| `/steer <note>` | ✓ | ✓ | Inject live guidance into the currently running turn between tool rounds |
+| `/queue [msg\|clear]` | ✓ | ✓ | Inspect, clear, or add queued follow-up instructions (while busy in terminal: `Tab` + `Enter` queues instead of steering) |
+| `/steer <note>` | ✓ | ✓ | Inject live guidance into the currently running turn (default `Enter` while busy in terminal) |
 | `/undo` | ✓ | ✓ | Revert file changes made during the last turn |
 | `/bg [list\|watch\|pin\|unpin\|logs\|stop\|clear]` | ✓ | ✓ | Watch live output (`/bg watch [id]`), pin an inline tail (`/bg pin [id] [lines]`), inspect logs, stop, or clear tracked background processes |
 | `/watch [id]` | ✓ | — | Open fullscreen live terminal viewer for a background process (supports `\r` progress bars, scrollback, job switching, `p` to pin; shortcut: `Ctrl+O`) |
@@ -335,7 +335,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/exit` | ✓ | — | Flush audit log, stop Telegram polling, and exit cleanly |
 | `/help` | ✓ | ✓ | Show available commands |
 
-**Terminal shortcuts:** `Shift+Enter` (or `Alt+Enter` / `Ctrl-J`) inserts a newline · `Ctrl+O` opens fullscreen live watch mode for background tasks (press `q`/`Esc` to return to chat, `p` to pin inline tail) · `Esc` cancels the current active request (without losing your draft text) · `Ctrl-C` with text clears your draft without interrupting background tasks · `Ctrl-C` on an empty prompt cancels the active task & queue · `Ctrl-C` twice while idle (or `Ctrl-D`) exits cleanly.
+**Terminal shortcuts:** `Shift+Enter` (or `Alt+Enter` / `Ctrl-J`) inserts a newline · While busy, `Enter` steers the running turn (`steer › `) and `Tab` + `Enter` queues a follow-up (`queue › `) · `Ctrl+O` opens fullscreen live watch mode for background tasks (press `q`/`Esc` to return to chat, `p` to pin inline tail) · `Esc` cancels the current active request (without losing your draft text) · `Ctrl-C` with text clears your draft without interrupting background tasks · `Ctrl-C` on an empty prompt cancels the active task & queue · `Ctrl-C` twice while idle (or `Ctrl-D`) exits cleanly.
 
 ---
 

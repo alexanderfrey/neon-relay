@@ -813,6 +813,24 @@ async function main() {
         onResume: () => rl?.resumePaste?.(),
       })
     : null;
+  let busyInputMode = 'steer';
+  let lastBusyPromptState = false;
+  function currentPromptLabel() {
+    if (!turnQueue?.snapshot?.().busy) return ui.accent('›') + ' ';
+    return busyInputMode === 'queue'
+      ? ui.attention('queue ›') + ' '
+      : ui.accent('steer ›') + ' ';
+  }
+  function syncBusyPrompt() {
+    if (!rl || rlClosed) return;
+    const busy = Boolean(turnQueue?.snapshot?.().busy);
+    if (!busy) busyInputMode = 'steer';
+    lastBusyPromptState = busy;
+    rl.setPrompt?.(currentPromptLabel());
+    if (live?.promptVisible && !approvalActive && !bgWatchClose && !voiceCancel && !compactCancel && !resumeCancel) {
+      live.refreshPrompt?.();
+    }
+  }
   function onBgWatchShortcut() {
     if (bgWatchClose || voiceCancel || compactCancel || resumeCancel || approvalActive) return false;
     if (!promptController) return false;
@@ -824,11 +842,19 @@ async function main() {
     promptController.abort('bg_watch');
     return true;
   }
+  function onTabShortcut() {
+    if (bgWatchClose || voiceCancel || compactCancel || resumeCancel || approvalActive) return false;
+    if (!promptController || !turnQueue?.snapshot?.().busy) return false;
+    busyInputMode = busyInputMode === 'steer' ? 'queue' : 'steer';
+    syncBusyPrompt();
+    return true;
+  }
 
   rl = createChatInput(process.stdin, process.stderr, {
     editorOutput: footer?.editorOutput,
     onEscape,
     onBgWatch: onBgWatchShortcut,
+    onTab: onTabShortcut,
   });
   const live = createLiveTerminal({ stdout: process.stdout, stderr: process.stderr, footer, rl });
   log = line => live.writeLog(line);
@@ -1638,6 +1664,9 @@ async function main() {
           usage: statusUsage,
         });
       }
+      if (state.busy !== lastBusyPromptState) {
+        syncBusyPrompt();
+      }
     },
     onQueued(item, position) {
       if (item.chatId !== undefined) {
@@ -1888,7 +1917,7 @@ async function main() {
       savedDraft = null;
       let rawLine;
       try {
-        const questionPromise = ask(ui.accent('›') + ' ', promptController.signal);
+        const questionPromise = ask(currentPromptLabel(), promptController.signal);
         live.setPromptVisible(true);
         if (draftToRestore && draftToRestore.line) {
           rl.line = draftToRestore.line;
@@ -2013,9 +2042,10 @@ async function main() {
         }
         continue;
       }
-      const queueCmd = line.match(/^\/queue(?:\s+(\S+))?$/i);
+      const queueCmd = line.match(/^\/queue(?:\s+([\s\S]+))?$/i);
       if (queueCmd) {
-        const arg = queueCmd[1]?.toLowerCase();
+        const rawArg = (queueCmd[1] || '').trim();
+        const arg = rawArg.toLowerCase();
         if (arg === 'clear') {
           const cleared = turnQueue.clearPending();
           log(cleared
@@ -2023,8 +2053,10 @@ async function main() {
             : '  ' + ui.muted('No queued instructions.'));
           continue;
         }
-        if (arg) {
-          log(ui.error('Error') + '  Use /queue or /queue clear.');
+        if (rawArg) {
+          reviewer?.notifyUserActivity();
+          busyInputMode = 'steer';
+          turnQueue.enqueue({ label: rawArg, parts: [{ text: rawArg }], inputSource: 'interactive' });
           continue;
         }
         const state = turnQueue.snapshot();
@@ -2670,6 +2702,12 @@ async function main() {
         continue;
       }
       reviewer?.notifyUserActivity();
+      if (turnQueue.snapshot().busy && busyInputMode === 'steer') {
+        session.steer(line);
+        log('  ' + ui.accent('🧭 Steering queued') + '  ' + ui.muted(truncateLabel(display(line), 80) + '  · Tab + Enter to queue instead'));
+        continue;
+      }
+      busyInputMode = 'steer';
       turnQueue.enqueue({ label: line, parts: [{ text: line }], inputSource: 'interactive' });
     }
   } catch (error) {
