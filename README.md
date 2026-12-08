@@ -312,6 +312,7 @@ Slash commands execute immediately—even while a background task is running:
 | Command | CLI | Telegram | Description |
 | --- | :-: | :-: | --- |
 | `/status` | ✓ | ✓ | Model, backend, workspace, context tokens, cumulative token usage/cost, queue & audit stats |
+| `/version` | ✓ | ✓ | Show Neon version, install mode, Node/platform runtime, and active model |
 | `/stats [range] [metric]` | ✓ | ✓ | Historical usage stats rendered as a GitHub contribution chart (`30d`, `12w`, `6m`, `1y`; `tokens`, `calls`, `turns`, `cost`) |
 | `/effort [level]` | ✓ | ✓ | Show/pick thinking effort (`default`, `minimal`, `low`, `medium`, `high`; opens button picker in Telegram) |
 | `/auto [on\|off]` | ✓ | ✓ | Toggle shell auto-approval (opens button picker in Telegram when called without args) |
@@ -329,6 +330,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/compact [focus]` | ✓ | ✓ | Summarize conversation history on demand to free context space |
 | `/resume [target]` | ✓ | ✓ | List recent sessions or resume a previous session (`latest`, `list`, `all`, number, ID prefix, or file; button picker in Telegram) |
 | `/cancel` | ✓ | ✓ | Cancel the active turn and clear queued instructions |
+| `/clear` | ✓ | ✓ | Clear the terminal screen and reset conversation history |
 | `/reset` | ✓ | ✓ | Cancel active work, clear conversation history, and start a new trajectory segment |
 | `/exit` | ✓ | — | Flush audit log, stop Telegram polling, and exit cleanly |
 | `/help` | ✓ | ✓ | Show available commands |

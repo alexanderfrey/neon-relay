@@ -293,6 +293,77 @@ export function parseEffort(value) {
   return level;
 }
 
+export function parseOfflineWaitMs(value, defaultMs = 30 * 60 * 1000) {
+  if (value === undefined || value === null || String(value).trim() === '') return defaultMs;
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'infinite' || normalized === 'infinity' || normalized === 'forever' || normalized === '-1') {
+    return Infinity;
+  }
+  if (normalized === '0' || normalized === 'off' || normalized === 'false' || normalized === 'no') {
+    return 0;
+  }
+  const secs = Number(normalized);
+  if (Number.isFinite(secs) && secs > 0) return Math.round(secs * 1000);
+  return defaultMs;
+}
+
+export function formatOfflineDuration(ms) {
+  const totalSec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return hrs > 0 ? `${hrs}h ${pad(mins)}m` : `${mins}m ${pad(secs)}s`;
+}
+
+const NETWORK_DISCONNECT_CODES = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EAI_NONAME',
+  'EAI_FAIL',
+  'EAI_NODATA',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'EHOSTDOWN',
+  'ENETRESET',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'ERR_SOCKET_CLOSED',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CLOSED',
+]);
+
+export function isNetworkDisconnectError(error, signal = null) {
+  if (!error || isCancelled(error, signal) || signal?.aborted) return false;
+  if (error?.name === 'TimeoutError') return true;
+  const queue = [error];
+  const seen = new Set();
+  while (queue.length) {
+    const cur = queue.shift();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    const code = String(cur.code || '');
+    if (code && NETWORK_DISCONNECT_CODES.has(code)) return true;
+    const msg = String(cur.message || '');
+    if (/fetch failed|socket hang up|terminated|network error|other side closed|offline|ECONNRESET|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EPIPE|ECONNREFUSED|connection reset|connection closed/i.test(msg)) {
+      return true;
+    }
+    if (cur.cause) queue.push(cur.cause);
+    if (Array.isArray(cur.errors)) {
+      for (const nested of cur.errors) queue.push(nested);
+    }
+  }
+  return false;
+}
+
 export function parseProvider(value) {
   const provider = String(value).trim().toLowerCase();
   if (!providers.includes(provider)) {
@@ -1852,6 +1923,9 @@ export function createAgentSession({
   runToolImpl = null,
   pricing = null,
   onStateChange = null,
+  offlineWaitMs = 30 * 60 * 1000,
+  offlineInitialBackoffMs = 1000,
+  offlineMaxBackoffMs = 15_000,
 } = {}) {
   const isGemini = provider === 'gemini';
   const geminiBase = baseUrl ? normalizeBaseUrl(baseUrl) : 'https://generativelanguage.googleapis.com/v1beta';
@@ -1930,34 +2004,103 @@ export function createAgentSession({
     return headers;
   }
 
-  async function postWithRetry(requestFn, signal, onRetry) {
+  async function waitWithOfflineTicks(waitMs, { signal, offlineSince, onTick } = {}) {
+    if (waitMs <= 1500 || typeof onTick !== 'function') {
+      await delay(waitMs, undefined, { signal });
+      return;
+    }
+    const endAt = Date.now() + waitMs;
+    while (true) {
+      const remaining = endAt - Date.now();
+      if (remaining <= 0) return;
+      const slice = Math.min(1000, remaining);
+      await delay(slice, undefined, { signal });
+      const left = endAt - Date.now();
+      if (left > 250) {
+        onTick(left, Date.now() - offlineSince);
+      }
+    }
+  }
+
+  function computeOfflineWait(attemptNum, elapsedMs) {
+    const exp = Math.min(Math.max(0, attemptNum - 1), 4);
+    const baseMs = Math.min(offlineMaxBackoffMs, offlineInitialBackoffMs * (2 ** exp));
+    const jitter = Math.min(400, Math.floor(baseMs * 0.15 * Math.random()));
+    const rawWait = baseMs + jitter;
+    return Number.isFinite(offlineWaitMs)
+      ? Math.max(10, Math.min(rawWait, Math.max(10, offlineWaitMs - elapsedMs)))
+      : rawWait;
+  }
+
+  async function postWithRetry(requestFn, signal, onRetry, { allowOfflineWait = true, onReconnect = null } = {}) {
     const retryable = new Set([429, 500, 502, 503, 504]);
-    const maxAttempts = 3;
-    for (let attempt = 0; ; attempt++) {
+    const maxHttpAttempts = 3;
+    let httpAttempts = 0;
+    let quickErrorAttempts = 0;
+    let offlineSince = null;
+    let offlineAttempts = 0;
+
+    while (true) {
       let response;
       try {
         response = await requestFn();
       } catch (error) {
-        if (isCancelled(error, signal) || error?.name === 'TimeoutError' || attempt >= maxAttempts) throw error;
-        const baseMs = 1000 * (attempt + 1);
-        const jitter = Math.floor(Math.random() * 400);
+        if (isCancelled(error, signal) || signal?.aborted) throw error;
+        const disconnect = isNetworkDisconnectError(error, signal);
+        if (disconnect && allowOfflineWait && offlineWaitMs > 0) {
+          if (offlineSince === null) offlineSince = Date.now();
+          offlineAttempts++;
+          const elapsedMs = Date.now() - offlineSince;
+          if (offlineAttempts > 2 && elapsedMs >= offlineWaitMs) {
+            throw error;
+          }
+          const waitMs = computeOfflineWait(offlineAttempts, elapsedMs);
+          const isOffline = offlineAttempts >= 2 || elapsedMs >= Math.max(1500, offlineInitialBackoffMs * 1.5);
+          const formatMsg = (remMs, elMs) => isOffline
+            ? `Offline · waiting for network (${formatOfflineDuration(elMs)}) · retry in ${Math.max(1, Math.ceil(remMs / 1000))}s`
+            : `Connection hiccup · retrying in ${Math.max(1, Math.ceil(remMs / 1000))}s`;
+          onRetry?.(formatMsg(waitMs, elapsedMs), { offline: isOffline, elapsedMs, waitMs, attempt: offlineAttempts });
+          await waitWithOfflineTicks(waitMs, {
+            signal,
+            offlineSince,
+            onTick: isOffline
+              ? (remMs, elMs) => onRetry?.(formatMsg(remMs, elMs), { offline: true, elapsedMs: elMs, waitMs: remMs, attempt: offlineAttempts })
+              : null,
+          });
+          continue;
+        }
+        if (error?.name === 'TimeoutError' || quickErrorAttempts >= maxHttpAttempts) throw error;
+        quickErrorAttempts++;
+        const baseMs = Math.min(offlineMaxBackoffMs, offlineInitialBackoffMs * quickErrorAttempts);
+        const jitter = Math.min(400, Math.floor(baseMs * 0.2 * Math.random()));
         const waitMs = baseMs + jitter;
-        onRetry?.('Connection hiccup · retrying in ' + Math.ceil(waitMs / 1000) + 's');
+        onRetry?.('Connection hiccup · retrying in ' + Math.max(1, Math.ceil(waitMs / 1000)) + 's', { offline: false, waitMs, attempt: quickErrorAttempts });
         await delay(waitMs, undefined, { signal });
         continue;
       }
-      if (!retryable.has(response.status) || attempt >= maxAttempts) return response;
+
+      if (offlineSince !== null) {
+        const elapsedMs = Date.now() - offlineSince;
+        const attempts = offlineAttempts;
+        offlineSince = null;
+        offlineAttempts = 0;
+        onReconnect?.({ elapsedMs, attempts });
+      }
+
+      if (!retryable.has(response.status) || httpAttempts >= maxHttpAttempts) return response;
+      httpAttempts++;
       const retryAfter = Number(response.headers.get('retry-after'));
       const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 && retryAfter <= 30
         ? retryAfter * 1000
-        : (1000 * (attempt + 1) * (attempt + 1)) + Math.floor(Math.random() * 500);
+        : (1000 * httpAttempts * httpAttempts) + Math.floor(Math.random() * 500);
       await response.body?.cancel().catch(() => {});
-      onRetry?.(`${providerLabel} busy (HTTP ${response.status}) · retrying in ${Math.ceil(waitMs / 1000)}s`);
+      onRetry?.(`${providerLabel} busy (HTTP ${response.status}) · retrying in ${Math.ceil(waitMs / 1000)}s`, { offline: false, waitMs, attempt: httpAttempts });
       await delay(waitMs, undefined, { signal });
     }
   }
 
-  async function postOpenAiChat(body, signal, onRetry, { buildFallbackBody = null } = {}) {
+  async function postOpenAiChat(body, signal, onRetry, { buildFallbackBody = null, allowOfflineWait = true, onReconnect = null } = {}) {
+    const retryOpts = { allowOfflineWait, onReconnect };
     const reqBody = openAiIncludeUsage
       ? { ...body, stream: true, stream_options: { include_usage: true } }
       : { ...body, stream: true };
@@ -1965,6 +2108,7 @@ export function createAgentSession({
       () => fetchWithTimeout(openAiChatEndpoint, reqBody, openAiHeaders(), signal),
       signal,
       onRetry,
+      retryOpts,
     );
     if (response.status === 400) {
       const clonedText = await response.clone().text().catch(() => '');
@@ -1975,6 +2119,7 @@ export function createAgentSession({
           () => fetchWithTimeout(openAiChatEndpoint, { ...body, stream: true }, openAiHeaders(), signal),
           signal,
           onRetry,
+          retryOpts,
         );
       } else if (openAiCacheControl && buildFallbackBody && /cache_control|ephemeral|content/i.test(clonedText)) {
         await response.body?.cancel().catch(() => {});
@@ -1987,13 +2132,14 @@ export function createAgentSession({
           () => fetchWithTimeout(openAiChatEndpoint, retryBody, openAiHeaders(), signal),
           signal,
           onRetry,
+          retryOpts,
         );
       }
     }
     return response;
   }
 
-  async function count(contents, signal) {
+  async function count(contents, signal, { allowOfflineWait = true, onRetry = null, onReconnect = null } = {}) {
     if (!isGemini) {
       const msgs = toOpenAiMessages(contents, systemInstruction);
       return Math.ceil(Buffer.byteLength(JSON.stringify(msgs)) / 4);
@@ -2006,6 +2152,8 @@ export function createAgentSession({
         signal,
       ),
       signal,
+      onRetry,
+      { allowOfflineWait, onReconnect },
     );
     const data = await response.json();
     if (!response.ok || !Number.isSafeInteger(data.totalTokens) || data.totalTokens < 0) {
@@ -2014,7 +2162,7 @@ export function createAgentSession({
     return data.totalTokens;
   }
 
-  async function summarize(contents, signal, focus = '') {
+  async function summarize(contents, signal, focus = '', { allowOfflineWait = true, onRetry = null, onReconnect = null } = {}) {
     const focusNote = focus && String(focus).trim()
       ? ' Pay special attention to preserving details about: ' + String(focus).trim() + '.'
       : '';
@@ -2040,6 +2188,8 @@ export function createAgentSession({
           signal,
         ),
         signal,
+        onRetry,
+        { allowOfflineWait, onReconnect },
       );
       await readGeminiStream(response, text => { summary += text; }, update => Object.assign(sumUsage, update));
     } else {
@@ -2053,7 +2203,7 @@ export function createAgentSession({
           { role: 'user', content: transcriptText },
         ],
         max_tokens: 4096,
-      }, signal);
+      }, signal, onRetry, { allowOfflineWait, onReconnect });
       await readOpenAiStream(response, text => { summary += text; }, update => Object.assign(sumUsage, update));
     }
 
@@ -2105,8 +2255,8 @@ export function createAgentSession({
     const working = pruned.prunedCount > 0 ? pruned.context : snapshot;
     const next = await compressIfNeeded(working, {
       threshold: effectiveThreshold,
-      count: contents => count(contents, signal),
-      summarize: contents => summarize(contents, signal),
+      count: contents => count(contents, signal, { allowOfflineWait: false }),
+      summarize: contents => summarize(contents, signal, '', { allowOfflineWait: false }),
       onCompressed(before, after, summary) {
         notice = 'Context compressed · ' + before.toLocaleString('en-US') + ' → ' + after.toLocaleString('en-US') + ' tokens';
         audit?.record('context.compressed', { mode: 'background', tokensBefore: before, tokensAfter: after, summary });
@@ -2998,12 +3148,14 @@ export function createAgentSession({
     if (current.upperBound < effectiveThreshold) return current;
     hooks?.onCompactStart?.(current);
     try {
+      const compactRetry = (msg, meta = {}) => hooks?.onRetry?.(msg, { ...meta, stage: 'compact' });
+      const compactReconnect = info => hooks?.onReconnect?.({ ...info, stage: 'compact' });
       return await compressIfNeeded(current, {
         threshold: effectiveThreshold,
-        count: contents => count(contents, signal),
+        count: contents => count(contents, signal, { onRetry: compactRetry, onReconnect: compactReconnect }),
         summarize(contents) {
           hooks?.onCompactSummarizing?.(current);
-          return summarize(contents, signal);
+          return summarize(contents, signal, '', { onRetry: compactRetry, onReconnect: compactReconnect });
         },
         onCompressed(before, after, summary) {
           audit?.record('context.compressed', { mode: 'inline', tokensBefore: before, tokensAfter: after, summary });
@@ -3195,12 +3347,19 @@ export function createAgentSession({
             }
             hooks?.onUsage?.(liveContext, showedReply, liveUsage);
           };
-          const onRetryNotice = msg => {
+          const onRetryNotice = (msg, meta = {}) => {
             retries++;
-            audit?.record('model.retry', { attempt: retries, message: msg }, roundMeta);
-            hooks?.onRetry?.(msg, { turnId, round: rounds, attempt: retries });
+            audit?.record('model.retry', { attempt: retries, message: msg, offline: Boolean(meta.offline) }, roundMeta);
+            hooks?.onRetry?.(msg, { turnId, round: rounds, attempt: retries, ...meta });
+          };
+          const onReconnectNotice = ({ elapsedMs = 0, attempts = 0 } = {}) => {
+            audit?.record('model.reconnected', { elapsedMs, attempts }, roundMeta);
+            hooks?.onReconnect?.({ turnId, round: rounds, elapsedMs, attempts });
           };
 
+          let streamOfflineSince = null;
+          let streamOfflineAttempts = 0;
+          let nonNetworkStreamAttempts = 0;
           for (let streamAttempt = 0; ; streamAttempt++) {
             showedReply = false;
             reply = streamedReply(key, text => {
@@ -3244,6 +3403,7 @@ export function createAgentSession({
                   ),
                   signal,
                   onRetryNotice,
+                  { onReconnect: onReconnectNotice },
                 );
                 if (response.status === 400 && wantThoughts) {
                   const clonedText = await response.clone().text().catch(() => '');
@@ -3259,6 +3419,7 @@ export function createAgentSession({
                       ),
                       signal,
                       onRetryNotice,
+                      { onReconnect: onReconnectNotice },
                     );
                   }
                 }
@@ -3278,23 +3439,46 @@ export function createAgentSession({
                 const openAiBody = buildOpenAiBody(openAiCacheControl);
                 const response = await postOpenAiChat(openAiBody, signal, onRetryNotice, {
                   buildFallbackBody: () => buildOpenAiBody(false),
+                  onReconnect: onReconnectNotice,
                 });
                 hooks?.onReceiving?.({ turnId, round: rounds });
                 content = await readOpenAiStream(response, text => reply.append(display(text)), onUsageUpdate);
               }
+              if (streamOfflineSince !== null) {
+                onReconnectNotice({ elapsedMs: Date.now() - streamOfflineSince, attempts: streamOfflineAttempts });
+                streamOfflineSince = null;
+                streamOfflineAttempts = 0;
+              }
               break;
             } catch (streamError) {
-              if (
-                !showedReply &&
-                !isCancelled(streamError, signal) &&
-                !signal?.aborted &&
-                streamAttempt < 2 &&
-                isRetryableStreamError(streamError)
-              ) {
-                const waitMs = 1000 * (streamAttempt + 1) + Math.floor(Math.random() * 400);
-                onRetryNotice(`Stream interrupted · retrying in ${Math.ceil(waitMs / 1000)}s`);
-                await delay(waitMs, undefined, { signal });
-                continue;
+              if (!showedReply && !isCancelled(streamError, signal) && !signal?.aborted) {
+                if (isNetworkDisconnectError(streamError, signal) && offlineWaitMs > 0) {
+                  if (streamOfflineSince === null) streamOfflineSince = Date.now();
+                  streamOfflineAttempts++;
+                  const elapsedMs = Date.now() - streamOfflineSince;
+                  if (streamOfflineAttempts <= 2 || elapsedMs < offlineWaitMs) {
+                    const waitMs = computeOfflineWait(streamOfflineAttempts, elapsedMs);
+                    const isOffline = streamOfflineAttempts >= 2 || elapsedMs >= Math.max(1500, offlineInitialBackoffMs * 1.5);
+                    const formatMsg = (remMs, elMs) => isOffline
+                      ? `Offline · stream interrupted (${formatOfflineDuration(elMs)}) · retry in ${Math.max(1, Math.ceil(remMs / 1000))}s`
+                      : `Stream interrupted · retrying in ${Math.max(1, Math.ceil(remMs / 1000))}s`;
+                    onRetryNotice(formatMsg(waitMs, elapsedMs), { offline: isOffline, elapsedMs, waitMs });
+                    await waitWithOfflineTicks(waitMs, {
+                      signal,
+                      offlineSince: streamOfflineSince,
+                      onTick: isOffline
+                        ? (remMs, elMs) => onRetryNotice(formatMsg(remMs, elMs), { offline: true, elapsedMs: elMs, waitMs: remMs })
+                        : null,
+                    });
+                    continue;
+                  }
+                } else if (nonNetworkStreamAttempts < 2 && isRetryableStreamError(streamError)) {
+                  nonNetworkStreamAttempts++;
+                  const waitMs = Math.min(offlineMaxBackoffMs, offlineInitialBackoffMs * nonNetworkStreamAttempts) + Math.floor(Math.random() * 400);
+                  onRetryNotice(`Stream interrupted · retrying in ${Math.max(1, Math.ceil(waitMs / 1000))}s`, { offline: false, waitMs });
+                  await delay(waitMs, undefined, { signal });
+                  continue;
+                }
               }
               throw streamError;
             }

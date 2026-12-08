@@ -14,11 +14,13 @@ import {
   defaultSystemInstruction,
   display,
   effortLevels,
+  formatOfflineDuration,
   formatUsageDetail,
   getConfigValue,
   isCancelled,
   loadWorkspaceContext,
   parseEffort,
+  parseOfflineWaitMs,
   parseUsagePricing,
   readLocalEnv,
   resolveBackendConfig,
@@ -30,7 +32,7 @@ import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { collectUsageStats, parseStatsArgs, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
 import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, taskNotice, terminal, ui, welcome } from './terminal.mjs';
-import { applyUpdate, checkForUpdate, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
+import { applyUpdate, checkForUpdate, detectInstallMode, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 
 const rawArgv = process.argv.slice(2);
 const normalizedArgv = [];
@@ -752,6 +754,7 @@ async function main() {
       return /^(?:0|1|true|false|yes|no|on|off)$/i.test(v) ? '' : v;
     })(),
     enableBackgroundCompaction: interactiveChat,
+    offlineWaitMs: parseOfflineWaitMs(getConfigValue(['NEON_OFFLINE_WAIT_SECONDS'], process.env, localEnv)),
     shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
     pricing,
     onStateChange() {
@@ -778,6 +781,7 @@ async function main() {
         model: activeModel,
         effort: session.getEffort(),
         usage: statusUsage,
+        workspace: display(workspace),
         ...reviewerStatusMeta(),
         contextLimit,
         handleSigint: false,
@@ -1124,9 +1128,20 @@ async function main() {
               roundProgress = beginProgress(stage, pending);
             }
           },
-          onRetry(msg) {
+          onRetry(msg, meta = {}) {
+            if (meta?.offline) {
+              refreshFooter(latestStreamContext, 'Offline · waiting');
+            }
             if (usePanel) ensurePanel().setPhase(msg);
             else roundProgress?.update(msg);
+          },
+          onReconnect({ elapsedMs = 0, round } = {}) {
+            refreshFooter(latestStreamContext, round > 1 ? `Round ${round}` : 'Thinking');
+            if (elapsedMs >= 2000) {
+              log('  ' + ui.success('✓') + ' ' + ui.muted(`Reconnected after ${formatOfflineDuration(elapsedMs)} · continuing…`));
+            }
+            if (usePanel) ensurePanel().setPhase(round > 1 ? `Thinking · round ${round}` : 'Thinking', { round });
+            else roundProgress?.update('Reconnected · continuing…');
           },
           onReceiving({ round }) {
             if (usePanel) ensurePanel().setPhase('Receiving', { round });
@@ -1839,6 +1854,7 @@ async function main() {
           model: activeModel,
           effort: session.getEffort(),
           usage: session.getUsage(),
+          workspace: display(workspace),
           contextLimit,
           phase,
           width: process.stderr.columns || 80,
@@ -1907,6 +1923,13 @@ async function main() {
         break;
       }
       if (line === '/help') { log(helpText(process.stderr)); continue; }
+      if (line.toLowerCase() === '/version') {
+        const ver = readLocalVersion();
+        const mode = detectInstallMode();
+        log(`${ui.accent('◆ Neon')}  ${ui.strong(`v${ver}`)}  ${ui.muted(`· ${mode} · node ${process.version} · ${process.platform}/${process.arch}`)}`);
+        log('  ' + ui.muted(`model · ${activeModel} (${provider}) · workspace · ${display(workspace)} · /update to check releases`));
+        continue;
+      }
       if (line === '/status') {
         const q = turnQueue.snapshot();
         const ctx = session.getContext();
@@ -2217,6 +2240,19 @@ async function main() {
           compactCancel = null;
           restoreCompactKeys?.();
         }
+        continue;
+      }
+      if (line.toLowerCase() === '/clear') {
+        turnQueue.cancelActive({ clearQueue: true });
+        await turnQueue.waitForIdle();
+        compressionNotice = null;
+        collapsedStore.length = 0;
+        session.resetContext();
+        reviewer.reset();
+        statusContext = session.getContext();
+        live.clearScreen();
+        refreshFooter(statusContext, idlePhase(), session.getUsage());
+        log(ui.success('✓') + ' Screen & conversation cleared.');
         continue;
       }
       if (line === '/reset') {

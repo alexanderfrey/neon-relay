@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CancelledError, display, effortLevels, formatUsageDetail, formatUsageStats, isCancelled, truncateLabel } from './agent.mjs';
+import { CancelledError, display, effortLevels, formatOfflineDuration, formatUsageDetail, formatUsageStats, isCancelled, truncateLabel } from './agent.mjs';
 import { defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext } from './audit.mjs';
 import { compressionThreshold } from './context.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { collectUsageStats, parseStatsArgs, renderTelegramUsageStats } from './stats.mjs';
-import { checkForUpdate, formatUpdateSource } from './update.mjs';
+import { checkForUpdate, detectInstallMode, formatUpdateSource, readLocalVersion } from './update.mjs';
 
 const maxTelegramMessageLength = 4000;
 const maxTelegramHtmlLength = 4096;
@@ -17,6 +17,7 @@ const defaultLinkPreviewOptions = { is_disabled: true };
 
 export const telegramBotCommands = [
   { command: 'status', description: 'Show model, workspace, queue & audit status' },
+  { command: 'version', description: 'Show Neon version and runtime info' },
   { command: 'stats', description: 'Show usage stats in a GitHub activity chart' },
   { command: 'effort', description: 'Choose thinking effort level' },
   { command: 'auto', description: 'Toggle shell command auto-approval' },
@@ -31,6 +32,7 @@ export const telegramBotCommands = [
   { command: 'compact', description: 'Summarize history to free context space' },
   { command: 'resume', description: 'List or resume a previous session' },
   { command: 'cancel', description: 'Cancel active task and clear queue' },
+  { command: 'clear', description: 'Clear conversation history' },
   { command: 'reset', description: 'Clear conversation history' },
   { command: 'help', description: 'Show commands and usage' },
 ];
@@ -693,6 +695,7 @@ export function createTelegramRelay({
       '<b>Commands:</b>',
       '<code>/status</code> — session, queue, context, usage &amp; audit status',
       '<code>/stats</code> [range] [metric] — usage stats in a GitHub chart',
+      '<code>/version</code> — show Neon version and runtime info',
       '<code>/effort</code> [level] — default | minimal | low | medium | high',
       '<code>/auto</code> [on|off] — toggle shell auto-approval',
       '<code>/feedback</code> [on|off] — toggle 👍/👎 training buttons on replies',
@@ -702,7 +705,7 @@ export function createTelegramRelay({
       '<code>/compact</code> [focus] — summarize history to free context space',
       '<code>/resume</code> [latest|all|id|number] — list or resume a previous session',
       '<code>/cancel</code> — cancel active task and clear queue',
-      '<code>/reset</code> — clear conversation history',
+      '<code>/clear</code> / <code>/reset</code> — clear conversation history',
       '<code>/help</code> — show this message',
     ].join('\n');
   }
@@ -1019,9 +1022,16 @@ export function createTelegramRelay({
           onUsage(liveContext, _showedReply, liveUsage) {
             onPhase?.(null, liveContext, liveUsage);
           },
-          onRetry(msg) {
+          onRetry(msg, meta = {}) {
             statusHeader = `⏳ Task #${item.id} · ${msg}`;
-            onPhase?.('Telegram · retry', null, session.getUsage?.());
+            onPhase?.(meta?.offline ? 'Telegram · offline' : 'Telegram · retry', null, session.getUsage?.());
+            flushStatus(false).catch(() => {});
+          },
+          onReconnect({ elapsedMs = 0, round } = {}) {
+            statusHeader = elapsedMs >= 2000
+              ? `⏳ Task #${item.id} · Reconnected (${formatOfflineDuration(elapsedMs)}) · continuing…`
+              : (round > 1 ? `⏳ Task #${item.id} · Round ${round}…` : `⏳ Task #${item.id} · Thinking…`);
+            onPhase?.(round > 1 ? `Telegram · r${round}` : 'Telegram', null, session.getUsage?.());
             flushStatus(false).catch(() => {});
           },
           onToolEvent(event) {
@@ -1260,12 +1270,27 @@ export function createTelegramRelay({
       return true;
     }
 
-    if (normalized === '/reset') {
+    if (normalized === '/reset' || normalized === '/clear') {
       turnQueue.cancelActive({ clearQueue: true });
       await turnQueue.waitForIdle();
       session.resetContext();
       reviewer?.reset();
       await api.sendMessage(chatId, '✓ Conversation cleared.');
+      return true;
+    }
+
+    if (normalized === '/version') {
+      const ver = readLocalVersion();
+      const mode = detectInstallMode();
+      const info = session.settings?.() || {};
+      const lines = [
+        `<b>◆ Neon</b> <code>v${escapeHtml(ver)}</code>`,
+        `Runtime: <code>${escapeHtml(mode)}</code> · Node <code>${escapeHtml(process.version)}</code> · <code>${escapeHtml(`${process.platform}/${process.arch}`)}</code>`,
+      ];
+      if (info.model) {
+        lines.push(`Model: <code>${escapeHtml(info.model)}</code>${info.provider ? ` (${escapeHtml(info.provider)})` : ''}`);
+      }
+      await api.sendMessage(chatId, lines.join('\n'), { format: 'html' });
       return true;
     }
 

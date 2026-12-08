@@ -1327,3 +1327,49 @@ test('openBackgroundWatchView streams live updates, scrolls, switches jobs, pins
   assert.ok(screen.includes('\x1b[?25h\x1b[?1049l'));
   assert.equal(subListener, null);
 });
+
+test('statusLine and createStatusBar show compacted repo path across widths and createLiveTerminal.clearScreen clears and repaints footer', async t => {
+  const { homedir } = await import('node:os');
+  const { stripVTControlCharacters } = await import('node:util');
+  const { createLiveTerminal } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const repoPath = `${homedir()}/projects/deep/gemini-neon`;
+  const ctx = { tokens: 12345, estimated: false };
+
+  const wide = statusLine(ctx, { workspace: repoPath, model: 'gemini-4-neon', effort: 'medium', phase: 'Ready', width: 130 });
+  assert.ok(wide.length <= 130);
+  assert.ok(wide.startsWith('~/projects/deep/gemini-neon'));
+  assert.ok(wide.includes('gemini-4-neon'));
+  assert.ok(wide.includes('Ready'));
+
+  const standard = statusLine(ctx, { workspace: repoPath, model: 'gemini-4-neon', effort: 'medium', phase: 'Ready', width: 80 });
+  assert.ok(standard.length <= 80);
+  assert.ok(standard.includes('gemini-neon'));
+  assert.ok(standard.includes('gemini-4-neon'));
+
+  const narrow = statusLine(ctx, { workspace: repoPath, model: 'gemini-4-neon', effort: 'medium', phase: 'Ready', width: 46 });
+  assert.ok(narrow.length <= 46);
+  assert.ok(narrow.includes('gemini-neon'));
+  assert.ok(narrow.includes('12,345 / 400k'));
+
+  let written = '';
+  const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 120 });
+  tty.on('data', chunk => { written += chunk.toString('utf8'); });
+  const bar = createStatusBar(tty, ctx, { model: 'gemini-4-neon', workspace: repoPath, handleSigint: false });
+  t.after(() => bar.close());
+  assert.ok(stripVTControlCharacters(written).includes('~/projects/deep/gemini-neon'));
+
+  // clearScreen clears viewport, resets live block, and repaints status bar footer
+  const live = createLiveTerminal({ stdout: tty, stderr: tty, footer: bar });
+  t.after(() => live.close());
+  live.setLiveBlock(['ephemeral progress']);
+  assert.equal(live.hasLiveBlock, true);
+  written = '';
+  live.clearScreen();
+  assert.equal(live.hasLiveBlock, false);
+  assert.ok(written.includes('\x1b[2J\x1b[H'));
+  assert.ok(stripVTControlCharacters(written).includes('~/projects/deep/gemini-neon'));
+});

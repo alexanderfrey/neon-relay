@@ -6,7 +6,7 @@ import { arch, platform } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const fallbackVersion = '0.1.2';
+export const fallbackVersion = '0.1.3';
 export const defaultRepo = 'alexanderfrey/neon-relay';
 
 let cachedLocalVersion = null;

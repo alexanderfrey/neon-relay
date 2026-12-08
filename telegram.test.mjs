@@ -1682,3 +1682,33 @@ test('relay supports /resume picker buttons, direct /resume latest and ID prefix
   assert.match(api.edits.at(-1).text, /Resume cancelled/);
   await currentAudit.close();
 });
+
+test('relay supports /version and /clear commands', async () => {
+  const api = createFakeTelegramApi();
+  let resetCalls = 0;
+  const session = {
+    getContext: () => ({ contents: [], tokens: 0 }),
+    getUsage: () => ({ requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0, costUsd: null }),
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    settings: () => ({ model: 'gemini-4-neon', provider: 'gemini' }),
+    resetContext: () => { resetCalls++; },
+  };
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({ update_id: 501, message: { chat: { id: 42 }, from: { id: 42 }, text: '/version' } });
+  const verMsg = api.sent.at(-1);
+  assert.match(verMsg.text, /Neon.*v\d+\.\d+\.\d+/s);
+  assert.match(verMsg.text, /gemini-4-neon/);
+
+  await relay.handleUpdate({ update_id: 502, message: { chat: { id: 42 }, from: { id: 42 }, text: '/clear' } });
+  assert.equal(resetCalls, 1);
+  assert.match(api.sent.at(-1).text, /Conversation cleared/);
+});

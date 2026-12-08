@@ -42,7 +42,7 @@ export function terminal(output) {
 
 export const ui = terminal(process.stderr);
 
-export function statusLine(context, { phase = '', model = '', effort = '', usage = null, reviewer = '', contextLimit = undefined, width = 80 } = {}) {
+export function statusLine(context, { phase = '', model = '', effort = '', usage = null, reviewer = '', workspace = '', contextLimit = undefined, width = 80 } = {}) {
   if (width <= 0) return '';
   const info = [model, effort ? 'effort: ' + effort : ''].filter(Boolean);
   const usageFull = formatUsageStats(usage);
@@ -51,60 +51,98 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
   const compact = contextBar(context, 40, contextLimit);
   const minimal = contextBar(context, 0, contextLimit);
   const rev = String(reviewer || '').trim();
-  const candidates = [];
+  const wsRaw = String(workspace || '').trim();
+  const wsVariants = wsRaw
+    ? [...new Set([
+        compactPath(wsRaw, Math.min(44, Math.max(16, Math.floor(width * 0.36)))),
+        compactPath(wsRaw, Math.min(24, Math.max(10, Math.floor(width * 0.25)))),
+        basename(wsRaw),
+      ].filter(Boolean))]
+    : [];
   const join = (parts, separator) => parts.filter(Boolean).join(separator);
 
-  if (usageFull) {
-    const labeled = 'ctx ' + minimal;
+  function buildCandidates(wsPrefix = '') {
+    const lead = wsPrefix ? [wsPrefix] : [];
+    const list = [];
+
+    if (usageFull) {
+      const labeled = 'ctx ' + minimal;
+      if (info.length || phase || rev) {
+        list.push(!wsPrefix || wsPrefix === wsVariants[0]
+          ? join([...lead, ...info, full, usageFull, phase, rev], '  ·  ')
+          : null);
+        list.push(join([...lead, ...info, full, usageFull, phase, rev], ' · '));
+        list.push(join([...lead, ...info, compact, usageFull, phase, rev], ' · '));
+        list.push(join([...lead, ...info, labeled, usageFull, phase, rev], ' · '));
+        if (usageCompact && usageCompact !== usageFull) {
+          list.push(join([...lead, ...info, compact, usageCompact, phase, rev], ' · '));
+          list.push(join([...lead, ...info, labeled, usageCompact, phase, rev], ' · '));
+        }
+        list.push(join([...lead, model, labeled, usageFull, phase, rev], ' · '));
+        if (usageCompact && usageCompact !== usageFull) {
+          list.push(join([...lead, model, labeled, usageCompact, phase, rev], ' · '));
+        }
+        if (rev) {
+          list.push(join([...lead, model, labeled, usageCompact || usageFull, rev], ' · '));
+          list.push(join([...lead, labeled, usageFull, phase, rev], ' · '));
+          list.push(join([...lead, labeled, phase, rev], ' · '));
+          list.push(join([...lead, minimal, phase, rev], ' · '));
+          list.push(join([...lead, minimal, rev], ' · '));
+        }
+        list.push(join([...lead, labeled, usageFull, phase], ' · '));
+        list.push(join([...lead, minimal, usageFull, phase], ' · '));
+      }
+      if (info.length && (phase || rev)) {
+        list.push(join([...lead, ...info, labeled, usageCompact || usageFull], ' · '));
+        list.push(join([...lead, ...info, minimal, usageCompact || usageFull], ' · '));
+      }
+      list.push(join([...lead, compact, usageFull], ' · '));
+      list.push(join([...lead, labeled, usageCompact || usageFull], ' · '));
+      list.push(join([...lead, minimal, usageCompact || usageFull], ' · '));
+    }
+
     if (info.length || phase || rev) {
-      candidates.push(join([...info, full, usageFull, phase, rev], '  ·  '));
-      candidates.push(join([...info, full, usageFull, phase, rev], ' · '));
-      candidates.push(join([...info, compact, usageFull, phase, rev], ' · '));
-      candidates.push(join([...info, labeled, usageFull, phase, rev], ' · '));
-      if (usageCompact && usageCompact !== usageFull) {
-        candidates.push(join([...info, compact, usageCompact, phase, rev], ' · '));
-        candidates.push(join([...info, labeled, usageCompact, phase, rev], ' · '));
+      list.push(!wsPrefix || wsPrefix === wsVariants[0]
+        ? join([...lead, ...info, full, phase, rev], '  ·  ')
+        : null);
+      list.push(join([...lead, ...info, full, phase, rev], ' · '));
+      list.push(join([...lead, ...info, compact, phase, rev], ' · '));
+      list.push(join([...lead, ...info, minimal, phase, rev], ' · '));
+      if (wsPrefix && model && effort) {
+        list.push(join([...lead, model, minimal, phase, rev], ' · '));
       }
-      candidates.push(join([model, labeled, usageFull, phase, rev], ' · '));
       if (rev) {
-        candidates.push(join([model, labeled, usageCompact || usageFull, rev], ' · '));
-        candidates.push(join([labeled, usageFull, phase, rev], ' · '));
-        candidates.push(join([labeled, phase, rev], ' · '));
-        candidates.push(join([minimal, phase, rev], ' · '));
-        candidates.push(join([minimal, rev], ' · '));
+        list.push(join([...lead, model, minimal, phase, rev], ' · '));
+        list.push(join([...lead, model, minimal, rev], ' · '));
+        list.push(join([...lead, minimal, phase, rev], ' · '));
+        list.push(join([...lead, minimal, rev], ' · '));
       }
-      candidates.push(join([labeled, usageFull, phase], ' · '));
-      candidates.push(join([minimal, usageFull, phase], ' · '));
     }
     if (info.length && (phase || rev)) {
-      candidates.push(join([...info, labeled, usageCompact || usageFull], ' · '));
-      candidates.push(join([...info, minimal, usageCompact || usageFull], ' · '));
+      list.push(join([...lead, ...info, compact], ' · '));
+      list.push(join([...lead, ...info, minimal], ' · '));
     }
-    candidates.push(join([compact, usageFull], ' · '));
-    candidates.push(join([labeled, usageCompact || usageFull], ' · '));
-    candidates.push(join([minimal, usageCompact || usageFull], ' · '));
+    if (model && effort) {
+      list.push(join([...lead, model, minimal], ' · '));
+    }
+    list.push(join([...lead, full], ' · '), join([...lead, compact], ' · '), join([...lead, minimal], ' · '));
+    return list;
   }
 
-  if (info.length || phase || rev) {
-    candidates.push(join([...info, full, phase, rev], '  ·  '));
-    candidates.push(join([...info, full, phase, rev], ' · '));
-    candidates.push(join([...info, compact, phase, rev], ' · '));
-    candidates.push(join([...info, minimal, phase, rev], ' · '));
-    if (rev) {
-      candidates.push(join([model, minimal, phase, rev], ' · '));
-      candidates.push(join([model, minimal, rev], ' · '));
-      candidates.push(join([minimal, phase, rev], ' · '));
-      candidates.push(join([minimal, rev], ' · '));
+  if (!wsVariants.length) {
+    const candidates = buildCandidates('');
+    const chosen = candidates.find(line => line.length <= width) ?? minimal;
+    return chosen.slice(0, width);
+  }
+  const perVariant = wsVariants.map(ws => buildCandidates(ws));
+  const maxLen = Math.max(...perVariant.map(list => list.length));
+  const candidates = [];
+  for (let i = 0; i < maxLen; i++) {
+    for (const list of perVariant) {
+      if (i < list.length && list[i]) candidates.push(list[i]);
     }
   }
-  if (info.length && (phase || rev)) {
-    candidates.push(join([...info, compact], ' · '));
-    candidates.push(join([...info, minimal], ' · '));
-  }
-  if (model && effort) {
-    candidates.push(join([model, minimal], ' · '));
-  }
-  candidates.push(full, compact, minimal);
+  candidates.push(...buildCandidates(''));
   const chosen = candidates.find(line => line.length <= width) ?? minimal;
   return chosen.slice(0, width);
 }
@@ -256,6 +294,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   let usage = options.usage || null;
   let reviewer = options.reviewer || '';
   let reviewerActive = Boolean(options.reviewerActive);
+  let workspace = options.workspace || '';
   let contextLimit = options.contextLimit;
   let backgroundJobs = Array.isArray(options.backgroundJobs) ? options.backgroundJobs : [];
   let pinnedBgOutput = options.pinnedBgOutput || null;
@@ -408,7 +447,7 @@ export function createStatusBar(output, initialContext, options = {}) {
       updateScrollRegion(nextReserved);
     }
     const width = Math.max(0, output.columns - 1);
-    const line = statusLine(context, { phase, model, effort, usage, reviewer, contextLimit, width });
+    const line = statusLine(context, { phase, model, effort, usage, reviewer, workspace, contextLimit, width });
 
     if (reservedRows <= 1) {
       const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${line}`;
@@ -570,6 +609,7 @@ export function createStatusBar(output, initialContext, options = {}) {
       if (nextMeta.usage !== undefined) usage = nextMeta.usage;
       if (nextMeta.reviewer !== undefined) reviewer = nextMeta.reviewer;
       if (nextMeta.reviewerActive !== undefined) reviewerActive = Boolean(nextMeta.reviewerActive);
+      if (nextMeta.workspace !== undefined) workspace = nextMeta.workspace || '';
       if (nextMeta.contextLimit !== undefined) contextLimit = nextMeta.contextLimit;
       if (nextMeta.backgroundJobs !== undefined) {
         backgroundJobs = Array.isArray(nextMeta.backgroundJobs) ? nextMeta.backgroundJobs : [];
@@ -1197,6 +1237,19 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     }
   }
 
+  function clearScreen() {
+    liveLines = [];
+    liveRows = 0;
+    partialReply = '';
+    partialRows = 0;
+    promptVisible = false;
+    if (canRedraw && rl) rl.prevRows = 0;
+    if (!stderrTty || suspended) return;
+    stderr.write('\x1b[?2026h\x1b[2J\x1b[H');
+    footer?.repaint?.();
+    stderr.write('\x1b[?2026l');
+  }
+
   function close() {
     if (stderrTty) stderr.off('resize', onResize);
   }
@@ -1210,6 +1263,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     commitLiveBlock,
     setPromptVisible,
     clearPrompt,
+    clearScreen,
     suspend,
     resume,
     close,
@@ -1258,6 +1312,7 @@ export function helpText(output) {
   const style = terminal(output);
   const commands = [
     ['/status', 'Show session, context, token usage/cost, queue & audit status'],
+    ['/version', 'Show Neon version, install mode, and runtime info'],
     ['/stats [range]', 'Show usage stats in a GitHub contribution chart'],
     ['/effort [level]', 'Set thinking effort (default, minimal, low, medium, high)'],
     ['/auto [on|off]', 'Toggle auto-approval for shell commands'],
@@ -1274,6 +1329,7 @@ export function helpText(output) {
     ['/resume [target]', 'List or resume a previous session (latest, number, id, or file)'],
     ['/cancel', 'Cancel the active turn and clear queued instructions'],
     ['/voice [seconds]', 'Record a message (default 10s; Enter to stop)'],
+    ['/clear', 'Clear the terminal screen and reset conversation history'],
     ['/reset', 'Cancel active work and clear the conversation'],
     ['/exit', 'End the session'],
     ['/help', 'Show commands'],

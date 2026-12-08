@@ -1608,3 +1608,122 @@ test('createBackgroundProcessManager streams live output to subscribers and auto
   assert.ok(extEvents.some(e => e.event === 'output' && e.job?.id === ext.id));
   assert.ok(mgr.getDisplayOutput(ext.id).output.includes('Step 2: loss=0.45'));
 });
+
+test('graceful offline wait-and-resume handles prolonged disconnects, mid-stream drops, and instant cancellation', async t => {
+  const {
+    CancelledError,
+    createAgentSession,
+    formatOfflineDuration,
+    isCancelled,
+    isNetworkDisconnectError,
+    parseOfflineWaitMs,
+  } = await import('./agent.mjs');
+
+  // 1. Helpers & error classification (including Node 22 AggregateError + TimeoutError)
+  assert.equal(parseOfflineWaitMs(undefined), 30 * 60 * 1000);
+  assert.equal(parseOfflineWaitMs('120'), 120_000);
+  assert.equal(parseOfflineWaitMs('0'), 0);
+  assert.equal(parseOfflineWaitMs('infinite'), Infinity);
+  assert.equal(formatOfflineDuration(12_000), '12s');
+  assert.equal(formatOfflineDuration(84_000), '1m 24s');
+  assert.equal(formatOfflineDuration(3_720_000), '1h 02m');
+
+  const dnsErr = Object.assign(new TypeError('fetch failed'), {
+    cause: Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }),
+  });
+  const aggErr = Object.assign(new TypeError('fetch failed'), {
+    cause: new AggregateError([Object.assign(new Error('unreachable'), { code: 'ENETUNREACH' })], 'AggregateError'),
+  });
+  const timeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
+  const badUrlErr = new TypeError('Invalid URL');
+  assert.equal(isNetworkDisconnectError(dnsErr), true);
+  assert.equal(isNetworkDisconnectError(aggErr), true);
+  assert.equal(isNetworkDisconnectError(timeoutErr), true);
+  assert.equal(isNetworkDisconnectError(badUrlErr), false);
+  assert.equal(isNetworkDisconnectError(new CancelledError()), false);
+
+  const dir = await mkdtemp(join(tmpdir(), 'neon-offline-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const makeOkResponse = text => new Response(
+    `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] })}\n\n`,
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
+
+  // 2. Prolonged disconnect (> 3 consecutive network failures) waits and resumes automatically
+  let attempt = 0;
+  let activeFetch = async () => {
+    attempt++;
+    if (attempt <= 5) throw dnsErr;
+    return makeOkResponse('Back online and finished!');
+  };
+
+  const session = createAgentSession({
+    key: 'test-key',
+    workspace: dir,
+    fetchImpl: (...args) => activeFetch(...args),
+    enableBackgroundCompaction: false,
+    offlineWaitMs: 5000,
+    offlineInitialBackoffMs: 10,
+    offlineMaxBackoffMs: 25,
+  });
+
+  const retryEvents = [];
+  const reconnectEvents = [];
+  let reply = '';
+  await session.turn([{ text: 'Continue training check' }], undefined, {}, {
+    onRetry: (msg, meta) => retryEvents.push({ msg, meta }),
+    onReconnect: info => reconnectEvents.push(info),
+    onStreamText: chunk => { reply += chunk; },
+  });
+
+  assert.equal(attempt, 6);
+  assert.equal(reply.trim(), 'Back online and finished!');
+  assert.ok(retryEvents.some(e => e.meta?.offline === true && /Offline/i.test(e.msg)));
+  assert.equal(reconnectEvents.length, 1);
+  assert.equal(reconnectEvents[0].attempts, 5);
+
+  // 3. Mid-stream socket drop before reply text retries through offline window and completes
+  let streamCalls = 0;
+  activeFetch = async () => {
+    streamCalls++;
+    if (streamCalls <= 4) {
+      const brokenBody = new ReadableStream({
+        start(controller) {
+          controller.error(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+        },
+      });
+      return new Response(brokenBody, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    return makeOkResponse('Recovered mid-stream!');
+  };
+
+  let streamReply = '';
+  const streamReconnects = [];
+  await session.turn([{ text: 'Run second step' }], undefined, {}, {
+    onReconnect: info => streamReconnects.push(info),
+    onStreamText: chunk => { streamReply += chunk; },
+  });
+  assert.equal(streamCalls, 5);
+  assert.equal(streamReply.trim(), 'Recovered mid-stream!');
+  assert.equal(streamReconnects.length, 1);
+
+  // 4. Cancelling via AbortController aborts immediately during an offline wait
+  const slowSession = createAgentSession({
+    key: 'test-key',
+    workspace: dir,
+    fetchImpl: async () => { throw aggErr; },
+    enableBackgroundCompaction: false,
+    offlineWaitMs: 60_000,
+    offlineInitialBackoffMs: 5_000,
+    offlineMaxBackoffMs: 15_000,
+  });
+  const ac = new AbortController();
+  const started = Date.now();
+  setTimeout(() => ac.abort(new CancelledError()), 40);
+  await assert.rejects(
+    () => slowSession.turn([{ text: 'Cancel me while offline' }], ac.signal),
+    err => isCancelled(err, ac.signal),
+  );
+  assert.ok(Date.now() - started < 1000, 'Expected cancellation during offline wait to abort promptly');
+});
