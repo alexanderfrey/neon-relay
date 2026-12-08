@@ -139,6 +139,77 @@ function estimateCostFromPricing(delta, pricing) {
   );
 }
 
+const EDIT_TOOL_NAMES = new Set(['edit_file', 'multi_edit', 'write_file', 'delete_file', 'move_file']);
+
+function emptyTrainingCounts() {
+  return {
+    trajectories: 0,
+    completedTurns: 0,
+    shellSteps: 0,
+    editSteps: 0,
+    preferencePairs: 0,
+    annotations: 0,
+    totalSamples: 0,
+  };
+}
+
+function finalizeFileTrainingStats(fileState, training) {
+  if (fileState.segmentHasActivity) {
+    training.trajectories++;
+    fileState.segmentHasActivity = false;
+  }
+  for (let i = 0; i < fileState.reviews.length - 1; i++) {
+    const rev = fileState.reviews[i];
+    if (rev.verdict !== 'issues' && rev.verdict !== 'suggestions') continue;
+    const nextRev = fileState.reviews[i + 1];
+    if (nextRev.verdict !== 'lgtm') continue;
+    const rejectedId = rev.turnIds.at(-1);
+    const chosenId = nextRev.turnIds.at(-1);
+    if (rejectedId != null && chosenId != null && rejectedId !== chosenId && fileState.turns.has(rejectedId) && fileState.turns.has(chosenId)) {
+      training.preferencePairs++;
+    }
+  }
+  for (const turn of fileState.turns.values()) {
+    for (const afterRound of turn.steerRounds) {
+      const hasBefore = turn.rounds.some(r => r <= afterRound);
+      const hasAfter = turn.rounds.some(r => r > afterRound);
+      if (hasBefore && hasAfter) training.preferencePairs++;
+    }
+    if (turn.declinedRounds.length && turn.approvedRounds.length) {
+      for (const dRound of turn.declinedRounds) {
+        if (turn.approvedRounds.some(aRound => aRound > dRound)) {
+          training.preferencePairs++;
+        }
+      }
+    }
+  }
+  const turnList = [...fileState.turns.values()].sort((a, b) => a.turnId - b.turnId);
+  for (const undoneTurnId of fileState.undos) {
+    const undone = undoneTurnId != null ? fileState.turns.get(undoneTurnId) : null;
+    if (!undone) continue;
+    if (turnList.some(t => t.turnId > undone.turnId && t.status === 'completed')) {
+      training.preferencePairs++;
+    }
+  }
+}
+
+export function formatTrainingSummary(training, { compact = false } = {}) {
+  if (!training) return '';
+  const total = training.totalSamples || 0;
+  const parts = [];
+  if (training.trajectories > 0) parts.push(`${training.trajectories.toLocaleString('en-US')} ${training.trajectories === 1 ? 'trajectory' : 'trajectories'}`);
+  if (training.shellSteps > 0) parts.push(`${training.shellSteps.toLocaleString('en-US')} shell`);
+  if (training.editSteps > 0) parts.push(`${training.editSteps.toLocaleString('en-US')} ${training.editSteps === 1 ? 'edit' : 'edits'}`);
+  if (training.preferencePairs > 0) parts.push(`${training.preferencePairs.toLocaleString('en-US')} pref`);
+  if (compact) {
+    return `${total.toLocaleString('en-US')} ${total === 1 ? 'sample' : 'samples'}`;
+  }
+  if (!total) return '0 samples';
+  const breakdown = parts.length ? ` (${parts.join(' · ')})` : '';
+  const ann = training.annotations > 0 ? ` · ${training.annotations.toLocaleString('en-US')} tagged` : '';
+  return `${total.toLocaleString('en-US')} ${total === 1 ? 'sample' : 'samples'}${breakdown}${ann}`;
+}
+
 export async function collectUsageStats({
   auditDirs = [],
   auditFiles = [],
@@ -174,6 +245,7 @@ export async function collectUsageStats({
 
   const days = new Map();
   let filesScanned = 0;
+  const training = emptyTrainingCounts();
 
   for (const filePath of [...candidateFiles].sort()) {
     let raw;
@@ -188,6 +260,21 @@ export async function collectUsageStats({
     let isAuditFile = false;
     let currentModel = null;
     let fileSessionId = null;
+    const fileState = {
+      segmentHasActivity: false,
+      turns: new Map(),
+      reviews: [],
+      undos: [],
+    };
+    const ensureTurn = turnId => {
+      const id = turnId ?? 0;
+      let t = fileState.turns.get(id);
+      if (!t) {
+        t = { turnId: id, rounds: [], steerRounds: [], declinedRounds: [], approvedRounds: [], status: 'in_progress' };
+        fileState.turns.set(id, t);
+      }
+      return t;
+    };
 
     for (const rawLine of lines) {
       const line = rawLine.trim();
@@ -213,6 +300,47 @@ export async function collectUsageStats({
         currentModel = data.model;
       } else if (event.type === 'model.request' && typeof data.model === 'string' && data.model) {
         currentModel = data.model;
+      } else if (event.type === 'session.reset' || event.type === 'session.resumed') {
+        if (fileState.segmentHasActivity) {
+          training.trajectories++;
+          fileState.segmentHasActivity = false;
+        }
+      }
+
+      if (event.type === 'turn.start') {
+        fileState.segmentHasActivity = true;
+        ensureTurn(event.turnId);
+      } else if (event.type === 'turn.end') {
+        const t = ensureTurn(event.turnId);
+        t.status = data.status || 'completed';
+        if (t.status === 'completed' || t.status === 'ok') training.completedTurns++;
+      } else if (event.type === 'turn.steer') {
+        const t = ensureTurn(event.turnId);
+        const notes = Array.isArray(data.notes) ? data.notes : [];
+        if (notes.length) t.steerRounds.push(event.round ?? t.rounds.length);
+      } else if (event.type === 'turn.undo') {
+        fileState.undos.push(data.undoneTurnId ?? event.turnId ?? null);
+      } else if (event.type === 'turn.annotation') {
+        training.annotations++;
+      } else if (event.type === 'review.result') {
+        fileState.reviews.push({
+          verdict: data.verdict || null,
+          turnIds: Array.isArray(data.turnIds) ? data.turnIds : [],
+        });
+      } else if (event.type === 'tool.approval') {
+        const t = ensureTurn(event.turnId);
+        const decision = String(data.decision || '').toLowerCase();
+        const r = event.round ?? t.rounds.length;
+        if (decision === 'declined' || decision === 'denied') t.declinedRounds.push(r);
+        else if (decision === 'approved' || decision === 'auto') t.approvedRounds.push(r);
+      } else if (event.type === 'tool.result') {
+        const toolName = String(data.tool || '');
+        if (toolName === 'shell') training.shellSteps++;
+        else if (EDIT_TOOL_NAMES.has(toolName)) training.editSteps++;
+      } else if (event.type === 'model.response') {
+        fileState.segmentHasActivity = true;
+        const t = ensureTurn(event.turnId);
+        if (event.round != null) t.rounds.push(event.round);
       }
 
       const dateKey = event.ts ? toDateKey(event.ts, { utc }) : null;
@@ -250,7 +378,13 @@ export async function collectUsageStats({
         });
       }
     }
+
+    if (isAuditFile) {
+      finalizeFileTrainingStats(fileState, training);
+    }
   }
+
+  training.totalSamples = training.trajectories + training.shellSteps + training.editSteps + training.preferencePairs;
 
   if (includeLiveUsage && liveUsage && (liveUsage.requests > 0 || liveUsage.totalTokens > 0)) {
     const bucket = getOrCreateBucket(days, today);
@@ -274,7 +408,7 @@ export async function collectUsageStats({
     });
   }
 
-  return { today, filesScanned, days };
+  return { today, filesScanned, days, training };
 }
 
 function metricValueForBucket(bucket, metric) {
@@ -637,8 +771,96 @@ export function renderUsageChart(stats, {
     lines.push('  ' + muted('Models   ') + modelStr);
   }
 
+  if (stats.training) {
+    lines.push('  ' + muted('Training ') + formatTrainingSummary(stats.training));
+  }
+
   if (stats.filesScanned === 0 && summary.activeDays === 0) {
     lines.push('  ' + muted('No usage history found in audit logs yet.'));
+  }
+
+  return lines.join('\n');
+}
+
+export function renderMiniUsageChart(stats, {
+  width = 80,
+  rows = 24,
+  weeks = 12,
+  metric = 'tokens',
+  output = process.stderr,
+  color = null,
+  colorLevel = null,
+} = {}) {
+  const cols = Math.max(36, Math.floor(width || 80));
+  const termRows = Math.max(10, Math.floor(rows || 24));
+  const resolvedLevel = color === false
+    ? 0
+    : colorLevel !== null
+      ? Math.max(0, Math.min(3, colorLevel))
+      : output
+        ? detectColorLevel(output)
+        : Math.max(1, supportsColor ? supportsColor.level : 2);
+  const c = new Chalk({ level: resolvedLevel });
+  const strong = text => (resolvedLevel > 0 ? c.bold(text) : text);
+  const muted = text => (resolvedLevel > 0 ? c.dim(text) : text);
+  const palette = makePalette(resolvedLevel);
+  const cell = level => palette[Math.max(0, Math.min(4, level))];
+
+  const labelWidth = 6; // '  Mon '
+  const maxSpacedWeeks = Math.max(4, Math.floor((cols - labelWidth - 2) / 2));
+  const resolvedWeeks = Math.max(4, Math.min(weeks, maxSpacedWeeks));
+  const summary = summarizeUsageWindow(stats, { weeks: resolvedWeeks, metric });
+
+  const metaParts = [
+    `${summary.weeks}w`,
+    `${summary.activeDays} active ${summary.activeDays === 1 ? 'day' : 'days'}`,
+    summary.totalTokens > 0 ? `${formatCompactTokens(summary.totalTokens)} tok` : null,
+    summary.costUsd !== null && summary.costUsd > 0 ? `~${formatUsd(summary.costUsd)}` : null,
+    summary.currentStreak > 0 ? `${summary.currentStreak}d streak` : null,
+    stats.training?.totalSamples > 0 ? `${stats.training.totalSamples.toLocaleString('en-US')} training ${stats.training.totalSamples === 1 ? 'sample' : 'samples'}` : null,
+    '/stats',
+  ].filter(Boolean);
+
+  // Ultra-compact 1-row strip for very short terminals (< 22 rows)
+  if (termRows < 22) {
+    const allDays = [];
+    for (const col of summary.grid) {
+      for (const day of col) {
+        if (!day.future) allDays.push(day);
+      }
+    }
+    const stripCount = Math.max(7, Math.min(28, Math.floor((cols - 38) / 2)));
+    const recent = allDays.slice(-stripCount);
+    const strip = recent.map(d => cell(d.level)).join(' ');
+    const shortMeta = [
+      `${summary.activeDays}d`,
+      summary.totalTokens > 0 ? `${formatCompactTokens(summary.totalTokens)} tok` : null,
+      stats.training?.totalSamples > 0 ? formatTrainingSummary(stats.training, { compact: true }) : null,
+      '/stats',
+    ].filter(Boolean).join(' · ');
+    return `  ${strong('Activity')}  ${strip}  ${muted(shortMeta)}`;
+  }
+
+  const lines = [];
+  lines.push(`  ${strong('Activity')}  ${muted(metaParts.join(' · '))}`);
+
+  const monthHeader = buildMonthHeader(summary.grid, 2);
+  if (monthHeader) {
+    lines.push('  ' + '    ' + muted(monthHeader));
+  }
+
+  const dayLabels = ['    ', 'Mon ', '    ', 'Wed ', '    ', 'Fri ', '    '];
+  const legend = `${muted('Less')} ${[0, 1, 2, 3, 4].map(lvl => cell(lvl)).join(' ')} ${muted('More')}`;
+  const gridWidth = labelWidth + (summary.grid.length * 2) - 1;
+  const inlineLegend = gridWidth + 3 + 21 <= cols;
+
+  for (let dow = 0; dow < 7; dow++) {
+    const cells = summary.grid.map(col => (col[dow].future ? ' ' : cell(col[dow].level))).join(' ');
+    const suffix = (dow === 6 && inlineLegend) ? '   ' + legend : '';
+    lines.push('  ' + muted(dayLabels[dow]) + cells + suffix);
+  }
+  if (!inlineLegend) {
+    lines.push('  ' + '    ' + legend);
   }
 
   return lines.join('\n');
@@ -701,6 +923,9 @@ export function renderTelegramUsageStats(stats, { weeks = null, metric = 'tokens
       .map(m => `${m.model} (${formatCompactTokens(m.totalTokens)})`)
       .join(', ');
     lines.push(`<b>Models:</b> <code>${escapeHtml(modelStr)}</code>`);
+  }
+  if (stats.training) {
+    lines.push(`<b>Training:</b> ${escapeHtml(formatTrainingSummary(stats.training))}`);
   }
 
   return lines.join('\n');

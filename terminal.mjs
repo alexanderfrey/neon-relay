@@ -1486,9 +1486,10 @@ function compactPath(fullPath, maxWidth) {
   return path;
 }
 
-export function welcome(model, workspace, autoApprove = false, effort = '', auditPath = '', telegramInfo = '', backendInfo = '', reviewerInfo = '') {
+export function welcome(model, workspace, autoApprove = false, effort = '', auditPath = '', telegramInfo = '', backendInfo = '', reviewerInfo = '', version = '') {
   const width = Math.max(1, (process.stderr.columns || 80) - 3);
   const path = compactPath(workspace, width);
+  const versionTag = version ? ' ' + ui.muted('v' + String(version).replace(/^v/i, '')) : '';
   const backendLine = backendInfo
     ? '\n  ' + ui.muted('backend · ' + backendInfo)
     : '';
@@ -1501,7 +1502,7 @@ export function welcome(model, workspace, autoApprove = false, effort = '', audi
   const auditLine = auditPath
     ? '\n  ' + ui.muted('audit · ' + compactPath(auditPath, Math.max(1, width - 8)))
     : '';
-  return '\n' + ui.accent('◆ Neon') + '  ' + ui.muted(model + (effort ? ' · effort: ' + effort : '')) +
+  return '\n' + ui.accent('◆ Neon') + versionTag + '  ' + ui.muted(model + (effort ? ' · effort: ' + effort : '')) +
     (autoApprove ? '  ' + ui.attention('auto-approve') : '') +
     '\n  ' + path + backendLine + telegramLine + reviewerLine + auditLine + '\n  ' + ui.muted('Enter to send · Shift+Enter for newline · Esc to cancel · /help for commands');
 }
@@ -1560,7 +1561,7 @@ export function startProgress(label) {
     else if (output.isTTY) output.write('  · ' + label + '\n');
   }
   show();
-  const timer = animate ? setInterval(draw, isSshSession() ? 250 : 100) : null;
+  const timer = animate ? setInterval(draw, 100) : null;
   return {
     update(next) {
       if (!active || next === label) return;
@@ -2383,9 +2384,8 @@ export function createActivityPanel({
   updateThrottleMs = null,
 } = {}) {
   const canAnimate = animate !== null ? Boolean(animate) : Boolean(live?.canLiveRender);
-  const ssh = isSshSession();
-  const resolvedTickMs = Math.max(40, Number(tickMs) || (ssh ? 300 : 120));
-  const resolvedThrottleMs = Math.max(0, updateThrottleMs !== null ? Number(updateThrottleMs) : (ssh ? 160 : 80));
+  const resolvedTickMs = Math.max(40, Number(tickMs) || 120);
+  const resolvedThrottleMs = Math.max(0, updateThrottleMs !== null ? Number(updateThrottleMs) : 80);
   const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
   const startedAt = performance.now();
   let frame = 0;

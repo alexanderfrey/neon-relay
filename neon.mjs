@@ -29,7 +29,7 @@ import {
 import { captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, resolveAuditTarget } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
-import { collectUsageStats, parseStatsArgs, renderUsageChart } from './stats.mjs';
+import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
 import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
@@ -1862,7 +1862,25 @@ async function main() {
       }
       return;
     }
-    log(welcome(activeModel, display(workspace), session.getAutoApprove(), session.getEffort(), audit.enabled ? display(audit.filePath) : '', telegramBanner, backendInfo, reviewerBanner));
+    log(welcome(activeModel, display(workspace), session.getAutoApprove(), session.getEffort(), audit.enabled ? display(audit.filePath) : '', telegramBanner, backendInfo, reviewerBanner, readLocalVersion()));
+    try {
+      const startupStatsDirs = [...new Set([
+        audit.filePath ? dirname(audit.filePath) : null,
+        defaultAuditDir({ ...localEnv, ...process.env }),
+      ].filter(Boolean))];
+      const startupStats = await collectUsageStats({
+        auditDirs: startupStatsDirs,
+        liveUsage: session.getUsage(),
+        liveModel: activeModel,
+        includeLiveUsage: false,
+        pricing,
+      });
+      log('\n' + renderMiniUsageChart(startupStats, {
+        output: process.stderr,
+        width: process.stderr.columns || 80,
+        rows: process.stderr.rows || 24,
+      }));
+    } catch {}
     if (instructionsBanner) log('  ' + ui.muted(`instructions · ${display(instructionsBanner)}`));
     if (resumedSession) {
       log('  ' + ui.muted(`resumed · ${resumedSession.turnsRestored} ${resumedSession.turnsRestored === 1 ? 'turn' : 'turns'}${resumedSession.hadSummary ? ' + summary' : ''} from ${display(resumedSession.filePath)}`));

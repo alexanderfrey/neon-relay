@@ -8,6 +8,7 @@ import { auditSchemaVersion, createAuditLogger } from './audit.mjs';
 import {
   collectUsageStats,
   parseStatsArgs,
+  renderMiniUsageChart,
   renderTelegramUsageStats,
   renderUsageChart,
   summarizeUsageWindow,
@@ -220,4 +221,90 @@ test('collectUsageStats works end-to-end with createAuditLogger output', async t
   assert.equal(todayBucket.totalTokens, 1500);
   assert.equal(todayBucket.requests, 1);
   await logger.close({ exitReason: 'normal' });
+});
+
+test('renderMiniUsageChart renders compact 12-week grid and single-line strip for short terminals', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const { welcome } = await import('./terminal.mjs');
+
+  const today = new Date(2026, 2, 15, 12, 0, 0);
+  const todayKey = '2026-03-15';
+  const days = new Map([
+    [todayKey, {
+      date: todayKey,
+      inputTokens: 12000,
+      cachedTokens: 2000,
+      outputTokens: 3000,
+      thoughtTokens: 500,
+      totalTokens: 15000,
+      requests: 4,
+      turns: 2,
+      toolCalls: 6,
+      costUsd: 0.05,
+      hasCost: true,
+      sessions: new Set(['s1']),
+      models: new Map([['gemini-4-neon', { model: 'gemini-4-neon', totalTokens: 15000, requests: 4 }]]),
+    }],
+  ]);
+  const stats = {
+    days,
+    models: new Map([['gemini-4-neon', { model: 'gemini-4-neon', totalTokens: 15000, requests: 4 }]]),
+    filesScanned: 1,
+    today: todayKey,
+    now: today,
+  };
+
+  // Standard 24-row terminal -> compact 7-row mini grid with inline legend
+  const mini = renderMiniUsageChart(stats, { width: 80, rows: 24, color: true, colorLevel: 3 });
+  const cleanMini = stripVTControlCharacters(mini);
+  assert.match(cleanMini, /Activity\s+12w · 1 active day · 15k tok · ~\$0\.050 · 1d streak · \/stats/);
+  assert.match(cleanMini, /Mon\s+■/);
+  assert.match(cleanMini, /Less ■ ■ ■ ■ ■ More/);
+  assert.ok(cleanMini.split('\n').length <= 10);
+
+  // Short terminal (< 22 rows) -> single-row heatmap strip
+  const strip = renderMiniUsageChart(stats, { width: 80, rows: 16, color: false });
+  assert.equal(strip.split('\n').length, 1);
+  assert.match(strip, /Activity\s+.*1d · 15k tok · \/stats/);
+
+  // Welcome banner includes Neon version tag
+  const banner = stripVTControlCharacters(welcome('gemini-4-neon', '/tmp/repo', true, 'medium', '', '', '', '', '0.1.6'));
+  assert.match(banner, /◆ Neon v0\.1\.6\s+gemini-4-neon · effort: medium\s+auto-approve/);
+});
+
+test('collectUsageStats counts agentic training samples and renders them in CLI, startup mini chart, and Telegram stats', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-training-stats-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const auditFile = join(dir, 'session-train.jsonl');
+  const lines = [
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:00.000Z', type: 'session.start', data: { model: 'gemini-4-neon' } },
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:01.000Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Fix bug' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:02.000Z', type: 'model.response', turnId: 1, round: 1, data: { usage: { promptTokenCount: 500, candidatesTokenCount: 100 } } },
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:03.000Z', type: 'tool.result', turnId: 1, round: 1, data: { tool: 'shell', result: { exitCode: 0 } } },
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:04.000Z', type: 'turn.steer', turnId: 1, round: 1, data: { notes: ['Also update test'] } },
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:05.000Z', type: 'model.response', turnId: 1, round: 2, data: { usage: { promptTokenCount: 700, candidatesTokenCount: 150 } } },
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:06.000Z', type: 'tool.result', turnId: 1, round: 2, data: { tool: 'edit_file', result: { ok: true } } },
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:07.000Z', type: 'tool.result', turnId: 1, round: 2, data: { tool: 'write_file', result: { ok: true } } },
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:08.000Z', type: 'turn.end', turnId: 1, data: { status: 'completed' } },
+    { schema: auditSchemaVersion, sessionId: 's-train', ts: '2026-03-15T10:00:09.000Z', type: 'turn.annotation', turnId: 1, data: { label: 'good' } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n';
+  await writeFile(auditFile, lines, 'utf8');
+
+  const stats = await collectUsageStats({ auditDirs: [dir], now: new Date('2026-03-15T12:00:00.000Z'), utc: true });
+  assert.equal(stats.training.trajectories, 1);
+  assert.equal(stats.training.shellSteps, 1);
+  assert.equal(stats.training.editSteps, 2);
+  assert.equal(stats.training.preferencePairs, 1); // human steer with rounds before & after
+  assert.equal(stats.training.annotations, 1);
+  assert.equal(stats.training.totalSamples, 5);
+
+  const cli = stripVTControlCharacters(renderUsageChart(stats, { width: 100, color: false }));
+  assert.match(cli, /Training 5 samples \(1 trajectory · 1 shell · 2 edits · 1 pref\) · 1 tagged/);
+
+  const mini = stripVTControlCharacters(renderMiniUsageChart(stats, { width: 100, rows: 24, color: false }));
+  assert.match(mini, /5 training samples/);
+
+  const tg = renderTelegramUsageStats(stats, { weeks: 12 });
+  assert.match(tg, /<b>Training:<\/b> 5 samples \(1 trajectory · 1 shell · 2 edits · 1 pref\) · 1 tagged/);
 });
