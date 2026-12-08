@@ -1137,32 +1137,58 @@ function applySingleTextEdit(currentText, local, { oldText, newText, replaceAll 
   }
 
   if (occurrences === 0) {
-    const firstNonEmpty = oldText.split(/\r?\n/).map(l => l.trim()).find(Boolean) || '';
+    const oldLines = oldText.split(/\r?\n/);
+    const nonEmptyOld = oldLines
+      .map((l, idx) => ({ idx, trimmed: l.trim() }))
+      .filter(entry => entry.trimmed.length > 0);
     let hint = '';
-    if (firstNonEmpty) {
+    if (nonEmptyOld.length) {
       const fileLines = currentText.split(/\r?\n/);
-      const exactTrimmed = [];
-      const partialMatches = [];
-      for (let i = 0; i < fileLines.length; i++) {
-        const trimmed = fileLines[i].trim();
-        if (!trimmed) continue;
-        if (trimmed === firstNonEmpty) {
-          exactTrimmed.push(i + 1);
-        } else if (firstNonEmpty.length >= 10 && (trimmed.includes(firstNonEmpty) || (trimmed.length >= 10 && firstNonEmpty.includes(trimmed)))) {
-          partialMatches.push(i + 1);
+      const trimmedFile = fileLines.map(l => l.trim());
+      // Pick the most distinctive anchor line (preferring longest line >= 8 chars, else first non-empty)
+      const anchorEntry = nonEmptyOld.reduce((best, cur) => (
+        cur.trimmed.length > best.trimmed.length ? cur : best
+      ), nonEmptyOld[0]);
+      const probe = anchorEntry.trimmed.length >= 8 ? anchorEntry : nonEmptyOld[0];
+
+      const exactCandidates = [];
+      const partialCandidates = [];
+      for (let i = 0; i < trimmedFile.length; i++) {
+        const t = trimmedFile[i];
+        if (!t) continue;
+        if (t === probe.trimmed) {
+          exactCandidates.push(i);
+        } else if (probe.trimmed.length >= 10 && (t.includes(probe.trimmed) || (t.length >= 10 && probe.trimmed.includes(t)))) {
+          partialCandidates.push(i);
         }
       }
-      const near = (exactTrimmed.length ? exactTrimmed : partialMatches).slice(0, 5);
-      if (near.length) {
-        const anchor = near[0];
-        const fromIdx = Math.max(0, anchor - 4);
-        const toIdx = Math.min(fileLines.length, anchor + 5);
+      const candidates = exactCandidates.length ? exactCandidates : partialCandidates;
+      if (candidates.length) {
+        // Score each candidate window by how many non-empty trimmed lines of oldText appear nearby
+        const windowRadius = Math.max(4, oldLines.length + 2);
+        const scored = candidates.map(lineIdx => {
+          const estStart = Math.max(0, lineIdx - probe.idx);
+          const winFrom = Math.max(0, estStart - 2);
+          const winTo = Math.min(trimmedFile.length, estStart + oldLines.length + 2);
+          const winSet = new Set(trimmedFile.slice(winFrom, winTo));
+          let hits = 0;
+          for (const entry of nonEmptyOld) {
+            if (winSet.has(entry.trimmed)) hits++;
+          }
+          return { lineIdx, estStart, hits };
+        });
+        scored.sort((a, b) => b.hits - a.hits || a.lineIdx - b.lineIdx);
+        const near = scored.slice(0, 5).map(s => s.lineIdx + 1);
+        const best = scored[0];
+        const showHeight = Math.min(18, Math.max(9, oldLines.length + 4));
+        const fromIdx = Math.max(0, Math.min(best.estStart, best.lineIdx) - 2);
+        const toIdx = Math.min(fileLines.length, Math.max(fromIdx + showHeight, best.lineIdx + Math.min(6, windowRadius)));
         const width = String(toIdx).length;
         const snippet = fileLines
           .slice(fromIdx, toIdx)
           .map((l, idx) => `${String(fromIdx + idx + 1).padStart(width, ' ')}|${l.length > 160 ? l.slice(0, 159) + '…' : l}`)
           .join('\n');
-        hint = ` Hint: similar line(s) found at line ${near.join(', ')} (check indentation/whitespace).\nContext around line ${anchor}:\n${snippet}`;
+        hint = ` Hint: similar line(s) found at line ${near.join(', ')} (check indentation/whitespace).\nContext around line ${best.lineIdx + 1}:\n${snippet}`;
       }
     }
     throw Error(`${labelPrefix}oldText was not found in ${local}. Read the file first and provide an exact match including indentation and whitespace.${hint}`);

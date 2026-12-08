@@ -1495,3 +1495,56 @@ test('createChatInput onTab toggles steer/queue prompt mode via refreshPrompt wi
   assert.equal(await q, 'add unit tests');
   assert.equal(mode, 'queue');
 });
+
+test('persistent prompt history saves/loads newest-first with secret filtering, and notifyTerminal emits OSC 9 or BEL', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const {
+    appendPromptHistory,
+    createChatInput,
+    defaultHistoryPath,
+    loadPromptHistory,
+    notifyTerminal,
+  } = await import('./terminal.mjs');
+
+  // 1. defaultHistoryPath respects env overrides and opt-outs
+  assert.equal(defaultHistoryPath({ NEON_HISTORY_FILE: 'off' }), null);
+  assert.equal(defaultHistoryPath({ NEON_HISTORY_FILE: '0' }), null);
+  assert.ok(defaultHistoryPath({}).endsWith('/.neon/history'));
+
+  // 2. Persist multiline + single-line entries, deduplicate adjacent, skip secrets, newest-first order
+  const dir = await mkdtemp(join(tmpdir(), 'neon-hist-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const histPath = join(dir, 'history');
+
+  assert.equal(appendPromptHistory(histPath, 'first prompt'), true);
+  assert.equal(appendPromptHistory(histPath, 'first prompt'), true); // adjacent dup ignored
+  assert.equal(appendPromptHistory(histPath, 'line 1\nline 2'), true);
+  assert.equal(appendPromptHistory(histPath, 'GEMINI_API_KEY=sk-secret-123'), false); // secret skipped
+  assert.equal(appendPromptHistory(histPath, 'my token secret', { redact: s => s.replace('secret', '[redacted]') }), false);
+
+  const loaded = loadPromptHistory(histPath);
+  assert.deepEqual(loaded, ['line 1\nline 2', 'first prompt']);
+
+  // createChatInput loads persisted history into readline
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  const output = Object.assign(new Writable({ decodeStrings: false, write(_c, _e, d) { d(); } }), { isTTY: true, rows: 24, columns: 80 });
+  const rl = createChatInput(input, output, { history: loaded });
+  t.after(() => rl.close());
+  assert.deepEqual(rl.history, ['line 1\nline 2', 'first prompt']);
+
+  // 3. notifyTerminal emits OSC 9 on direct Ghostty/iTerm2, plain BEL in tmux/SSH, no-op when disabled
+  let out = '';
+  const tty = Object.assign(new Writable({ decodeStrings: false, write(c, _e, d) { out += c; d(); } }), { isTTY: true });
+  assert.equal(notifyTerminal(tty, 'Neon: bg-1 done', { enabled: true, env: { TERM_PROGRAM: 'ghostty' } }), true);
+  assert.equal(out, '\x1b]9;Neon: bg-1 done\x07');
+
+  out = '';
+  assert.equal(notifyTerminal(tty, 'Neon: bg-1 done', { enabled: true, env: { TERM_PROGRAM: 'ghostty', TMUX: '/tmp/tmux-1000/default,1,0' } }), true);
+  assert.equal(out, '\x07');
+
+  out = '';
+  assert.equal(notifyTerminal(tty, 'Neon: bg-1 done', { enabled: false, env: { TERM_PROGRAM: 'ghostty' } }), false);
+  assert.equal(out, '');
+});

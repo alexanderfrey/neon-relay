@@ -1727,3 +1727,47 @@ test('graceful offline wait-and-resume handles prolonged disconnects, mid-stream
   );
   assert.ok(Date.now() - started < 1000, 'Expected cancellation during offline wait to abort promptly');
 });
+
+test('createBackgroundProcessManager.wait supports matchRegex, sequential waits, exit, timeout, and cancellation', async t => {
+  const { CancelledError, createBackgroundProcessManager } = await import('./agent.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'neon-bg-wait-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const mgr = createBackgroundProcessManager();
+  t.after(() => {
+    for (const j of mgr.list({ includeFinished: false })) {
+      try { mgr.stop(j.id); } catch {}
+    }
+    mgr.detachAll();
+  });
+
+  // 1. Wakes up on matchRegex while process is still running, then handles sequential wait & exit
+  const job = mgr.start(
+    'echo "Epoch 1: loss=0.90"; sleep 0.08; echo "Epoch 2: loss=0.41"; sleep 0.08; echo "Done training"',
+    { cwd: dir },
+  );
+
+  const m1 = await mgr.wait(job.id, { timeoutSeconds: 5, matchRegex: 'Epoch 2: loss=' });
+  assert.equal(m1.reason, 'matched');
+  assert.match(m1.matchedLine, /Epoch 2: loss=0\.41/);
+
+  // Second wait without matchRegex waits cleanly until exit
+  const m2 = await mgr.wait(job.id, { timeoutSeconds: 5 });
+  assert.equal(m2.reason, 'exited');
+  assert.equal(m2.status, 'exited');
+  assert.ok(m2.output.includes('Done training'));
+
+  // 2. Timeout and AbortSignal cancellation on a long-running job
+  const sleeper = mgr.start('sleep 10', { cwd: dir });
+  const timed = await mgr.wait(sleeper.id, { timeoutSeconds: 0.08, matchRegex: 'NEVER_MATCHES' });
+  assert.equal(timed.reason, 'timeout');
+  assert.equal(timed.status, 'running');
+
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new CancelledError()), 40);
+  await assert.rejects(
+    () => mgr.wait(sleeper.id, { timeoutSeconds: 10, signal: ac.signal }),
+    err => err instanceof CancelledError,
+  );
+  mgr.stop(sleeper.id);
+});

@@ -1,7 +1,8 @@
 import { Chalk, supportsColor, supportsColorStderr } from 'chalk';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { homedir } from 'node:os';
-import { basename, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { emitKeypressEvents } from 'node:readline';
 import { createInterface } from 'node:readline/promises';
 import { PassThrough, Writable } from 'node:stream';
@@ -11,6 +12,87 @@ import { contextBar } from './context.mjs';
 
 export function isSshSession(env = process.env) {
   return Boolean(env?.SSH_CONNECTION || env?.SSH_TTY || env?.SSH_CLIENT);
+}
+
+const OSC9_TERM_PROGRAMS = new Set(['iTerm.app', 'ghostty', 'WezTerm', 'vscode']);
+
+export function notifyTerminal(output = process.stderr, message = '', { enabled = true, env = process.env } = {}) {
+  if (!enabled || !output?.isTTY || env?.TERM === 'dumb') return false;
+  const inMux = Boolean(env?.TMUX || env?.STY);
+  const clean = display(String(message || '')).replace(/[\x00-\x1f\x7f;]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+  const supportsOsc9 = !inMux && (
+    OSC9_TERM_PROGRAMS.has(String(env?.TERM_PROGRAM || '')) ||
+    Boolean(env?.GHOSTTY_RESOURCES_DIR || env?.WT_SESSION)
+  );
+  if (supportsOsc9 && clean) {
+    output.write(`\x1b]9;${clean}\x07`);
+  } else {
+    output.write('\x07');
+  }
+  return true;
+}
+
+export function defaultHistoryPath(env = process.env) {
+  const override = env?.NEON_HISTORY_FILE;
+  if (override !== undefined && override !== null && String(override).trim() !== '') {
+    const trimmed = String(override).trim();
+    if (/^(?:0|off|false|none|no)$/i.test(trimmed)) return null;
+    if (trimmed.startsWith('~/')) return join(homedir(), trimmed.slice(2));
+    return resolve(trimmed);
+  }
+  return join(homedir(), '.neon', 'history');
+}
+
+export function loadPromptHistory(filePath, { maxEntries = 500 } = {}) {
+  if (!filePath) return [];
+  let raw;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch {
+    return [];
+  }
+  const entries = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let value = trimmed;
+    if (trimmed.startsWith('"')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (typeof parsed === 'string') value = parsed;
+      } catch {}
+    }
+    if (!value.trim()) continue;
+    if (entries.length && entries[entries.length - 1] === value) continue;
+    entries.push(value);
+  }
+  // Node readline expects history[0] to be the most recent entry
+  return entries.slice(-Math.max(1, maxEntries)).reverse();
+}
+
+export function appendPromptHistory(filePath, entry, { maxEntries = 500, redact = s => s } = {}) {
+  if (!filePath) return false;
+  const text = String(entry ?? '').trim();
+  if (!text || text.length > 8192) return false;
+  // Never persist lines containing secrets
+  if (redact(text) !== text) return false;
+  if (/(?:API_KEY|TOKEN|SECRET|PASSWORD)\s*=\s*\S+/i.test(text)) return false;
+
+  const existingOldestFirst = loadPromptHistory(filePath, { maxEntries }).reverse();
+  if (existingOldestFirst.length && existingOldestFirst[existingOldestFirst.length - 1] === text) {
+    return true;
+  }
+  existingOldestFirst.push(text);
+  const kept = existingOldestFirst.slice(-Math.max(1, maxEntries));
+  const payload = kept.map(item => JSON.stringify(item)).join('\n') + '\n';
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+    try { chmodSync(filePath, 0o600); } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function detectColorLevel(output) {
@@ -916,16 +998,20 @@ export function createChatInput(input, output, {
   onEscape = null,
   onBgWatch = null,
   onTab = null,
+  history = [],
+  historySize = 500,
   escapeCodeTimeout = 100,
   sanitize = display,
 } = {}) {
   if (!input.isTTY) return null;
-  if (!output.isTTY || process.env.TERM === 'dumb') return createInterface({ input, output });
+  if (!output.isTTY || process.env.TERM === 'dumb') {
+    return createInterface({ input, output, history, historySize });
+  }
 
   // Route keystrokes to readline only after normalizing extended keys and distinguishing pastes.
   const editorInput = new PassThrough();
   editorInput.setRawMode = mode => input.setRawMode?.(mode);
-  const rl = createInterface({ input: editorInput, output: editorOutput, terminal: true });
+  const rl = createInterface({ input: editorInput, output: editorOutput, terminal: true, history, historySize });
   const decodedInput = new PassThrough();
   const normalizer = createExtendedKeyNormalizer({
     timeoutMs: Math.min(50, escapeCodeTimeout),

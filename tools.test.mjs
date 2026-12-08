@@ -622,3 +622,42 @@ test('executeToolCalls skips remaining sequential tool batches when mid-turn ste
   assert.match(results[1].reason, /steering guidance/i);
   assert.equal(results[2].skipped, true);
 });
+
+test('planEditWorkspaceFile chooses distinctive anchor line and window when first line of oldText is common', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-edit-hint-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fileText = [
+    'function first() {',
+    '  if (ok) {',
+    '    return 1;',
+    '  }',
+    '}',
+    'function second() {',
+    '  if (ok) {',
+    '    return 2;',
+    '  }',
+    '}',
+    'function targetTrainLoop() {',
+    '  if (ok) {',
+    '    const learningRate = 3e-4;',
+    '    return learningRate * 2;',
+    '  }',
+    '}',
+  ].join('\n') + '\n';
+  await writeFile(join(dir, 'train.js'), fileText, 'utf8');
+
+  // oldText starts with common "if (ok) {" and has wrong whitespace on line 2
+  await assert.rejects(
+    () => planEditWorkspaceFile(dir, 'train.js', {
+      oldText: '  if (ok) {\n      const learningRate = 3e-4;\n    return learningRate * 999;',
+      newText: '  if (ok) {\n    const learningRate = 1e-4;',
+    }),
+    err => {
+      assert.match(err.message, /line 13/);
+      assert.match(err.message, /11\|function targetTrainLoop/);
+      assert.match(err.message, /13\|    const learningRate = 3e-4;/);
+      return true;
+    },
+  );
+});

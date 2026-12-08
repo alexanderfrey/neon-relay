@@ -31,7 +31,7 @@ import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, taskNotice, terminal, ui, welcome } from './terminal.mjs';
+import { activity, appendPromptHistory, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 
 const rawArgv = process.argv.slice(2);
@@ -755,6 +755,14 @@ async function main() {
     });
   }
 
+  const bellConfigRaw = getConfigValue(['NEON_BELL', 'NEON_NOTIFY'], process.env, localEnv);
+  const bellEnabled = bellConfigRaw === undefined ? true : !/^(?:0|false|off|no)$/i.test(String(bellConfigRaw).trim());
+  const historyFile = interactiveChat ? defaultHistoryPath({ ...localEnv, ...process.env }) : null;
+  const initialHistory = historyFile ? loadPromptHistory(historyFile) : [];
+  const pingUser = message => {
+    if (interactiveChat) notifyTerminal(process.stderr, message, { enabled: bellEnabled });
+  };
+
   session = createAgentSession({
     workspace,
     systemInstruction,
@@ -780,6 +788,16 @@ async function main() {
     offlineWaitMs: parseOfflineWaitMs(getConfigValue(['NEON_OFFLINE_WAIT_SECONDS'], process.env, localEnv)),
     shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
     pricing,
+    onBackgroundExit(info) {
+      if (!info || !interactiveChat || info.status === 'stopped') return;
+      const elapsed = formatElapsedClock(info.durationMs || 0);
+      const statusText = info.status === 'exited'
+        ? (info.exitCode != null ? `exit ${info.exitCode}` : 'done')
+        : (info.exitCode != null ? `failed (exit ${info.exitCode})` : 'failed');
+      const icon = info.status === 'failed' ? ui.error('!') : ui.success('✓');
+      log(`  ${icon} ${ui.muted(`Background ${info.jobId} ${statusText} · [${elapsed}] · ${truncateLabel(display(info.command), 55)}`)}`);
+      pingUser(`Neon: ${info.jobId} ${statusText}`);
+    },
     onStateChange() {
       const ctx = session.getContext();
       const usage = session.getUsage();
@@ -855,6 +873,7 @@ async function main() {
     onEscape,
     onBgWatch: onBgWatchShortcut,
     onTab: onTabShortcut,
+    history: initialHistory,
   });
   const live = createLiveTerminal({ stdout: process.stdout, stderr: process.stderr, footer, rl });
   log = line => live.writeLog(line);
@@ -1045,6 +1064,7 @@ async function main() {
       bgWatchClose('approval');
       await bgWatchDone?.catch(() => {});
     }
+    pingUser(`Neon: ${phaseLabel}`);
     if (voiceDone) {
       await new Promise((resolve, reject) => {
         if (signal?.aborted) return reject(new CancelledError());
@@ -1537,6 +1557,9 @@ async function main() {
       panel?.collapse({ status: 'ok' });
       statusContext = result.context;
       statusUsage = result.usage;
+      if (result.durationMs >= 15_000) {
+        pingUser(`Neon: finished (${formatElapsedClock(result.durationMs)})`);
+      }
       if (result.turnSummary) {
         reviewer?.recordTurn(result.turnSummary, { inputSource: turnMeta.inputSource || (chat ? 'interactive' : 'cli') });
       }
@@ -1987,6 +2010,9 @@ async function main() {
       lastIdleInterrupt = 0;
       const line = rawLine.trim();
       if (!line) continue;
+      if (historyFile && line !== '/exit') {
+        appendPromptHistory(historyFile, line, { redact });
+      }
       if (line === '/exit') {
         exitReason = 'exit_command';
         turnQueue.cancelActive({ clearQueue: true });

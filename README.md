@@ -371,7 +371,10 @@ Slash commands execute immediately—even while a background task is running:
 | `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories`, `shell`, `edit-steps`, or `preference` (DPO/critic pairs) |
 | `--export-out <file>` | — | `stdout` | Output file for `--export-audit` |
 | `--only-completed`, `--verified-only`, `--verdict <v>`, `--label <tag>`, `--min-turns <n>`, `--context-mode <full\|exact>` | — | — | Optional quality filters & exact post-compaction context mode for `--export-audit` |
-| — | `NEON_POST_EDIT_CHECK` | `1` | Fast syntax check after edits (`node --check`, `JSON.parse`, `py_compile`), `0` to disable, or custom command |
+| — | `NEON_POST_EDIT_CHECK` | `1` | Fast post-edit check (`node --check`, `JSON.parse`, `ruff` / `py_compile`), `0` to disable, or custom command |
+| — | `NEON_OFFLINE_WAIT_SECONDS` | `1800` | Seconds to wait & auto-resume on network disconnect (`0` to disable, `infinite` to wait forever) |
+| — | `NEON_BELL` | `1` | Terminal bell / OSC 9 notification on approvals, long turns (≥15s), and background job exits (`0` to disable) |
+| — | `NEON_HISTORY_FILE` | `~/.neon/history` | Persistent CLI prompt history file (`0` or `off` to disable) |
 | — | `NEON_INPUT_COST_PER_M` / `NEON_OUTPUT_COST_PER_M` | — | Optional USD per 1M input/output tokens for cost estimation in status bar & `/status` |
 | — | `NEON_CACHED_INPUT_COST_PER_M` | input rate | Optional USD per 1M cached input tokens |
 | — | `NO_COLOR=1` | — | Disable ANSI colors and render plain text |

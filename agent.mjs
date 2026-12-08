@@ -98,13 +98,15 @@ export const declarations = [
   },
   {
     name: 'background_job',
-    description: 'Inspect or control background processes started during this session. Actions: "list" (all background jobs and their status/elapsed time), "logs" (recent stdout/stderr tail for a jobId), or "stop" (terminate a running jobId).',
+    description: 'Inspect, wait on, or control background processes started during this session. Actions: "list" (all background jobs and their status/elapsed time), "logs" (recent stdout/stderr tail for a jobId), "wait" (sleep until the job exits, timeoutSeconds elapses, or matchRegex appears in output — ideal for monitoring training/eval runs without polling), or "stop" (terminate a running jobId).',
     parameters: {
       type: 'OBJECT',
       properties: {
-        action: { type: 'STRING', description: 'One of: list, logs, stop.' },
-        jobId: { type: 'STRING', description: 'Job ID (e.g. "bg-1") or PID, required for logs and stop.' },
-        tailLines: { type: 'INTEGER', description: 'Optional number of recent output lines for action="logs" (1-200, default 50).' },
+        action: { type: 'STRING', description: 'One of: list, logs, wait, stop.' },
+        jobId: { type: 'STRING', description: 'Job ID (e.g. "bg-1") or PID, required for logs, wait, and stop.' },
+        tailLines: { type: 'INTEGER', description: 'Optional number of recent output lines for action="logs" or "wait" (1-200, default 50).' },
+        timeoutSeconds: { type: 'NUMBER', description: 'Optional max seconds to wait for action="wait" (1-300, default 60).' },
+        matchRegex: { type: 'STRING', description: 'Optional regular expression for action="wait" to wake up early as soon as matching output appears (e.g. "CUDA out of memory|NaN|Epoch 5|Listening on").' },
       },
       required: ['action'],
     },
@@ -1614,6 +1616,105 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
     }
   }
 
+  function wait(jobRef, { timeoutSeconds = 60, matchRegex = null, tailLines = 50, signal = null } = {}) {
+    const job = findJob(jobRef);
+    if (!job) throw Error(`Background job "${jobRef}" not found.`);
+    let regex = null;
+    if (matchRegex !== null && matchRegex !== undefined && String(matchRegex).trim() !== '') {
+      try {
+        regex = new RegExp(String(matchRegex));
+      } catch (err) {
+        throw Error(`Invalid matchRegex "${matchRegex}": ${err.message}`);
+      }
+    }
+    const timeoutMs = Math.max(50, Math.min(300_000, Math.round((Number(timeoutSeconds) || 60) * 1000)));
+    const startedWait = Date.now();
+
+    const getEffectivePlain = () => {
+      if ((!job.managed || !job.output) && job.logFile) {
+        syncJobLogFile(job);
+      }
+      return job.output || job.fileOutput || '';
+    };
+
+    const checkMatch = () => {
+      if (!regex) return null;
+      const effective = getEffectivePlain();
+      const offset = Math.min(job.lastWaitOffset || 0, effective.length);
+      const slice = effective.slice(offset);
+      if (!slice) return null;
+      const lines = collapseCarriageReturnLines(slice);
+      for (const line of lines) {
+        if (regex.test(line)) {
+          job.lastWaitOffset = effective.length;
+          return line;
+        }
+      }
+      return null;
+    };
+
+    const finish = (reason, matchedLine = null) => {
+      const logs = getLogs(job.id, { tailLines });
+      return {
+        ...logs,
+        reason,
+        ...(matchedLine !== null ? { matchedLine } : {}),
+        waitedMs: Math.max(0, Date.now() - startedWait),
+      };
+    };
+
+    const immediateMatch = checkMatch();
+    if (immediateMatch !== null) return Promise.resolve(finish('matched', immediateMatch));
+    if (job.status !== 'running') return Promise.resolve(finish('exited'));
+    if (signal?.aborted) return Promise.reject(signal.reason || new CancelledError());
+
+    return new Promise((resolveWait, rejectWait) => {
+      let settled = false;
+      let timer = null;
+      let unsub = null;
+
+      const cleanup = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (unsub) { unsub(); unsub = null; }
+        signal?.removeEventListener('abort', onAbort);
+      };
+
+      const done = (reason, matchedLine = null) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveWait(finish(reason, matchedLine));
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectWait(signal?.reason || new CancelledError());
+      };
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      unsub = subscribeOutput(job.id, () => {
+        const matched = checkMatch();
+        if (matched !== null) {
+          done('matched', matched);
+          return;
+        }
+        if (job.status !== 'running') {
+          done('exited');
+        }
+      });
+
+      timer = setTimeout(() => {
+        const matched = checkMatch();
+        if (matched !== null) done('matched', matched);
+        else if (job.status !== 'running') done('exited');
+        else done('timeout');
+      }, timeoutMs);
+    });
+  }
+
   return {
     start,
     trackExternal,
@@ -1622,6 +1723,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
     getLogs,
     getDisplayOutput,
     subscribeOutput,
+    wait,
     stop,
     clearFinished,
     detachAll,
@@ -1661,6 +1763,22 @@ export async function runPostEditDiagnostics(absPath, relPath, afterText, { work
     });
   }
   if (ext === 'py') {
+    const ruffResult = await new Promise(resolveDiag => {
+      execFile(
+        'ruff',
+        ['check', '--no-fix', '--select', 'E9,F821,F822,F823,F601,F631', '--output-format', 'concise', absPath],
+        { cwd: workspace, timeout: 3000, maxBuffer: 64 * 1024 },
+        (err, stdout, stderr) => {
+          if (!err) resolveDiag({ available: true, diag: null });
+          else if (err.code === 'ENOENT') resolveDiag({ available: false, diag: null });
+          else {
+            const msg = stripVTControlCharacters(String(stdout || stderr || err.message)).trim().slice(0, 1200);
+            resolveDiag({ available: true, diag: { checker: 'ruff', error: msg } });
+          }
+        },
+      );
+    });
+    if (ruffResult.available) return ruffResult.diag;
     return new Promise(resolveDiag => {
       execFile('python3', ['-m', 'py_compile', absPath], { cwd: workspace, timeout: 3000, maxBuffer: 64 * 1024 }, (err, _out, stderr) => {
         if (!err || err.code === 'ENOENT') resolveDiag(null);
@@ -1923,6 +2041,7 @@ export function createAgentSession({
   runToolImpl = null,
   pricing = null,
   onStateChange = null,
+  onBackgroundExit = null,
   offlineWaitMs = 30 * 60 * 1000,
   offlineInitialBackoffMs = 1000,
   offlineMaxBackoffMs = 15_000,
@@ -1965,6 +2084,7 @@ export function createAgentSession({
     onChange: () => onStateChange?.(),
     onExit: info => {
       audit?.record('background.exit', info);
+      onBackgroundExit?.(info);
     },
   });
   let currentPlan = Array.isArray(initialPlan)
@@ -2988,12 +3108,31 @@ export function createAgentSession({
           linesReturned: info.linesReturned,
           output: redact(info.output),
         };
+      } else if (action === 'wait') {
+        if (!args?.jobId) throw Error('Expected jobId for background_job action="wait".');
+        const info = await bgManager.wait(args.jobId, {
+          timeoutSeconds: args?.timeoutSeconds ?? 60,
+          matchRegex: args?.matchRegex ?? null,
+          tailLines: args?.tailLines ?? 50,
+          signal,
+        });
+        payload = {
+          jobId: info.id,
+          pid: info.pid,
+          status: info.status,
+          exitCode: info.exitCode,
+          reason: info.reason,
+          ...(info.matchedLine ? { matchedLine: redact(info.matchedLine) } : {}),
+          waitedMs: info.waitedMs,
+          linesReturned: info.linesReturned,
+          output: redact(info.output),
+        };
       } else if (action === 'stop') {
         if (!args?.jobId) throw Error('Expected jobId for background_job action="stop".');
         const stopped = bgManager.stop(args.jobId);
         payload = { jobId: stopped.id, pid: stopped.pid, status: stopped.status, signalled: Boolean(stopped.signalled), ...(stopped.alreadyStopped ? { alreadyStopped: true } : {}) };
       } else {
-        throw Error('Invalid background_job action. Use "list", "logs", or "stop".');
+        throw Error('Invalid background_job action. Use "list", "logs", "wait", or "stop".');
       }
       const durationMs = Math.round(performance.now() - toolStart);
       audit?.record('tool.result', { tool: name, callId, status: 'ok', durationMs, action, result: payload }, callMeta);
