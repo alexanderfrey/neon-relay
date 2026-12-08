@@ -9,6 +9,10 @@ import { stripVTControlCharacters } from 'node:util';
 import { display, formatUsageStats } from './agent.mjs';
 import { contextBar } from './context.mjs';
 
+export function isSshSession(env = process.env) {
+  return Boolean(env?.SSH_CONNECTION || env?.SSH_TTY || env?.SSH_CLIENT);
+}
+
 export function detectColorLevel(output) {
   if (!output?.isTTY || process.env.TERM === 'dumb' || process.env.NO_COLOR) return 0;
   if (output === process.stdout) return supportsColor ? supportsColor.level : 0;
@@ -357,7 +361,7 @@ export function createStatusBar(output, initialContext, options = {}) {
     );
     if (anyRunning && !bgTickTimer) {
       bgTickTimer = setInterval(() => {
-        if (!closed && !displaySuspended && rows > 0) draw(true);
+        if (!closed && !displaySuspended && rows > 0) draw(false);
       }, 1000);
       bgTickTimer.unref?.();
     } else if (!anyRunning && bgTickTimer) {
@@ -440,8 +444,8 @@ export function createStatusBar(output, initialContext, options = {}) {
     return `${leftStyled} ${style.muted('─'.repeat(fill))}${rightStyled}`;
   }
 
-  function draw(force = false) {
-    if (!rows || displaySuspended) return;
+  function buildFrame(force = false) {
+    if (!rows || displaySuspended) return '';
     const nextReserved = desiredReservedRows(rows);
     if (nextReserved !== reservedRows) {
       updateScrollRegion(nextReserved);
@@ -452,10 +456,10 @@ export function createStatusBar(output, initialContext, options = {}) {
     if (reservedRows <= 1) {
       const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${line}`;
       if (force || cacheKey !== rendered) {
-        output.write(`\x1b7\x1b[${rows};1H\x1b[2K` + styleBarLine(line) + '\x1b8');
         rendered = cacheKey;
+        return `\x1b7\x1b[${rows};1H\x1b[2K` + styleBarLine(line) + '\x1b8';
       }
-      return;
+      return '';
     }
 
     const now = Date.now();
@@ -501,21 +505,49 @@ export function createStatusBar(output, initialContext, options = {}) {
     frameSeq += '\x1b8';
     const cacheKey = `${reservedRows}:${frameSeq}`;
     if (force || cacheKey !== rendered) {
-      output.write(frameSeq);
       rendered = cacheKey;
+      return frameSeq;
     }
+    return '';
+  }
+
+  function draw(force = false) {
+    const seq = buildFrame(force);
+    if (seq) output.write(seq);
   }
 
   // Readline erases to the end of the screen when it redraws an edited line.
-  // Erasure ignores scrolling margins, so repaint the footer on that same write.
+  // Erasure ignores scrolling margins, so coalesce the footer repaint into the
+  // same single write (avoiding split SSH packets that flash the footer blank).
+  let captureBuf = null;
   const editorOutput = new Writable({
     decodeStrings: false,
     write(chunk, encoding, done) {
-      output.write(chunk);
-      if (!displaySuspended && chunk.includes('\x1b[0J')) draw(true);
+      if (captureBuf !== null) {
+        captureBuf.push(chunk);
+        done();
+        return;
+      }
+      if (!displaySuspended && chunk.includes('\x1b[0J')) {
+        const footerSeq = buildFrame(true);
+        output.write(footerSeq ? chunk + footerSeq : chunk);
+      } else {
+        output.write(chunk);
+      }
       done();
     },
   });
+  editorOutput.capture = fn => {
+    const prev = captureBuf;
+    const local = [];
+    captureBuf = local;
+    try {
+      fn();
+    } finally {
+      captureBuf = prev;
+    }
+    return local.join('');
+  };
   Object.defineProperty(editorOutput, 'columns', { get: () => output.columns });
 
   function release() {
@@ -1015,11 +1047,13 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   const stderrTty = Boolean(stderr.isTTY && process.env.TERM !== 'dumb');
   const canRedraw = Boolean(rl && stderrTty);
   const sharedTty = Boolean(canRedraw && stdout.isTTY);
+  const sameStream = stdout === stderr;
   let promptVisible = false;
   let partialReply = '';
   let partialRows = 0;
   let liveLines = [];
   let liveRows = 0;
+  let lastPromptTotalRows = 0;
   let suspended = false;
   const deferredWrites = [];
 
@@ -1030,55 +1064,183 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
 
   function countRows(lines, columns) {
     let total = 0;
-    for (const line of lines) total += visualRows(line, columns);
+    for (const line of lines) {
+      for (const seg of String(line).split('\n')) total += visualRows(seg, columns);
+    }
     return total;
+  }
+
+  function measurePromptTotalRows(columns) {
+    if (!canRedraw || !promptVisible) return 0;
+    const promptStr = typeof rl.getPrompt === 'function' ? rl.getPrompt() : '';
+    const text = promptStr + (rl.line || '');
+    const rows = countRows([text], columns);
+    return Math.max((rl.prevRows || 0) + 1, rows);
+  }
+
+  function formatOverwriteLines(lines) {
+    let out = '';
+    for (const line of lines) {
+      const segs = String(line).split('\n');
+      for (const seg of segs) out += seg + '\x1b[K\n';
+    }
+    return out;
+  }
+
+  function clearExtraRowsSeq(count, downFirst = 0) {
+    if (count <= 0) return '';
+    let seq = '\x1b7';
+    if (downFirst > 0) seq += `\x1b[${downFirst}B`;
+    seq += '\r\x1b[2K';
+    for (let i = 1; i < count; i++) {
+      seq += '\x1b[B\r\x1b[2K';
+    }
+    seq += '\x1b8';
+    return seq;
   }
 
   function onResize() {
     const cols = stderr.columns || 80;
-    if (partialReply) partialRows = visualRows(partialReply, cols);
+    if (partialReply) partialRows = countRows([partialReply], cols);
     if (liveLines.length) liveRows = countRows(liveLines, cols);
+    if (canRedraw && promptVisible) lastPromptTotalRows = measurePromptTotalRows(cols);
   }
   if (stderrTty) stderr.on('resize', onResize);
 
-  function eraseEphemeral({ includeLive = true, includePartial = true } = {}) {
-    const promptRows = (canRedraw && promptVisible) ? (rl.prevRows || 0) : 0;
-    const up = promptRows + (includePartial ? partialRows : 0) + (includeLive ? liveRows : 0);
-    if (up > 0 || (canRedraw && promptVisible)) {
-      stderr.write((up > 0 ? `\x1b[${up}A` : '') + '\r\x1b[0J');
-      footer?.repaint?.();
-    }
-    if (canRedraw && promptVisible) rl.prevRows = 0;
-    if (includePartial) partialRows = 0;
-    if (includeLive) liveRows = 0;
-  }
-
-  function drawLiveLines() {
-    if (!stderrTty || !liveLines.length) {
-      liveRows = 0;
-      return;
-    }
+  // Renders an entire ephemeral redraw (move up, permanent lines, live block,
+  // partial reply, prompt, and leftover row cleanup) as ONE atomic stderr.write
+  // without ever emitting \x1b[0J (so the pinned footer never flickers over SSH).
+  function renderAtomicFrame({
+    includeLive = true,
+    includePartial = true,
+    permanentStderrLines = [],
+    permanentStdoutText = '',
+    nextLiveLines = undefined,
+    drawLive = true,
+    drawPrompt = true,
+  } = {}) {
     const cols = stderr.columns || 80;
-    stderr.write(liveLines.join('\n') + '\n');
-    liveRows = countRows(liveLines, cols);
-  }
+    const oldPromptCursorRow = (canRedraw && promptVisible) ? (rl.prevRows || 0) : 0;
+    const oldPromptTotal = (canRedraw && promptVisible)
+      ? Math.max(oldPromptCursorRow + 1, lastPromptTotalRows, measurePromptTotalRows(cols))
+      : 0;
+    const oldPartial = includePartial ? partialRows : 0;
+    const oldLive = includeLive ? liveRows : 0;
+    const up = oldPromptCursorRow + oldPartial + oldLive;
+    const oldTotalRows = oldLive + oldPartial + oldPromptTotal;
 
-  function redrawPromptArea({ includeLive = true } = {}) {
-    if (includeLive) drawLiveLines();
+    if (nextLiveLines !== undefined) liveLines = nextLiveLines;
+    if (canRedraw && promptVisible) rl.prevRows = 0;
+
+    let buf = '\x1b[?2026h';
+    if (up > 0) buf += `\x1b[${up}A\r`;
+    else if (oldTotalRows > 0) buf += '\r';
+
+    let writtenRows = 0;
+
+    // 1. Permanent stdout text (when sharing TTY with stderr)
+    if (permanentStdoutText) {
+      if (sameStream) {
+        const segs = permanentStdoutText.split('\n');
+        // permanentStdoutText typically ends with '\n'; emit each complete line with \x1b[K\n
+        const hasTrailingNl = permanentStdoutText.endsWith('\n');
+        const bodySegs = hasTrailingNl ? segs.slice(0, -1) : segs;
+        for (const seg of bodySegs) {
+          buf += seg + '\x1b[K\n';
+          writtenRows += visualRows(seg, cols);
+        }
+      } else {
+        // Different stream objects sharing the same TTY: flush cursor move first, then stdout
+        if (buf.length > '\x1b[?2026h'.length) {
+          stderr.write(buf);
+          buf = '';
+        }
+        stdout.write(permanentStdoutText);
+        const segs = permanentStdoutText.replace(/\n$/, '').split('\n');
+        writtenRows += countRows(segs, cols);
+      }
+    }
+
+    // 2. Permanent stderr log/commit lines
+    if (permanentStderrLines.length) {
+      buf += formatOverwriteLines(permanentStderrLines);
+      writtenRows += countRows(permanentStderrLines, cols);
+    }
+
+    // 3. Active live block
+    if (drawLive && stderrTty && liveLines.length) {
+      buf += formatOverwriteLines(liveLines);
+      liveRows = countRows(liveLines, cols);
+      writtenRows += liveRows;
+    } else if (includeLive || !drawLive) {
+      liveRows = 0;
+    }
+
+    // 4. Partial streamed reply line (above prompt)
     if (partialReply && sharedTty && promptVisible) {
-      const rows = visualRows(partialReply, stderr.columns || 80);
+      const pRows = countRows([partialReply], cols);
       const maxRows = Math.max(1, Math.floor(((stderr.rows || 24) - 2) / 2));
-      stdout.write(partialReply + '\n');
-      if (rows <= maxRows) {
-        partialRows = rows;
+      if (sameStream) {
+        buf += formatOverwriteLines([partialReply]);
+      } else {
+        if (buf) {
+          stderr.write(buf);
+          buf = '';
+        }
+        stdout.write(partialReply + '\x1b[K\n');
+      }
+      writtenRows += pRows;
+      if (pRows <= maxRows) {
+        partialRows = pRows;
       } else {
         partialReply = '';
         partialRows = 0;
       }
+    } else if (includePartial) {
+      partialRows = 0;
     }
-    if (canRedraw && promptVisible) {
+
+    // 5. Readline prompt (captured into the same atomic buffer when editorOutput supports capture)
+    let newPromptTotal = 0;
+    let newPromptCursorRow = 0;
+    const canCapturePrompt = Boolean(drawPrompt && canRedraw && promptVisible && typeof footer?.editorOutput?.capture === 'function');
+    if (canCapturePrompt) {
+      const captured = footer.editorOutput.capture(() => {
+        rl.prompt(true);
+      });
+      // Replace readline's \x1b[0J (which wipes the pinned footer!) with \x1b[K (clear to EOL);
+      // any shrunken leftover rows below the prompt are cleared explicitly right after.
+      const safePrompt = captured
+        .replace(/\x1b\[0?J/g, '\x1b[K')
+        .replace(/\n/g, '\x1b[K\n');
+      buf += safePrompt;
+      newPromptCursorRow = rl.prevRows || 0;
+      newPromptTotal = measurePromptTotalRows(cols);
+      lastPromptTotalRows = newPromptTotal;
+    } else if (drawPrompt && canRedraw && promptVisible) {
+      // Fallback when rl doesn't write through footer.editorOutput
+      if (buf) {
+        stderr.write(buf);
+        buf = '';
+      }
       rl.prompt(true);
+      newPromptCursorRow = rl.prevRows || 0;
+      newPromptTotal = measurePromptTotalRows(cols);
+      lastPromptTotalRows = newPromptTotal;
+    } else {
+      lastPromptTotalRows = 0;
     }
+
+    // 6. Clear strictly leftover rows below new content (never touching the pinned footer)
+    const newTotalRows = writtenRows + newPromptTotal;
+    const extraRows = oldTotalRows - newTotalRows;
+    if (extraRows > 0) {
+      const downFirst = newPromptTotal > 0 ? Math.max(1, newPromptTotal - newPromptCursorRow) : 0;
+      buf += clearExtraRowsSeq(extraRows, downFirst);
+    }
+
+    buf += '\x1b[?2026l';
+    stderr.write(buf);
   }
 
   function setLiveBlock(lines) {
@@ -1090,11 +1252,14 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       return;
     }
     if (!next.length && !liveLines.length) return;
-    stderr.write('\x1b[?2026h');
-    eraseEphemeral({ includeLive: true, includePartial: true });
-    liveLines = next;
-    redrawPromptArea({ includeLive: true });
-    stderr.write('\x1b[?2026l');
+    if (next.length === liveLines.length && next.every((line, i) => line === liveLines[i])) return;
+    renderAtomicFrame({
+      includeLive: true,
+      includePartial: true,
+      nextLiveLines: next,
+      drawLive: true,
+      drawPrompt: true,
+    });
   }
 
   function clearLiveBlock() {
@@ -1126,19 +1291,19 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       return;
     }
     if (!finalLines.length && !liveLines.length) return;
-    stderr.write('\x1b[?2026h');
-    eraseEphemeral({ includeLive: true, includePartial: true });
-    liveLines = [];
-    if (partialReply && sharedTty && promptVisible) {
-      stdout.write(partialReply + '\n');
+    const flushPartial = (partialReply && sharedTty && promptVisible) ? partialReply + '\n' : '';
+    if (flushPartial) {
       partialReply = '';
-      partialRows = 0;
     }
-    if (finalLines.length) {
-      stderr.write(finalLines.join('\n') + '\n');
-    }
-    redrawPromptArea({ includeLive: false });
-    stderr.write('\x1b[?2026l');
+    renderAtomicFrame({
+      includeLive: true,
+      includePartial: true,
+      permanentStdoutText: flushPartial,
+      permanentStderrLines: finalLines,
+      nextLiveLines: [],
+      drawLive: false,
+      drawPrompt: true,
+    });
   }
 
   function writeLog(text = '') {
@@ -1153,16 +1318,18 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       stderr.write(line + '\n');
       return;
     }
-    stderr.write('\x1b[?2026h');
-    eraseEphemeral({ includeLive: true, includePartial: true });
-    if (partialReply && sharedTty && promptVisible) {
-      stdout.write(partialReply + '\n');
+    const flushPartial = (partialReply && sharedTty && promptVisible) ? partialReply + '\n' : '';
+    if (flushPartial) {
       partialReply = '';
-      partialRows = 0;
     }
-    stderr.write(line + '\n');
-    redrawPromptArea({ includeLive: true });
-    stderr.write('\x1b[?2026l');
+    renderAtomicFrame({
+      includeLive: true,
+      includePartial: true,
+      permanentStdoutText: flushPartial,
+      permanentStderrLines: [line],
+      drawLive: true,
+      drawPrompt: true,
+    });
   }
 
   function writeReply(chunk) {
@@ -1176,18 +1343,22 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       stdout.write(chunk);
       return;
     }
-    stderr.write('\x1b[?2026h');
-    eraseEphemeral({ includeLive: true, includePartial: true });
     const combined = partialReply + chunk;
     const lastNewline = combined.lastIndexOf('\n');
+    let completed = '';
     if (lastNewline !== -1) {
-      stdout.write(combined.slice(0, lastNewline + 1));
+      completed = combined.slice(0, lastNewline + 1);
       partialReply = combined.slice(lastNewline + 1);
     } else {
       partialReply = combined;
     }
-    redrawPromptArea({ includeLive: true });
-    stderr.write('\x1b[?2026l');
+    renderAtomicFrame({
+      includeLive: true,
+      includePartial: true,
+      permanentStdoutText: completed,
+      drawLive: true,
+      drawPrompt: true,
+    });
   }
 
   function endReply() {
@@ -1199,25 +1370,36 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     promptVisible = Boolean(visible);
     partialReply = '';
     partialRows = 0;
+    lastPromptTotalRows = promptVisible ? measurePromptTotalRows(stderr.columns || 80) : 0;
   }
 
   function clearPrompt() {
     if (canRedraw && promptVisible) {
-      eraseEphemeral({ includeLive: false, includePartial: false });
+      renderAtomicFrame({
+        includeLive: false,
+        includePartial: false,
+        drawLive: false,
+        drawPrompt: false,
+      });
     }
     promptVisible = false;
     partialReply = '';
     partialRows = 0;
+    lastPromptTotalRows = 0;
   }
 
   function suspend() {
     if (suspended) return;
-    if (stderrTty && liveLines.length) {
-      eraseEphemeral({ includeLive: true, includePartial: true });
-    } else if (canRedraw && promptVisible) {
-      eraseEphemeral({ includeLive: false, includePartial: true });
+    if ((stderrTty && liveLines.length) || (canRedraw && promptVisible)) {
+      renderAtomicFrame({
+        includeLive: true,
+        includePartial: true,
+        drawLive: false,
+        drawPrompt: false,
+      });
     }
     promptVisible = false;
+    lastPromptTotalRows = 0;
     suspended = true;
   }
 
@@ -1243,6 +1425,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     partialReply = '';
     partialRows = 0;
     promptVisible = false;
+    lastPromptTotalRows = 0;
     if (canRedraw && rl) rl.prevRows = 0;
     if (!stderrTty || suspended) return;
     stderr.write('\x1b[?2026h\x1b[2J\x1b[H');
@@ -1362,7 +1545,7 @@ export function startProgress(label) {
     else if (output.isTTY) output.write('  · ' + label + '\n');
   }
   show();
-  const timer = animate ? setInterval(draw, 100) : null;
+  const timer = animate ? setInterval(draw, isSshSession() ? 250 : 100) : null;
   return {
     update(next) {
       if (!active || next === label) return;
@@ -2181,12 +2364,19 @@ export function createActivityPanel({
   label = '',
   plan = [],
   animate = null,
+  tickMs = null,
+  updateThrottleMs = null,
 } = {}) {
   const canAnimate = animate !== null ? Boolean(animate) : Boolean(live?.canLiveRender);
+  const ssh = isSshSession();
+  const resolvedTickMs = Math.max(40, Number(tickMs) || (ssh ? 300 : 120));
+  const resolvedThrottleMs = Math.max(0, updateThrottleMs !== null ? Number(updateThrottleMs) : (ssh ? 160 : 80));
   const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
   const startedAt = performance.now();
   let frame = 0;
   let timer = null;
+  let throttleTimer = null;
+  let throttlePending = false;
   let active = true;
   let paused = false;
   let phase = 'Thinking';
@@ -2471,6 +2661,27 @@ export function createActivityPanel({
     live.setLiveBlock(renderLiveLines());
   }
 
+  function renderThrottled() {
+    if (!active || paused || collapsed || !canAnimate || !live) return;
+    if (resolvedThrottleMs <= 0) {
+      render();
+      return;
+    }
+    if (throttleTimer) {
+      throttlePending = true;
+      return;
+    }
+    render();
+    throttleTimer = setTimeout(() => {
+      throttleTimer = null;
+      if (throttlePending && active && !paused && !collapsed) {
+        throttlePending = false;
+        render();
+      }
+    }, resolvedThrottleMs);
+    throttleTimer.unref?.();
+  }
+
   function onResize() {
     render();
   }
@@ -2482,7 +2693,7 @@ export function createActivityPanel({
     timer = setInterval(() => {
       frame++;
       render();
-    }, 120);
+    }, resolvedTickMs);
     timer.unref?.();
   }
 
@@ -2490,6 +2701,11 @@ export function createActivityPanel({
     if (timer) {
       clearInterval(timer);
       timer = null;
+    }
+    if (throttleTimer) {
+      clearTimeout(throttleTimer);
+      throttleTimer = null;
+      throttlePending = false;
     }
   }
 
@@ -2515,7 +2731,7 @@ export function createActivityPanel({
     const existing = activeTools.get(key);
     if (!existing) return;
     activeTools.set(key, { ...existing, ...patch });
-    render();
+    renderThrottled();
   }
 
   function setPlan(nextPlan) {

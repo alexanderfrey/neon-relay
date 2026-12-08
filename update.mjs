@@ -5,8 +5,12 @@ import { chmod, rename, unlink, writeFile } from 'node:fs/promises';
 import { arch, platform } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 
-export const fallbackVersion = '0.1.3';
+const gunzipAsync = promisify(gunzip);
+
+export const fallbackVersion = '0.1.4';
 export const defaultRepo = 'alexanderfrey/neon-relay';
 
 let cachedLocalVersion = null;
@@ -168,9 +172,16 @@ export async function checkForUpdate({
     publishedAt = data?.published_at || null;
     releaseNotes = String(data?.body || '').trim();
     const assets = Array.isArray(data?.assets) ? data.assets : [];
-    const matched = assets.find(a => a?.name === assetName);
+    const matched =
+      assets.find(a => a?.name === `${assetName}.gz`) ||
+      assets.find(a => a?.name === assetName);
     if (matched?.browser_download_url) {
-      asset = { name: matched.name, url: matched.browser_download_url, size: matched.size ?? null };
+      asset = {
+        name: matched.name,
+        url: matched.browser_download_url,
+        size: matched.size ?? null,
+        compressed: matched.name.endsWith('.gz'),
+      };
     }
     const sums = assets.find(a => /^SHA256SUMS(?:\.txt)?$/i.test(String(a?.name || '')));
     if (sums?.browser_download_url) {
@@ -262,11 +273,65 @@ function runExecFile(cmd, args, options = {}) {
   });
 }
 
+export function formatByteSize(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${Math.round(n)} B`;
+}
+
+export function formatDownloadProgressBar({
+  stage = 'downloading',
+  assetName = '',
+  receivedBytes = 0,
+  totalBytes = 0,
+  elapsedMs = 0,
+  version = '',
+  style,
+  width = 80,
+} = {}) {
+  const accent = style?.accent || (s => s);
+  const muted = style?.muted || (s => s);
+  const strong = style?.strong || (s => s);
+
+  if (stage === 'verifying') {
+    return `  ${accent('◆')} ${muted('Verifying SHA-256 checksum…')}`;
+  }
+  if (stage === 'extracting') {
+    return `  ${accent('◆')} ${muted(`Extracting ${assetName ? assetName.replace(/\.gz$/i, '') : 'binary'}…`)}`;
+  }
+  if (stage === 'installing') {
+    return `  ${accent('◆')} ${muted(`Installing${version ? ` v${version}` : ''}…`)}`;
+  }
+
+  const label = assetName ? `Downloading ${assetName}` : 'Downloading update';
+  const speed = elapsedMs >= 200 && receivedBytes > 0
+    ? `${formatByteSize((receivedBytes / elapsedMs) * 1000)}/s`
+    : '';
+
+  if (totalBytes > 0) {
+    const ratio = Math.max(0, Math.min(1, receivedBytes / totalBytes));
+    const pct = `${String(Math.round(ratio * 100)).padStart(3)}%`;
+    const sizes = `${formatByteSize(receivedBytes)} / ${formatByteSize(totalBytes)}`;
+    const barWidth = width >= 90 ? 24 : (width >= 68 ? 16 : 10);
+    const filled = Math.round(ratio * barWidth);
+    const bar = accent('█'.repeat(filled)) + muted('░'.repeat(Math.max(0, barWidth - filled)));
+    const tail = [strong(pct), muted(sizes), speed ? muted(speed) : ''].filter(Boolean).join('  ');
+    return `  ${muted(label)}  ${bar}  ${tail}`;
+  }
+
+  const tail = [muted(formatByteSize(receivedBytes)), speed ? muted(speed) : ''].filter(Boolean).join('  ');
+  return `  ${muted(`${label}…`)}${tail ? '  ' + tail : ''}`;
+}
+
 export async function applyUpdate(info, {
   execPath = process.execPath,
   entryDir = dirname(fileURLToPath(import.meta.url)),
   fetchImpl = fetch,
   signal,
+  onProgress = null,
+  downloadTimeoutMs = 300_000,
 } = {}) {
   if (!info || typeof info !== 'object') throw Error('Missing update check info.');
   const mode = info.installMode || detectInstallMode({ execPath, entryDir });
@@ -303,11 +368,91 @@ export async function applyUpdate(info, {
     throw Error(`No release binary found for ${info.expectedAsset}. Download manually from ${info.releaseUrl}`);
   }
   const headers = { 'User-Agent': `neon-relay/${info.currentVersion}` };
-  const binRes = await fetchJsonWithTimeout(info.asset.url, { fetchImpl, headers, timeoutMs: 60_000, signal });
-  if (!binRes.ok) throw Error(`Failed to download ${info.asset.name} (HTTP ${binRes.status}).`);
-  const binBuf = Buffer.from(await binRes.arrayBuffer());
+  const dlController = new AbortController();
+  const dlTimer = setTimeout(() => dlController.abort(Error('Update download timed out.')), downloadTimeoutMs);
+  dlTimer.unref?.();
+  const onAbort = () => dlController.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) dlController.abort(signal.reason);
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  let binBuf;
+  let receivedBytes = 0;
+  let totalBytes = Number(info.asset.size) || 0;
+  const startedAt = Date.now();
+  try {
+    onProgress?.({
+      stage: 'downloading',
+      assetName: info.asset.name,
+      version: info.latestVersion,
+      receivedBytes: 0,
+      totalBytes,
+      elapsedMs: 0,
+    });
+    const binRes = await fetchImpl(info.asset.url, { headers, signal: dlController.signal });
+    if (!binRes.ok) throw Error(`Failed to download ${info.asset.name} (HTTP ${binRes.status}).`);
+    const contentLen = Number(binRes.headers?.get?.('content-length'));
+    if (Number.isFinite(contentLen) && contentLen > 0) totalBytes = contentLen;
+
+    if (binRes.body && typeof binRes.body.getReader === 'function') {
+      const reader = binRes.body.getReader();
+      const chunks = [];
+      let lastEmit = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        chunks.push(buf);
+        receivedBytes += buf.length;
+        const now = Date.now();
+        if (now - lastEmit >= 50 || (totalBytes > 0 && receivedBytes >= totalBytes)) {
+          lastEmit = now;
+          onProgress?.({
+            stage: 'downloading',
+            assetName: info.asset.name,
+            version: info.latestVersion,
+            receivedBytes,
+            totalBytes,
+            elapsedMs: now - startedAt,
+          });
+        }
+      }
+      binBuf = Buffer.concat(chunks, receivedBytes);
+      onProgress?.({
+        stage: 'downloading',
+        assetName: info.asset.name,
+        version: info.latestVersion,
+        receivedBytes,
+        totalBytes: totalBytes || receivedBytes,
+        elapsedMs: Date.now() - startedAt,
+      });
+    } else {
+      binBuf = Buffer.from(await binRes.arrayBuffer());
+      receivedBytes = binBuf.length;
+      onProgress?.({
+        stage: 'downloading',
+        assetName: info.asset.name,
+        version: info.latestVersion,
+        receivedBytes,
+        totalBytes: totalBytes || receivedBytes,
+        elapsedMs: Date.now() - startedAt,
+      });
+    }
+  } finally {
+    clearTimeout(dlTimer);
+    signal?.removeEventListener('abort', onAbort);
+  }
 
   if (info.checksumAsset?.url) {
+    onProgress?.({
+      stage: 'verifying',
+      assetName: info.asset.name,
+      version: info.latestVersion,
+      receivedBytes,
+      totalBytes: totalBytes || receivedBytes,
+      elapsedMs: Date.now() - startedAt,
+    });
     const sumRes = await fetchJsonWithTimeout(info.checksumAsset.url, { fetchImpl, headers, timeoutMs: 15_000, signal });
     if (!sumRes.ok) throw Error(`Failed to download ${info.checksumAsset.name} (HTTP ${sumRes.status}).`);
     const expectedHash = parseChecksumForAsset(await sumRes.text(), info.asset.name);
@@ -319,6 +464,27 @@ export async function applyUpdate(info, {
       throw Error(`SHA-256 mismatch for ${info.asset.name} (expected ${expectedHash.slice(0, 12)}…, got ${actualHash.slice(0, 12)}…).`);
     }
   }
+
+  if (info.asset.compressed || String(info.asset.name || '').endsWith('.gz')) {
+    onProgress?.({
+      stage: 'extracting',
+      assetName: info.asset.name,
+      version: info.latestVersion,
+      receivedBytes,
+      totalBytes: totalBytes || receivedBytes,
+      elapsedMs: Date.now() - startedAt,
+    });
+    binBuf = await gunzipAsync(binBuf);
+  }
+
+  onProgress?.({
+    stage: 'installing',
+    assetName: info.asset.name,
+    version: info.latestVersion,
+    receivedBytes,
+    totalBytes: totalBytes || receivedBytes,
+    elapsedMs: Date.now() - startedAt,
+  });
 
   const tmpPath = join(dirname(execPath), `.neon-update-${process.pid}-${Date.now()}.tmp`);
   try {
@@ -346,7 +512,7 @@ export function formatUpdateSource(source) {
   return 'GitHub main';
 }
 
-export function formatUpdateCheckTerminal(info, style) {
+export function formatUpdateCheckTerminal(info, style, { showHint = true } = {}) {
   const src = formatUpdateSource(info.source);
   const lines = [];
   if (info.status === 'update_available') {
@@ -361,9 +527,9 @@ export function formatUpdateCheckTerminal(info, style) {
   if (info.releaseUrl) {
     lines.push(`  ${style.muted('Release: ')} ${info.releaseUrl}`);
   }
-  if (info.status === 'update_available') {
+  if (showHint && info.status === 'update_available') {
     const hint = info.installMode === 'binary' && info.asset
-      ? 'Run /update apply to download and install the new binary.'
+      ? 'Run /update apply (or neon --update) to download and install the new binary.'
       : info.installMode === 'git'
         ? 'Run /update apply (or git pull) to update this checkout.'
         : 'Run npm install -g neon-relay@latest to update.';

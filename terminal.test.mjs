@@ -106,23 +106,24 @@ test('createLiveTerminal writes logs and streamed replies above an active prompt
 
   live.writeLog('  1/1  Read file  neon.mjs');
   const afterLog = tty.read()?.toString() || '';
-  assert.match(afterLog, /\r\x1b\[0J/);
-  assert.match(afterLog, /Read file  neon\.mjs\n/);
+  assert.ok(!afterLog.includes('\x1b[0J'));
+  assert.match(afterLog, /\r  1\/1  Read file  neon\.mjs\x1b\[K\n/);
   assert.match(afterLog, /you › draft follow-up/);
 
   live.writeReply('Hello ');
   const chunk1 = tty.read()?.toString() || '';
-  assert.match(chunk1, /Hello \n[\s\S]*you › draft follow-up/);
+  assert.match(chunk1, /Hello \x1b\[K\n[\s\S]*you › draft follow-up/);
 
   live.writeReply('world!\nNext');
   const chunk2 = tty.read()?.toString() || '';
-  // Moves up 1 row to erase previous partial "Hello " before writing completed line + new partial.
-  assert.match(chunk2, /\x1b\[1A\r\x1b\[0J/);
-  assert.match(chunk2, /Hello world!\nNext\n[\s\S]*you › draft follow-up/);
+  // Moves up 1 row to overwrite previous partial "Hello " in-place without \x1b[0J wiping footer.
+  assert.ok(!chunk2.includes('\x1b[0J'));
+  assert.match(chunk2, /\x1b\[1A\r/);
+  assert.match(chunk2, /Hello world!\x1b\[K\nNext\x1b\[K\n[\s\S]*you › draft follow-up/);
 
   live.writeLog('  done');
   const afterMidLog = tty.read()?.toString() || '';
-  assert.match(afterMidLog, /Next\n  done\n[\s\S]*you › draft follow-up/);
+  assert.match(afterMidLog, /Next\x1b\[K\n  done\x1b\[K\n[\s\S]*you › draft follow-up/);
 
   live.endReply();
   live.clearPrompt();
@@ -485,25 +486,29 @@ test('createLiveTerminal updates a live block in-place above an active prompt an
   rl.write('next msg');
   while (tty.read() !== null) {}
 
-  // Set 3-line live block above active prompt
+  // Set 3-line live block above active prompt (in-place overwrite, no \x1b[0J)
   live.setLiveBlock(['  ╭─ Working', '  │ ▸ Read a.mjs', '  ╰────']);
   const out1 = tty.read()?.toString() || '';
-  assert.match(out1, /╭─ Working\n  │ ▸ Read a\.mjs\n  ╰────\n/);
+  assert.ok(!out1.includes('\x1b[0J'));
+  assert.match(out1, /╭─ Working\x1b\[K\n  │ ▸ Read a\.mjs\x1b\[K\n  ╰────\x1b\[K\n/);
   assert.match(out1, /you › next msg/);
   assert.equal(live.hasLiveBlock, true);
 
-  // Update in-place: moves up 3 rows to erase previous block
+  // Update in-place: moves up 3 rows to overwrite previous block without wiping footer
   live.setLiveBlock(['  ╭─ Working · r2', '  │ ✓ read 2 files', '  ╰────']);
   const out2 = tty.read()?.toString() || '';
-  assert.match(out2, /\x1b\[3A\r\x1b\[0J/);
+  assert.ok(!out2.includes('\x1b[0J'));
+  assert.match(out2, /\x1b\[3A\r/);
   assert.match(out2, /✓ read 2 files/);
   assert.match(out2, /you › next msg/);
 
-  // Commit collapses 3-line block into 1 permanent summary line
+  // Commit collapses 3-line block into 1 permanent summary line and clears leftover rows with \x1b[2K
   live.commitLiveBlock(['  ✓ 2 steps · read 2 files · 0.4s']);
   const out3 = tty.read()?.toString() || '';
-  assert.match(out3, /\x1b\[3A\r\x1b\[0J/);
-  assert.match(out3, /✓ 2 steps · read 2 files · 0\.4s\n/);
+  assert.ok(!out3.includes('\x1b[0J'));
+  assert.match(out3, /\x1b\[3A\r/);
+  assert.match(out3, /✓ 2 steps · read 2 files · 0\.4s\x1b\[K\n/);
+  assert.match(out3, /\x1b\[2K/);
   assert.match(out3, /you › next msg/);
   assert.equal(live.hasLiveBlock, false);
 
@@ -1372,4 +1377,61 @@ test('statusLine and createStatusBar show compacted repo path across widths and 
   assert.equal(live.hasLiveBlock, false);
   assert.ok(written.includes('\x1b[2J\x1b[H'));
   assert.ok(stripVTControlCharacters(written).includes('~/projects/deep/gemini-neon'));
+});
+
+test('SSH flicker prevention: single atomic write per live redraw, identical frame dedup, and coalesced editorOutput repaint', async t => {
+  const { createInterface } = await import('node:readline/promises');
+  const { createLiveTerminal, isSshSession } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  assert.equal(isSshSession({}), false);
+  assert.equal(isSshSession({ SSH_CONNECTION: '1.2.3.4 5555 5.6.7.8 22' }), true);
+  assert.equal(isSshSession({ SSH_TTY: '/dev/pts/0' }), true);
+
+  const writes = [];
+  const tty = Object.assign(new Writable({
+    decodeStrings: false,
+    write(chunk, _enc, done) { writes.push(chunk); done(); },
+  }), { isTTY: true, rows: 24, columns: 80 });
+  const input = new PassThrough();
+  const footer = createStatusBar(tty, { tokens: 100 }, { model: 'gemini-4-neon', handleSigint: false });
+  const rl = createInterface({ input, output: footer.editorOutput, terminal: true });
+  const live = createLiveTerminal({ stdout: tty, stderr: tty, footer, rl });
+  t.after(() => { live.close(); rl.close(); footer.close(); });
+
+  const ac = new AbortController();
+  const q = rl.question('you › ', { signal: ac.signal }).catch(() => {});
+  live.setPromptVisible(true);
+  rl.write('abc');
+
+  // 1. Live block update emits ONE single atomic write with zero \x1b[0J
+  writes.length = 0;
+  live.setLiveBlock(['  ╭─ Thinking', '  │ step 1', '  ╰────']);
+  assert.equal(writes.length, 1);
+  assert.ok(writes[0].startsWith('\x1b[?2026h'));
+  assert.ok(writes[0].endsWith('\x1b[?2026l'));
+  assert.ok(!writes[0].includes('\x1b[0J'));
+
+  // 2. Identical live block update is skipped completely (zero bytes over SSH)
+  writes.length = 0;
+  live.setLiveBlock(['  ╭─ Thinking', '  │ step 1', '  ╰────']);
+  assert.equal(writes.length, 0);
+
+  // 3. Shrinking live block emits ONE single write and clears extra rows with \x1b[2K (never \x1b[0J)
+  writes.length = 0;
+  live.setLiveBlock(['  ╭─ Done']);
+  assert.equal(writes.length, 1);
+  assert.ok(!writes[0].includes('\x1b[0J'));
+  assert.ok(writes[0].includes('\x1b[2K'));
+
+  // 4. Direct readline \x1b[0J on editorOutput coalesces with footer repaint into ONE single write
+  writes.length = 0;
+  footer.editorOutput.write('\x1b[0J');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0], /^\x1b\[0J\x1b7\x1b\[24;1H/);
+
+  ac.abort('done');
+  await q;
 });

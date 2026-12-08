@@ -41,38 +41,52 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
-echo "Downloading ${ASSET} from ${REPO} (${VERSION})..."
-if ! curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"; then
-  echo "Failed to download ${ASSET} from ${BASE_URL}/${ASSET}." >&2
+DL_ASSET="$ASSET"
+COMPRESSED=0
+
+if command -v gzip >/dev/null 2>&1 && curl -fsSLI "${BASE_URL}/${ASSET}.gz" >/dev/null 2>&1; then
+  DL_ASSET="${ASSET}.gz"
+  COMPRESSED=1
+fi
+
+echo "Downloading ${DL_ASSET} from ${REPO} (${VERSION})..."
+if ! curl -fSL --progress-bar "${BASE_URL}/${DL_ASSET}" -o "${TMP_DIR}/${DL_ASSET}"; then
+  echo "Failed to download ${DL_ASSET} from ${BASE_URL}/${DL_ASSET}." >&2
   echo "Check https://github.com/${REPO}/releases or install via npm:" >&2
   echo "  npm install -g github:${REPO}" >&2
   exit 1
 fi
+
 if ! curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"; then
   echo "Failed to download SHA256SUMS.txt from ${BASE_URL}/SHA256SUMS.txt." >&2
   exit 1
 fi
 
-EXPECTED_HASH="$(awk -v name="$ASSET" '$2 == name || $2 == "*" name { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+EXPECTED_HASH="$(awk -v name="$DL_ASSET" '$2 == name || $2 == "*" name { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
 if [ -z "$EXPECTED_HASH" ]; then
-  echo "Checksum for ${ASSET} not found in SHA256SUMS.txt" >&2
+  echo "Checksum for ${DL_ASSET} not found in SHA256SUMS.txt" >&2
   exit 1
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_HASH="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+  ACTUAL_HASH="$(sha256sum "${TMP_DIR}/${DL_ASSET}" | awk '{ print $1 }')"
 elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL_HASH="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+  ACTUAL_HASH="$(shasum -a 256 "${TMP_DIR}/${DL_ASSET}" | awk '{ print $1 }')"
 else
   echo "Neither sha256sum nor shasum found; cannot verify download." >&2
   exit 1
 fi
 
 if [ "$ACTUAL_HASH" != "$EXPECTED_HASH" ]; then
-  echo "SHA-256 mismatch for ${ASSET}!" >&2
+  echo "SHA-256 mismatch for ${DL_ASSET}!" >&2
   echo "  expected: ${EXPECTED_HASH}" >&2
   echo "  actual:   ${ACTUAL_HASH}" >&2
   exit 1
+fi
+
+if [ "$COMPRESSED" -eq 1 ]; then
+  echo "Extracting ${ASSET}..."
+  gzip -dc "${TMP_DIR}/${DL_ASSET}" > "${TMP_DIR}/${ASSET}"
 fi
 
 mkdir -p "$INSTALL_DIR"

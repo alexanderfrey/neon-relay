@@ -32,7 +32,7 @@ import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { collectUsageStats, parseStatsArgs, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
 import { activity, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, taskNotice, terminal, ui, welcome } from './terminal.mjs';
-import { applyUpdate, checkForUpdate, detectInstallMode, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
+import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 
 const rawArgv = process.argv.slice(2);
 const normalizedArgv = [];
@@ -212,11 +212,34 @@ async function microphone(seconds, { rl, signal, emit = console.error } = {}) {
 
 async function main() {
   if (values.update) {
+    const outStyle = terminal(process.stdout);
     const info = await checkForUpdate();
-    console.log(formatUpdateCheckTerminal(info, terminal(process.stdout)));
+    console.log(formatUpdateCheckTerminal(info, outStyle, { showHint: false }));
     if (info.status === 'update_available') {
-      const applied = await applyUpdate(info);
-      console.log(applied.applied ? `Updated to v${applied.version}. ${applied.detail}` : applied.detail);
+      const ttyOut = Boolean(process.stdout.isTTY && process.env.TERM !== 'dumb');
+      let wroteProgress = false;
+      let printedNonTtyStart = false;
+      try {
+        const applied = await applyUpdate(info, {
+          onProgress(prog) {
+            const line = formatDownloadProgressBar({ ...prog, style: outStyle, width: process.stdout.columns || 80 });
+            if (ttyOut) {
+              process.stdout.write(`\r\x1b[2K${line}`);
+              wroteProgress = true;
+            } else if (!printedNonTtyStart && prog.stage === 'downloading') {
+              printedNonTtyStart = true;
+              console.log(line);
+            }
+          },
+        });
+        if (wroteProgress) process.stdout.write('\r\x1b[2K');
+        console.log(applied.applied
+          ? `${outStyle.success('✓')} Updated to v${applied.version}. ${applied.detail}`
+          : applied.detail);
+      } catch (err) {
+        if (wroteProgress) process.stdout.write('\n');
+        throw err;
+      }
     }
     return;
   }
@@ -2560,12 +2583,28 @@ async function main() {
         try {
           log('  ' + ui.muted('Checking upstream release…'));
           const info = await checkForUpdate();
-          log(formatUpdateCheckTerminal(info, ui));
+          log(formatUpdateCheckTerminal(info, ui, { showHint: mode !== 'apply' }));
           if (mode === 'apply') {
             if (info.status !== 'update_available') {
               log('  ' + ui.muted('Already on the latest version.'));
             } else {
-              const res = await applyUpdate(info);
+              let printedNonTty = false;
+              let res;
+              try {
+                res = await applyUpdate(info, {
+                  onProgress(prog) {
+                    const line = formatDownloadProgressBar({ ...prog, style: ui, width: process.stderr.columns || 80 });
+                    if (live.canLiveRender) {
+                      live.setLiveBlock([line]);
+                    } else if (!printedNonTty && prog.stage === 'downloading') {
+                      printedNonTty = true;
+                      log(line);
+                    }
+                  },
+                });
+              } finally {
+                if (live.canLiveRender) live.clearLiveBlock();
+              }
               if (res.applied) {
                 log(ui.success('✓') + ` ${res.detail}${res.restartRequired ? ' Restart neon to run the new version.' : ''}`);
               } else {
