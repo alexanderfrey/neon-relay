@@ -29,7 +29,15 @@ esac
 ASSET="neon-${OS_NAME}-${ARCH_NAME}"
 
 if [ "$VERSION" = "latest" ]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+  RESOLVED_TAG="${EFFECTIVE_URL##*/}"
+  if [ -n "$RESOLVED_TAG" ] && [ "$RESOLVED_TAG" != "latest" ] && [ "$RESOLVED_TAG" != "releases" ]; then
+    TAG="$RESOLVED_TAG"
+    VERSION="$TAG"
+    BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+  else
+    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  fi
 else
   case "$VERSION" in
     v*) TAG="$VERSION" ;;
