@@ -19,6 +19,7 @@ function createFakeTelegramApi() {
   let nextMessageId = 100;
   const sent = [];
   const edits = [];
+  const deleted = [];
   const markupEdits = [];
   const callbacks = [];
   const actions = [];
@@ -27,6 +28,7 @@ function createFakeTelegramApi() {
   const api = {
     sent,
     edits,
+    deleted,
     markupEdits,
     callbacks,
     actions,
@@ -42,6 +44,10 @@ function createFakeTelegramApi() {
     async editMessageText(chatId, messageId, text, extra = {}) {
       edits.push({ chatId, messageId, text, extra });
       return { message_id: messageId, text };
+    },
+    async deleteMessage(chatId, messageId) {
+      deleted.push({ chatId, messageId });
+      return true;
     },
     async editMessageReplyMarkup(chatId, messageId, replyMarkup) {
       markupEdits.push({ chatId, messageId, replyMarkup });
@@ -430,13 +436,15 @@ test('relay supports toggling 👍/👎 feedback buttons with /feedback and init
 
   assert.equal(relay.feedbackButtons, false);
 
-  // First turn: buttons disabled by default
+  // First turn: buttons disabled by default, and 0-tool turn deletes its silent ⏳ status card
   await relay.handleUpdate({
     update_id: 40,
     message: { chat: { id: 42 }, from: { id: 42 }, text: 'hi' },
   });
   await relay.turnQueue.waitForIdle();
   assert.equal(api.sent.at(-1).extra?.reply_markup, undefined);
+  assert.equal(api.deleted.length, 1);
+  assert.equal(api.sent[0].extra?.disable_notification, true);
 
   // Toggle on with /feedback
   await relay.handleUpdate({
@@ -714,6 +722,8 @@ test('relay accepts custom text replies and /cancel for pending ask_user questio
 
 test('markdownToTelegramHtml converts code blocks, inline code, formatting, links, and blockquotes safely', () => {
   const md = [
+    '# Overview',
+    '## Details',
     '### Fix Summary',
     '',
     'Updated `my_helper_fn<T>` with **bold** and *italic* text (keeping snake_case_name intact) plus ~~old~~.',
@@ -727,7 +737,9 @@ test('markdownToTelegramHtml converts code blocks, inline code, formatting, link
   ].join('\n');
 
   const html = markdownToTelegramHtml(md);
-  assert.match(html, /<b>Fix Summary<\/b>/);
+  assert.match(html, /<b><u>Overview<\/u><\/b>/);
+  assert.match(html, /<b>Details<\/b>/);
+  assert.match(html, /<b><i>Fix Summary<\/i><\/b>/);
   assert.match(html, /<code>my_helper_fn&lt;T&gt;<\/code>/);
   assert.match(html, /<b>bold<\/b> and <i>italic<\/i> text \(keeping snake_case_name intact\)/);
   assert.match(html, /<s>old<\/s>/);
@@ -736,7 +748,13 @@ test('markdownToTelegramHtml converts code blocks, inline code, formatting, link
   assert.match(html, /<pre><code class="language-js">const x = a &lt; b &amp;&amp; c &gt; 0;<\/code><\/pre>/);
 });
 
-test('splitTelegramMarkdown balances fenced code blocks across chunks and createTelegramApi falls back on HTML parse errors', async () => {
+test('splitTelegramMarkdown balances fenced code blocks and avoids stranding headings at chunk boundaries', async () => {
+  const withHeading = 'A'.repeat(70) + '\n\n## Next Section\n' + 'B'.repeat(70);
+  const headingChunks = splitTelegramMarkdown(withHeading, 92);
+  assert.equal(headingChunks.length, 2);
+  assert.equal(headingChunks[0].includes('## Next Section'), false);
+  assert.ok(headingChunks[1].startsWith('## Next Section\n'));
+
   const longCode = '```py\n' + 'print("hello world")\n'.repeat(20) + '```';
   const chunks = splitTelegramMarkdown(longCode, 120);
   assert.ok(chunks.length >= 2);
@@ -1183,14 +1201,16 @@ test('relay collapses finished tool steps into <blockquote expandable> and forma
   });
   await relay.turnQueue.waitForIdle();
 
-  // Live status edits used <blockquote>, and final completed status edit collapsed steps into <blockquote expandable>
+  // Live status edits used <blockquote>, initial status was silent, and final status collapsed steps into <blockquote expandable>
   const statusMsg = api.sent.find(m => m.text.includes('Task #1 started'));
+  assert.equal(statusMsg.extra?.disable_notification, true);
   const statusEdits = api.edits.filter(e => e.messageId === statusMsg.message_id);
   assert.ok(statusEdits.some(e => e.text.includes('<blockquote>') && e.extra?.parse_mode === 'HTML'));
   const finalStatus = statusEdits.at(-1);
-  assert.ok(finalStatus.text.includes('<b>✓ Task #1 done'));
+  assert.ok(finalStatus.text.includes('<b>✓ 1 step · 1 shell'));
   assert.ok(finalStatus.text.includes('<blockquote expandable>'));
   assert.ok(finalStatus.text.includes('<code>echo hi</code>'));
+  assert.equal(api.deleted.length, 0);
 });
 
 test('relay supports /compact [focus] on demand and logs manual compaction to audit', async t => {
@@ -1447,13 +1467,14 @@ test('relay supports /steer to inject live mid-turn guidance into an active task
   await relay.handleUpdate({ update_id: 301, message: { chat: { id: 42 }, from: { id: 42 }, text: 'Refactor module' } });
   await relay.handleUpdate({ update_id: 302, message: { chat: { id: 42 }, from: { id: 42 }, text: '/steer focus on tests' } });
   assert.deepEqual(steered, ['focus on tests']);
-  assert.match(api.sent.at(-1).text, /Steering note queued/i);
+  assert.match(api.sent.at(-1).text, /🧭 Steering: focus on tests/i);
+  assert.equal(api.sent.at(-1).extra?.disable_notification, true);
 
-  // Plain text sent while a task is running defaults to steering instead of queuing
+  // Plain text sent while a task is running defaults to steering silently instead of queuing
   await relay.handleUpdate({ update_id: 303, message: { chat: { id: 42 }, from: { id: 42 }, text: 'also check lint' } });
   assert.deepEqual(steered, ['focus on tests', 'also check lint']);
-  assert.match(api.sent.at(-1).text, /Steering active task.*also check lint/i);
-  assert.match(api.sent.at(-1).text, /\/queue/);
+  assert.match(api.sent.at(-1).text, /🧭 Steering: also check lint/i);
+  assert.equal(api.sent.at(-1).extra?.disable_notification, true);
   assert.equal(relay.turnQueue.snapshot().pendingCount, 0);
 
   gate.resolve();
@@ -1497,8 +1518,17 @@ test('relay supports /undo to revert the last turn file changes', async () => {
 
 test('relay supports /bg to list, inspect logs, stop, and clear background processes', async () => {
   const api = createFakeTelegramApi();
+  const now = Date.now();
   let jobs = [
-    { id: 'bg-1', pid: 555, command: 'python train.py', startedAt: Date.now() - 120_000, endedAt: null, status: 'running' },
+    { id: 'bg-1', pid: 555, command: 'CUDA_VISIBLE_DEVICES=0 PYTHONPATH=/media/a/b/venv/lib/python3.13/site-packages /media/a/b/venv/bin/python3 train.py', startedAt: now - 120_000, endedAt: null, status: 'running' },
+    ...Array.from({ length: 7 }, (_, i) => ({
+      id: `bg-old-${i + 1}`,
+      pid: 600 + i,
+      command: `python old_${i + 1}.py`,
+      startedAt: now - 3600_000,
+      endedAt: now - 1800_000,
+      status: 'stopped',
+    })),
   ];
   const session = {
     model: 'gemini-4-neon',
@@ -1529,7 +1559,21 @@ test('relay supports /bg to list, inspect logs, stop, and clear background proce
   });
 
   await relay.handleUpdate({ update_id: 320, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg' } });
-  assert.match(api.sent.at(-1).text, /bg-1.*python train\.py/);
+  const bgListText = api.sent.at(-1).text;
+  assert.match(bgListText, /Running \(1\)/);
+  assert.match(bgListText, /bg-1.*python3 train\.py \(gpu:0\)/);
+  assert.match(bgListText, /\+2 older finished/);
+
+  // notifyBackgroundExit pushes a concise failure alert to the active chat
+  relay.notifyBackgroundExit({
+    jobId: 'bg-46',
+    status: 'failed',
+    exitCode: 1,
+    durationMs: 1_293_000,
+    command: 'CUDA_VISIBLE_DEVICES=0 PYTHONPATH=/a/b/c /a/b/venv/bin/python3 /a/b/train_sleep.py',
+  });
+  assert.match(api.sent.at(-1).text, /🔴 <b>bg-46<\/b> failed \(exit 1\) \[00:21:33\]/);
+  assert.match(api.sent.at(-1).text, /python3 b\/train_sleep\.py \(gpu:0\)/);
 
   await relay.handleUpdate({ update_id: 321, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg logs bg-1' } });
   assert.match(api.sent.at(-1).text, /epoch 1 loss=0\.42/);
@@ -1538,7 +1582,13 @@ test('relay supports /bg to list, inspect logs, stop, and clear background proce
   assert.match(api.sent.at(-1).text, /Stopped bg-1/);
 
   await relay.handleUpdate({ update_id: 323, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg clear' } });
-  assert.match(api.sent.at(-1).text, /Cleared 1 finished/);
+  assert.match(api.sent.at(-1).text, /Cleared 8 finished/);
+
+  // /help collapses commands into <blockquote expandable> and /status renders visual context bar
+  await relay.handleUpdate({ update_id: 324, message: { chat: { id: 42 }, from: { id: 42 }, text: '/help' } });
+  assert.ok(api.sent.at(-1).text.includes('<blockquote expandable>'));
+  await relay.handleUpdate({ update_id: 325, message: { chat: { id: 42 }, from: { id: 42 }, text: '/status' } });
+  assert.match(api.sent.at(-1).text, /<b>Context:<\/b> <code>[━─]{10}<\/code> \d+%/);
 });
 
 test('relay supports /update to show local version vs. upstream release', async () => {
@@ -1714,4 +1764,69 @@ test('relay supports /queue <message> to enqueue follow-up instructions explicit
   await relay.turnQueue.waitForIdle();
   assert.deepEqual(seen, ['run tests after']);
   assert.ok(api.sent.some(m => m.text.includes('Done: run tests after')));
+});
+
+test('relay supports /plan draft, status, autonomous run, quiet milestone updates, and completion summary', async t => {
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-plan-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const api = createFakeTelegramApi();
+  let stepIndex = 0;
+  const session = {
+    workspace: dir,
+    model: 'gemini-4-neon',
+    provider: 'gemini',
+    bgCompactor: { awaitPending: async () => {} },
+    getContext: () => ({ contents: [], tokens: 100 }),
+    getUsage: () => ({ requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0, costUsd: null }),
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    settings: () => ({ model: 'gemini-4-neon', provider: 'gemini' }),
+    async turn(parts, _sig, _meta, hooks) {
+      stepIndex++;
+      // Verify autonomous plan turns never block on ask_user
+      const askRes = await hooks.requestUserQuestion({ question: 'Continue?' });
+      assert.equal(askRes.source, 'autonomous');
+      const planFile = join(dir, '.neon', 'plan.md');
+      if (stepIndex === 1) {
+        await writeFile(planFile, '# Plan: Overnight Run\n\n- [x] 1. First step\n- [ ] 2. Second step\n');
+      } else {
+        await writeFile(planFile, '# Plan: Overnight Run\n\n- [x] 1. First step\n- [x] 2. Second step\n');
+      }
+      return { turnId: stepIndex, replyText: `Completed step ${stepIndex}`, rounds: 1, toolCalls: 0, shellCommands: 0, durationMs: 10, context: { tokens: 100, estimated: false } };
+    },
+  };
+
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  assert.ok(telegramBotCommands.some(c => c.command === 'plan'));
+
+  // No plan yet -> helpful status message
+  await relay.handleUpdate({ update_id: 701, message: { chat: { id: 42 }, from: { id: 42 }, text: '/plan' } });
+  assert.match(api.sent.at(-1).text, /No plan found/);
+
+  // Create .neon/plan.md and check /plan status
+  await mkdir(join(dir, '.neon'), { recursive: true });
+  await writeFile(join(dir, '.neon', 'plan.md'), '# Plan: Overnight Run\n\n- [ ] 1. First step\n- [ ] 2. Second step\n');
+  await relay.handleUpdate({ update_id: 702, message: { chat: { id: 42 }, from: { id: 42 }, text: '/plan status' } });
+  assert.match(api.sent.at(-1).text, /Overnight Run.*0\/2/s);
+
+  // /plan run executes both milestones autonomously and sends silent progress + final completion summary
+  await relay.handleUpdate({ update_id: 703, message: { chat: { id: 42 }, from: { id: 42 }, text: '/plan run' } });
+  await relay.turnQueue.waitForIdle();
+  await new Promise(r => setTimeout(r, 20));
+  await relay.turnQueue.waitForIdle();
+
+  assert.equal(stepIndex, 2);
+  assert.equal(relay.planRunner.running, false);
+  assert.ok(api.sent.some(m => m.text.includes('Plan 1/2 (50%)') && m.extra?.disable_notification === true));
+  assert.ok(api.sent.some(m => m.text.includes('Plan Complete: Overnight Run') && !m.extra?.disable_notification));
 });

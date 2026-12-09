@@ -29,9 +29,10 @@ import {
 import { captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, resolveAuditTarget } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
+import { buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
 import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, appendPromptHistory, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
+import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 
 const rawArgv = process.argv.slice(2);
@@ -422,6 +423,9 @@ async function main() {
       enableBackgroundCompaction: true,
       shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
       pricing,
+      onBackgroundExit(info) {
+        relay?.notifyBackgroundExit?.(info);
+      },
     });
     const api = createTelegramApi(telegramToken, { redact });
     const envFeedback = getConfigValue(['TELEGRAM_FEEDBACK_BUTTONS'], process.env, localEnv);
@@ -729,6 +733,15 @@ async function main() {
     };
   }
 
+  let planRunner = null;
+  function planStatusMeta() {
+    if (!planRunner) return { plan: null };
+    const snap = planRunner.snapshot();
+    return {
+      plan: snap.running ? snap : null,
+    };
+  }
+
   function telegramStatusMeta(basePhase = currentPhase) {
     if (!telegramEnabled) {
       return { telegram: '', telegramActive: false };
@@ -768,6 +781,7 @@ async function main() {
       pinnedBgOutput: buildPinnedBgMeta(),
       ...reviewerStatusMeta(),
       ...telegramStatusMeta(basePhase),
+      ...planStatusMeta(),
     });
   }
 
@@ -815,6 +829,7 @@ async function main() {
       const statusStyled = info.status === 'failed' ? ui.error(statusText) : ui.muted(statusText);
       const summary = truncateLabel(display(summarizeBackgroundCommand(info.command)), 64);
       log(`  ${icon} ${idStyled} ${statusStyled} ${ui.muted(`[${elapsed}] · ${summary}`)}`);
+      telegramRelay?.notifyBackgroundExit?.(info);
       pingUser(`Neon: ${info.jobId} ${statusText}`);
     },
     onStateChange() {
@@ -831,6 +846,7 @@ async function main() {
           pinnedBgOutput: buildPinnedBgMeta(),
           ...reviewerStatusMeta(),
           ...telegramStatusMeta(currentPhase),
+          ...planStatusMeta(),
         });
       }
     },
@@ -846,6 +862,7 @@ async function main() {
         workspace: display(workspace),
         ...reviewerStatusMeta(),
         ...telegramStatusMeta(),
+        ...planStatusMeta(),
         contextLimit,
         handleSigint: false,
         onClose: () => rl?.close(),
@@ -882,9 +899,101 @@ async function main() {
     promptController.abort('bg_watch');
     return true;
   }
-  function onTabShortcut() {
+  let completionCycle = null;
+  let showingCompletionHint = false;
+  function clearSlashCompletion({ clearHint = true } = {}) {
+    completionCycle = null;
+    if (clearHint && showingCompletionHint) {
+      showingCompletionHint = false;
+      if (!turnQueue?.snapshot?.().busy) live?.clearLiveBlock?.();
+    }
+  }
+  function showSlashHint(candidates, activeIndex, prefixLabel = '') {
+    if (turnQueue?.snapshot?.().busy || !live?.promptVisible) return;
+    const hintLine = formatSlashSuggestionsLine(candidates, activeIndex, {
+      width: (process.stderr.columns || 80) - 2,
+      style: ui,
+      prefixLabel,
+    });
+    if (hintLine) {
+      showingCompletionHint = true;
+      live.setLiveBlock([hintLine]);
+    }
+  }
+  function getDynamicCommandArgs(cmd, sub) {
+    if (cmd === '/bg' && ['watch', 'pin', 'logs', 'stop'].includes(sub)) {
+      const jobs = session?.getBackgroundJobs?.() ?? [];
+      return jobs.map(j => j.id);
+    }
+    return [];
+  }
+  function onTabShortcut({ shift = false } = {}) {
     if (bgWatchClose || voiceCancel || compactCancel || resumeCancel || approvalActive) return false;
-    if (!promptController || !turnQueue?.snapshot?.().busy) return false;
+    if (!promptController) return false;
+    const lineNow = rl?.line || '';
+    if (lineNow.startsWith('/') && rl.cursor === lineNow.length) {
+      if (completionCycle && lineNow === completionCycle.lastValue && completionCycle.candidates.length > 1) {
+        const len = completionCycle.candidates.length;
+        const nextIdx = completionCycle.index < 0
+          ? (shift ? len - 1 : 0)
+          : (completionCycle.index + (shift ? -1 : 1) + len) % len;
+        completionCycle.index = nextIdx;
+        rl.line = completionCycle.candidates[nextIdx].value;
+        rl.cursor = rl.line.length;
+        completionCycle.lastValue = rl.line;
+        live?.refreshPrompt?.();
+        showSlashHint(completionCycle.candidates, nextIdx, completionCycle.prefixLabel);
+        return true;
+      }
+      const res = completeSlashCommand(lineNow, { getDynamicArgs: getDynamicCommandArgs });
+      if (!res) {
+        clearSlashCompletion();
+        return true;
+      }
+      if (res.candidates.length === 1) {
+        const chosen = res.candidates[0];
+        rl.line = chosen.value;
+        rl.cursor = rl.line.length;
+        completionCycle = null;
+        live?.refreshPrompt?.();
+        if (res.kind === 'command' && chosen.subcommands?.length) {
+          const subRes = completeSlashCommand(chosen.value, { getDynamicArgs: getDynamicCommandArgs });
+          if (subRes?.candidates?.length) {
+            showSlashHint(subRes.candidates, -1, chosen.label);
+            return true;
+          }
+        }
+        clearSlashCompletion();
+        return true;
+      }
+      if (res.lcp) {
+        rl.line = res.lcp;
+        rl.cursor = rl.line.length;
+        completionCycle = {
+          candidates: res.candidates,
+          index: -1,
+          lastValue: rl.line,
+          prefixLabel: res.command || '',
+        };
+        live?.refreshPrompt?.();
+        showSlashHint(res.candidates, -1, res.command || '');
+        return true;
+      }
+      const idx = shift ? res.candidates.length - 1 : 0;
+      rl.line = res.candidates[idx].value;
+      rl.cursor = rl.line.length;
+      completionCycle = {
+        candidates: res.candidates,
+        index: idx,
+        lastValue: rl.line,
+        prefixLabel: res.command || '',
+      };
+      live?.refreshPrompt?.();
+      showSlashHint(res.candidates, idx, res.command || '');
+      return true;
+    }
+    clearSlashCompletion();
+    if (!turnQueue?.snapshot?.().busy) return false;
     busyInputMode = busyInputMode === 'steer' ? 'queue' : 'steer';
     syncBusyPrompt();
     return true;
@@ -895,6 +1004,7 @@ async function main() {
     onEscape,
     onBgWatch: onBgWatchShortcut,
     onTab: onTabShortcut,
+    onNonTabKey: () => clearSlashCompletion(),
     history: initialHistory,
   });
   const live = createLiveTerminal({ stdout: process.stdout, stderr: process.stderr, footer, rl });
@@ -1530,7 +1640,12 @@ async function main() {
               panel?.resume();
             }
           } : null,
-          requestUserQuestion: ask ? async ({ question, options = [], step, emit: emitFn = log, signal: reqSignal }) => {
+          requestUserQuestion: turnMeta.planAutonomous
+            ? async () => ({
+                answer: 'Autonomous plan mode is active (user is away). Proceed with the safest fallback from .neon/plan.md, document your assumption in the Progress Log, and continue.',
+                source: 'autonomous',
+              })
+            : ask ? async ({ question, options = [], step, emit: emitFn = log, signal: reqSignal }) => {
             panel?.pause();
             try {
               activity('Question', truncateLabel(question, 72), step, emitFn);
@@ -1743,10 +1858,10 @@ async function main() {
     },
     async run(item, signal) {
       if (item.chatId !== undefined) {
-        await telegramRelay.runTask(item, signal);
+        const res = await telegramRelay.runTask(item, signal);
         statusContext = session.getContext();
         statusUsage = session.getUsage();
-        return;
+        return res;
       }
       await settleBackgroundCompact(signal);
       const replied = await runLocalTurn(item.parts, signal, {
@@ -1754,6 +1869,7 @@ async function main() {
         label: item.label,
         showPanelLabel: Boolean(item._wasQueued),
         inputSource: item.inputSource || 'interactive',
+        planAutonomous: Boolean(item.planAutonomous),
       });
       if (replied) {
         log('');
@@ -1762,8 +1878,15 @@ async function main() {
           log('');
         }
       }
+      return { replied };
+    },
+    onComplete(result, item) {
+      if (item?.planMilestone) {
+        planRunner?.onMilestoneTurnComplete?.(item, result).catch(() => {});
+      }
     },
     onCancel(error, item) {
+      if (item?.planMilestone) planRunner?.onMilestoneTurnCancelled?.(item);
       if (item.chatId !== undefined) {
         telegramRelay?.onTaskCancelled(error, item);
         return;
@@ -1776,6 +1899,7 @@ async function main() {
       }
     },
     onError(error, item) {
+      if (item?.planMilestone) planRunner?.onMilestoneTurnError?.(error, item);
       if (item.chatId !== undefined) {
         telegramRelay?.onTaskError(error, item);
         return;
@@ -1790,6 +1914,39 @@ async function main() {
     },
   }) : null;
 
+  if (chat && turnQueue) {
+    const escHtml = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    planRunner = createPlanRunner({
+      workspace,
+      enqueueMilestone: item => turnQueue.enqueue(item),
+      onStateChange() {
+        refreshFooter(statusContext, turnQueue.snapshot().busy ? currentPhase : idlePhase(), statusUsage);
+      },
+      onMilestoneComplete(snap, milestone) {
+        log(`  ${ui.success('✓')} ${ui.accent(`Plan ${snap.done}/${snap.total} (${snap.percent}%)`)}  ${ui.muted(truncateLabel(display(milestone.text), 80))}`);
+        telegramRelay?.sendPlanNotification?.(
+          `✅ <b>Plan ${snap.done}/${snap.total} (${snap.percent}%)</b>\n<code>${escHtml(planBar(snap, 40))}</code>\n${escHtml(truncateLabel(display(milestone.text), 100))}`,
+          { silent: true, chatId: snap.chatId },
+        );
+      },
+      onPlanFinished(snap) {
+        log(`  ${ui.success('🏁')} ${ui.strong(`Plan complete: ${snap.title}`)}  ${ui.muted(`${snap.done}/${snap.total} · ${snap.relPath}`)}`);
+        pingUser(`Neon: plan complete (${snap.done}/${snap.total})`);
+        telegramRelay?.sendPlanNotification?.(
+          `🏁 <b>Plan Complete: ${escHtml(snap.title)}</b>\n<code>${escHtml(planBar(snap, 40))}</code> (${snap.done}/${snap.total})\n<i>Full log saved in ${escHtml(snap.relPath)}.</i>`,
+          { silent: false, chatId: snap.chatId },
+        );
+      },
+      onPlanPaused(snap, reason) {
+        log(`  ${ui.attention('⏸')} ${ui.muted(`Plan paused (${snap.done}/${snap.total} · ${snap.percent}%) · ${reason}`)}`);
+        telegramRelay?.sendPlanNotification?.(
+          `⏸ <b>Plan paused</b> (${snap.done}/${snap.total} · ${snap.percent}%)\n${escHtml(reason)}`,
+          { silent: false, chatId: snap.chatId },
+        );
+      },
+    });
+  }
+
   if (telegramEnabled && chat) {
     telegramRelay = createTelegramRelay({
       api: telegramApi,
@@ -1800,6 +1957,7 @@ async function main() {
       redact,
       initialFeedbackButtons,
       externalQueue: turnQueue,
+      planRunner,
       auditDirs: [...new Set([audit.filePath ? dirname(audit.filePath) : null, defaultAuditDir({ ...localEnv, ...process.env })].filter(Boolean))],
       pricing,
       log,
@@ -2076,6 +2234,10 @@ async function main() {
         const rs = reviewer.status();
         const autoTag = rs.autoApply ? `auto-apply ≤${rs.maxAutoRounds}` : 'manual apply';
         log('  ' + ui.muted(`Reviewer: ${rs.enabled ? `${rs.backend} (${rs.mode} · ${autoTag}${rs.model ? `, ${rs.model}` : ''})${rs.running ? ' · reviewing' : ''}` : 'off (use /review or /review on)'}`));
+        if (planRunner?.running) {
+          const ps = planRunner.snapshot();
+          log('  ' + ui.accent('Plan') + '  ' + ui.mint(`${planBar(ps, 40)} (${ps.done}/${ps.total})`) + '  ' + ui.muted(ps.title));
+        }
         log('  ' + ui.muted(`Context: ${ctx.estimated ? '~' : ''}${ctx.tokens.toLocaleString('en-US')} / ${contextLimit.toLocaleString('en-US')} tokens`));
         log('  ' + ui.muted(`Usage: ${formatUsageDetail(session.getUsage())}` + (session.hasPricing ? '' : '  (set NEON_INPUT_COST_PER_M / NEON_OUTPUT_COST_PER_M for USD cost)')));
         log('  ' + ui.muted(q.active
@@ -2255,6 +2417,103 @@ async function main() {
           continue;
         }
         reviewer.reviewNow({ focus: rest }).catch(() => {});
+        continue;
+      }
+      const planCmd = line.match(/^\/plan(?:\s+([\s\S]+))?$/i);
+      if (planCmd) {
+        const { action, arg } = parsePlanCommand(planCmd[1] || '');
+        if (action === 'status') {
+          const plan = await readPlanFile(workspace);
+          const snap = planRunner?.snapshot();
+          if (!plan) {
+            log('  ' + ui.muted(`No plan found at ${defaultPlanRelPath}. Run /plan <goal> to draft one.`));
+          } else {
+            const stateLabel = snap?.running
+              ? ui.success('running')
+              : snap?.paused
+                ? ui.attention('paused')
+                : plan.completed
+                  ? ui.success('completed')
+                  : ui.muted('ready');
+            log(`  ${ui.accent('Plan')}  ${ui.strong(plan.title)}  ${ui.muted('·')} ${stateLabel}  ${ui.mint(planBar(plan, 40))} ${ui.muted(`(${plan.done}/${plan.total})`)}`);
+            for (const m of plan.milestones.slice(0, 14)) {
+              const mark = m.status === 'done'
+                ? ui.success('✓')
+                : m.status === 'skipped'
+                  ? ui.muted('–')
+                  : m.status === 'in_progress'
+                    ? ui.accent('▸')
+                    : ui.muted('○');
+              const label = m.status === 'done' || m.status === 'skipped' ? ui.muted(m.text) : m.text;
+              log(`    ${mark} ${truncateLabel(display(label), 90)}`);
+            }
+            if (plan.milestones.length > 14) {
+              log('    ' + ui.muted(`… +${plan.milestones.length - 14} more in ${defaultPlanRelPath}`));
+            }
+            log('  ' + ui.muted(snap?.running
+              ? 'Use /plan pause to pause after the current milestone.'
+              : plan.completed
+                ? 'All milestones done. Use /plan clear or /plan <new goal>.'
+                : 'Use /plan run to execute autonomously, /plan edit <note> to refine, or /review to critique.'));
+          }
+          continue;
+        }
+        if (action === 'pause') {
+          const wasRunning = planRunner?.pause();
+          log(wasRunning
+            ? ui.attention('⏸') + ' Plan paused (will stop after the current milestone). Use /plan run to resume.'
+            : '  ' + ui.muted('No plan is currently running.'));
+          continue;
+        }
+        if (action === 'clear') {
+          planRunner?.pause();
+          const removed = await clearPlanFile(workspace);
+          await planRunner?.refresh();
+          log(removed
+            ? ui.success('✓') + ` Cleared ${defaultPlanRelPath}.`
+            : '  ' + ui.muted(`No plan file found at ${defaultPlanRelPath}.`));
+          continue;
+        }
+        if (action === 'run') {
+          const res = await planRunner.start();
+          if (!res.ok) {
+            const msg = res.reason === 'already_running'
+              ? `Plan is already running (${res.snapshot.done}/${res.snapshot.total} · ${res.snapshot.percent}%).`
+              : res.reason === 'missing'
+                ? `No plan found at ${defaultPlanRelPath}. Use /plan <goal> to draft one first.`
+                : res.reason === 'empty'
+                  ? `Plan at ${defaultPlanRelPath} has no checkbox milestones (- [ ] ...).`
+                  : `Plan "${res.snapshot.title}" is already 100% complete!`;
+            log('  ' + ui.muted(msg));
+            continue;
+          }
+          log(`  ${ui.accent('▸ Plan started')}  ${ui.strong(res.snapshot.title)}  ${ui.mint(planBar(res.snapshot, 40))} ${ui.muted(`(${res.snapshot.done}/${res.snapshot.total})`)}`);
+          continue;
+        }
+        if (action === 'edit') {
+          if (!arg) {
+            log('  ' + ui.muted('Usage: /plan edit <requested changes>'));
+            continue;
+          }
+          const existing = await readPlanFile(workspace);
+          if (!existing) {
+            log('  ' + ui.muted(`No plan found at ${defaultPlanRelPath}. Use /plan <goal> to create one.`));
+            continue;
+          }
+          turnQueue.enqueue({
+            label: `Edit plan: ${truncateLabel(arg, 60)}`,
+            parts: [{ text: buildPlanEditPrompt({ note: arg }) }],
+            inputSource: 'interactive',
+          });
+          continue;
+        }
+        // action === 'draft'
+        const existing = await readPlanFile(workspace);
+        turnQueue.enqueue({
+          label: arg ? `Draft plan: ${truncateLabel(arg, 60)}` : 'Draft action plan',
+          parts: [{ text: buildPlanDraftPrompt({ goal: arg, existingPlan: existing }) }],
+          inputSource: 'interactive',
+        });
         continue;
       }
       const auditCmd = line.match(/^\/audit(?:\s+([\s\S]+))?$/i);

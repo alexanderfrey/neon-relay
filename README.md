@@ -324,6 +324,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/update [apply]` | ✓ | ✓ (check) | Check local version vs. latest upstream release (and optionally apply updates) |
 | `/expand [id\|list]` | ✓ | — | Show full text of collapsed multiline or long shell commands |
 | `/review [cmd]` | ✓ | ✓ | Run reviewer (`[focus]`, `apply`, `auto [on\|off\|issues\|all]`, `rounds <n>`, `codex`/`api`/`on`/`off`, `changes`/`always`/`manual`, `status`, `reset`) |
+| `/plan [cmd]` | ✓ | ✓ | Draft & autonomously execute an overnight action plan (`.neon/plan.md`): `/plan <goal>`, `/plan status`, `/plan run`, `/plan pause`, `/plan edit <note>`, `/plan clear` |
 | `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |
 | `/voice [seconds]` | ✓ | — | Record audio from default macOS mic (1–60s, default 10s; Enter/Space to send) |
 | `/compact [focus]` | ✓ | ✓ | Summarize conversation history on demand to free context space |
@@ -333,7 +334,7 @@ Slash commands execute immediately—even while a background task is running:
 | `/exit` | ✓ | — | Flush audit log, stop Telegram polling, and exit cleanly |
 | `/help` | ✓ | ✓ | Show available commands |
 
-**Terminal shortcuts:** `Shift+Enter` (or `Alt+Enter` / `Ctrl-J`) inserts a newline · While busy, `Enter` steers the running turn (`steer › `) and `Tab` + `Enter` queues a follow-up (`queue › `) · `Ctrl+O` opens fullscreen live watch mode for background tasks (press `q`/`Esc` to return to chat, `p` to pin inline tail) · `Esc` cancels the current active request (without losing your draft text) · `Ctrl-C` with text clears your draft without interrupting background tasks · `Ctrl-C` on an empty prompt cancels the active task & queue · `Ctrl-C` twice while idle (or `Ctrl-D`) exits cleanly.
+**Terminal shortcuts:** `Tab` / `Shift+Tab` autocompletes `/` commands, subcommands, and `/bg` job IDs (and while busy on non-slash input, toggles `steer › ` ↔ `queue › `) · `Shift+Enter` (or `Alt+Enter` / `Ctrl-J`) inserts a newline · `Ctrl+O` opens fullscreen live watch mode for background tasks (press `q`/`Esc` to return to chat, `p` to pin inline tail) · `Esc` cancels the current active request (without losing your draft text) · `Ctrl-C` with text clears your draft without interrupting background tasks · `Ctrl-C` on an empty prompt cancels the active task & queue · `Ctrl-C` twice while idle (or `Ctrl-D`) exits cleanly.
 
 ---
 

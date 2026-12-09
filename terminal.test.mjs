@@ -862,6 +862,20 @@ test('status bar renders a coloured Telegram icon alongside reviewer and highlig
   const off = read();
   assert.equal(stripVTControlCharacters(off).includes('➤ tg'), false);
   assert.match(stripVTControlCharacters(off), /◈ codex/);
+
+  // Executing plan -> coloured Plan progress bar with % appears on the status bar and disappears when stopped
+  footer.update({ tokens: 500 }, 'Thinking', {
+    plan: { running: true, done: 2, total: 5, percent: 40 },
+  });
+  const withPlan = read();
+  assert.match(stripVTControlCharacters(withPlan), /Plan\s+━━━━────── 40%/);
+  // Mint green (#34D399 -> 52;211;153) on filled plan bar & percentage
+  assert.match(withPlan, /\x1b\[38;2;52;211;153m━━━━/);
+  assert.match(withPlan, /\x1b\[38;2;52;211;153m40%/);
+
+  footer.update({ tokens: 500 }, 'Ready · auto', { plan: null });
+  const planOff = read();
+  assert.equal(stripVTControlCharacters(planOff).includes('Plan'), false);
 });
 
 test('formatDiffPreview highlights unified diffs and truncates long diffs cleanly', async () => {
@@ -1791,4 +1805,51 @@ test('createLiveTerminal clears prompt text on every streamed stdout line when s
     '✓ Done (1 step)',
     'queue › my draft',
   ]);
+});
+
+test('completeSlashCommand and formatSlashSuggestionsLine autocomplete commands, subcommands, and dynamic /bg job IDs', async () => {
+  const { completeSlashCommand, formatSlashSuggestionsLine } = await import('./terminal.mjs');
+  const plain = terminal(new PassThrough());
+
+  // Unique command match adds trailing space if command takes arguments, none otherwise
+  const planMatch = completeSlashCommand('/pl');
+  assert.equal(planMatch.kind, 'command');
+  assert.equal(planMatch.candidates.length, 1);
+  assert.equal(planMatch.candidates[0].value, '/plan ');
+
+  const clearMatch = completeSlashCommand('/cl');
+  assert.equal(clearMatch.candidates.length, 1);
+  assert.equal(clearMatch.candidates[0].value, '/clear');
+
+  // Ambiguous prefix returns LCP and all matching candidates
+  const revMatch = completeSlashCommand('/r');
+  assert.equal(revMatch.lcp, '/re');
+  assert.deepEqual(revMatch.candidates.map(c => c.label), ['/review', '/resume']);
+
+  // Subcommand completion (including trailing space for subcommands that expect an argument)
+  const planRun = completeSlashCommand('/plan r');
+  assert.equal(planRun.kind, 'subcommand');
+  assert.equal(planRun.candidates[0].value, '/plan run');
+
+  const planEdit = completeSlashCommand('/plan e');
+  assert.equal(planEdit.candidates[0].value, '/plan edit ');
+
+  // 3rd-token static & dynamic argument completion
+  const revAuto = completeSlashCommand('/review auto ');
+  assert.equal(revAuto.kind, 'arg');
+  assert.deepEqual(revAuto.candidates.map(c => c.label), ['on', 'off', 'issues', 'all']);
+
+  const bgWatch = completeSlashCommand('/bg watch bg-', {
+    getDynamicArgs: (cmd, sub) => (cmd === '/bg' && sub === 'watch' ? ['bg-12', 'bg-47'] : []),
+  });
+  assert.equal(bgWatch.kind, 'arg');
+  assert.deepEqual(bgWatch.candidates.map(c => c.value), ['/bg watch bg-12', '/bg watch bg-47']);
+
+  // Non-slash lines return null
+  assert.equal(completeSlashCommand('hello world'), null);
+
+  // Suggestions bar formats compactly within width
+  const bar = stripVTControlCharacters(formatSlashSuggestionsLine(revMatch.candidates, 1, { width: 80, style: plain }));
+  assert.match(bar, /\/review · \/resume/);
+  assert.match(bar, /\(Tab\)/);
 });

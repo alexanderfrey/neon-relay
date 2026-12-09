@@ -9,6 +9,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { stripVTControlCharacters } from 'node:util';
 import { display, formatUsageStats } from './agent.mjs';
 import { contextBar } from './context.mjs';
+import { planBar } from './plan.mjs';
 
 export function isSshSession(env = process.env) {
   return Boolean(env?.SSH_CONNECTION || env?.SSH_TTY || env?.SSH_CLIENT);
@@ -135,7 +136,7 @@ export function terminal(output) {
 
 export const ui = terminal(process.stderr);
 
-export function statusLine(context, { phase = '', model = '', effort = '', usage = null, reviewer = '', telegram = '', workspace = '', contextLimit = undefined, width = 80 } = {}) {
+export function statusLine(context, { phase = '', model = '', effort = '', usage = null, reviewer = '', telegram = '', plan = null, workspace = '', contextLimit = undefined, width = 80 } = {}) {
   if (width <= 0) return '';
   const info = [model, effort ? 'effort: ' + effort : ''].filter(Boolean);
   const usageFull = formatUsageStats(usage);
@@ -143,6 +144,10 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
   const full = contextBar(context, width, contextLimit);
   const compact = contextBar(context, 40, contextLimit);
   const minimal = contextBar(context, 0, contextLimit);
+  const planActive = Boolean(plan && plan.running);
+  const planFull = planActive ? planBar(plan, width) : '';
+  const planCompact = planActive ? planBar(plan, 40) : '';
+  const planMini = planActive ? planBar(plan, 0) : '';
   const rev = String(reviewer || '').trim();
   const tg = String(telegram || '').trim();
   const badges = [tg, rev].filter(Boolean);
@@ -162,20 +167,28 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
 
     if (usageFull) {
       const labeled = 'ctx ' + minimal;
-      if (info.length || phase || badges.length) {
+      if (info.length || phase || badges.length || planActive) {
         list.push(!wsPrefix || wsPrefix === wsVariants[0]
-          ? join([...lead, ...info, full, usageFull, phase, ...badges], '  ·  ')
+          ? join([...lead, ...info, planFull, full, usageFull, phase, ...badges], '  ·  ')
           : null);
-        list.push(join([...lead, ...info, full, usageFull, phase, ...badges], ' · '));
-        list.push(join([...lead, ...info, compact, usageFull, phase, ...badges], ' · '));
-        list.push(join([...lead, ...info, labeled, usageFull, phase, ...badges], ' · '));
+        list.push(join([...lead, ...info, planFull, full, usageFull, phase, ...badges], ' · '));
+        list.push(join([...lead, ...info, planCompact, compact, usageFull, phase, ...badges], ' · '));
+        list.push(join([...lead, ...info, planCompact, labeled, usageFull, phase, ...badges], ' · '));
         if (usageCompact && usageCompact !== usageFull) {
-          list.push(join([...lead, ...info, compact, usageCompact, phase, ...badges], ' · '));
-          list.push(join([...lead, ...info, labeled, usageCompact, phase, ...badges], ' · '));
+          list.push(join([...lead, ...info, planCompact, compact, usageCompact, phase, ...badges], ' · '));
+          list.push(join([...lead, ...info, planCompact, labeled, usageCompact, phase, ...badges], ' · '));
         }
-        list.push(join([...lead, model, labeled, usageFull, phase, ...badges], ' · '));
+        list.push(join([...lead, model, planCompact, labeled, usageFull, phase, ...badges], ' · '));
         if (usageCompact && usageCompact !== usageFull) {
-          list.push(join([...lead, model, labeled, usageCompact, phase, ...badges], ' · '));
+          list.push(join([...lead, model, planCompact, labeled, usageCompact, phase, ...badges], ' · '));
+        }
+        if (planActive) {
+          list.push(join([...lead, model, planCompact, minimal, usageCompact || usageFull, ...badges], ' · '));
+          list.push(join([...lead, model, planCompact, phase, ...badges], ' · '));
+          list.push(join([...lead, planCompact, minimal, phase, ...badges], ' · '));
+          list.push(join([...lead, planMini, minimal, phase, ...badges], ' · '));
+          list.push(join([...lead, planCompact, ...badges], ' · '));
+          list.push(join([...lead, planMini, ...badges], ' · '));
         }
         if (badges.length) {
           list.push(join([...lead, model, labeled, usageCompact || usageFull, ...badges], ' · '));
@@ -187,24 +200,35 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
         list.push(join([...lead, labeled, usageFull, phase], ' · '));
         list.push(join([...lead, minimal, usageFull, phase], ' · '));
       }
-      if (info.length && (phase || badges.length)) {
+      if (info.length && (phase || badges.length || planActive)) {
+        list.push(join([...lead, ...info, planMini, labeled, usageCompact || usageFull], ' · '));
         list.push(join([...lead, ...info, labeled, usageCompact || usageFull], ' · '));
         list.push(join([...lead, ...info, minimal, usageCompact || usageFull], ' · '));
       }
+      list.push(join([...lead, planCompact, compact, usageFull], ' · '));
       list.push(join([...lead, compact, usageFull], ' · '));
       list.push(join([...lead, labeled, usageCompact || usageFull], ' · '));
       list.push(join([...lead, minimal, usageCompact || usageFull], ' · '));
     }
 
-    if (info.length || phase || badges.length) {
+    if (info.length || phase || badges.length || planActive) {
       list.push(!wsPrefix || wsPrefix === wsVariants[0]
-        ? join([...lead, ...info, full, phase, ...badges], '  ·  ')
+        ? join([...lead, ...info, planFull, full, phase, ...badges], '  ·  ')
         : null);
-      list.push(join([...lead, ...info, full, phase, ...badges], ' · '));
-      list.push(join([...lead, ...info, compact, phase, ...badges], ' · '));
-      list.push(join([...lead, ...info, minimal, phase, ...badges], ' · '));
+      list.push(join([...lead, ...info, planFull, full, phase, ...badges], ' · '));
+      list.push(join([...lead, ...info, planCompact, compact, phase, ...badges], ' · '));
+      list.push(join([...lead, ...info, planCompact, minimal, phase, ...badges], ' · '));
       if (wsPrefix && model && effort) {
-        list.push(join([...lead, model, minimal, phase, ...badges], ' · '));
+        list.push(join([...lead, model, planCompact, minimal, phase, ...badges], ' · '));
+      }
+      if (planActive) {
+        list.push(join([...lead, model, planCompact, minimal, phase, ...badges], ' · '));
+        list.push(join([...lead, model, planCompact, ...badges], ' · '));
+        list.push(join([...lead, planCompact, minimal, phase, ...badges], ' · '));
+        list.push(join([...lead, planCompact, phase, ...badges], ' · '));
+        list.push(join([...lead, planMini, minimal, phase, ...badges], ' · '));
+        list.push(join([...lead, planCompact, ...badges], ' · '));
+        list.push(join([...lead, planMini, ...badges], ' · '));
       }
       if (badges.length) {
         list.push(join([...lead, model, minimal, phase, ...badges], ' · '));
@@ -213,14 +237,15 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
         list.push(join([...lead, minimal, ...badges], ' · '));
       }
     }
-    if (info.length && (phase || badges.length)) {
+    if (info.length && (phase || badges.length || planActive)) {
+      list.push(join([...lead, ...info, planMini, compact], ' · '));
       list.push(join([...lead, ...info, compact], ' · '));
       list.push(join([...lead, ...info, minimal], ' · '));
     }
     if (model && effort) {
       list.push(join([...lead, model, minimal], ' · '));
     }
-    list.push(join([...lead, full], ' · '), join([...lead, compact], ' · '), join([...lead, minimal], ' · '));
+    list.push(join([...lead, planFull, full], ' · '), join([...lead, full], ' · '), join([...lead, compact], ' · '), join([...lead, minimal], ' · '));
     return list;
   }
 
@@ -465,6 +490,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   let reviewerActive = Boolean(options.reviewerActive);
   let telegram = options.telegram || '';
   let telegramActive = Boolean(options.telegramActive);
+  let planProgress = options.plan || null;
   let workspace = options.workspace || '';
   let contextLimit = options.contextLimit;
   let backgroundJobs = Array.isArray(options.backgroundJobs) ? options.backgroundJobs : [];
@@ -583,6 +609,17 @@ export function createStatusBar(output, initialContext, options = {}) {
       + (empty ? style.muted(empty) : '');
   }
 
+  function stylePlanBarSegment(seg) {
+    const match = seg.match(/^(Plan\s+)(?:(━*)(─*)(\s+))?(\d+%)$/);
+    if (!match) return style.muted(seg);
+    const [, label, filled = '', empty = '', gap = '', pct] = match;
+    return style.accent(label.trimEnd()) + label.slice(label.trimEnd().length)
+      + (filled ? style.mint(filled) : '')
+      + (empty ? style.muted(empty) : '')
+      + gap
+      + style.mint(pct);
+  }
+
   function styleBarSegment(seg, index) {
     if (!seg) return '';
     if (telegram && seg === telegram) {
@@ -593,6 +630,9 @@ export function createStatusBar(output, initialContext, options = {}) {
     }
     if (model && seg === model) {
       return style.sky(seg);
+    }
+    if (/^Plan\s+(?:[━─]{10}\s+)?\d+%$/.test(seg)) {
+      return stylePlanBarSegment(seg);
     }
     if (/^(?:Context  |ctx )?[━─]{10}$/.test(seg)) {
       return styleContextBarSegment(seg);
@@ -710,10 +750,11 @@ export function createStatusBar(output, initialContext, options = {}) {
       updateScrollRegion(nextReserved);
     }
     const width = Math.max(0, output.columns - 1);
-    const line = statusLine(context, { phase, model, effort, usage, reviewer, telegram, workspace, contextLimit, width });
+    const line = statusLine(context, { phase, model, effort, usage, reviewer, telegram, plan: planProgress, workspace, contextLimit, width });
 
     if (reservedRows <= 1) {
-      const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${telegramActive ? '1' : '0'}:${telegram}:${line}`;
+      const planKey = planProgress?.running ? `${planProgress.done}/${planProgress.total}/${planProgress.percent}` : '';
+      const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${telegramActive ? '1' : '0'}:${telegram}:${planKey}:${line}`;
       if (force || cacheKey !== rendered) {
         rendered = cacheKey;
         return `\x1b7\x1b[${rows};1H\x1b[2K` + styleBarLine(line) + '\x1b8';
@@ -901,6 +942,7 @@ export function createStatusBar(output, initialContext, options = {}) {
       if (nextMeta.reviewerActive !== undefined) reviewerActive = Boolean(nextMeta.reviewerActive);
       if (nextMeta.telegram !== undefined) telegram = nextMeta.telegram;
       if (nextMeta.telegramActive !== undefined) telegramActive = Boolean(nextMeta.telegramActive);
+      if (nextMeta.plan !== undefined) planProgress = nextMeta.plan || null;
       if (nextMeta.workspace !== undefined) workspace = nextMeta.workspace || '';
       if (nextMeta.contextLimit !== undefined) contextLimit = nextMeta.contextLimit;
       if (nextMeta.backgroundJobs !== undefined) {
@@ -1171,11 +1213,177 @@ export function createExtendedKeyNormalizer({ onData, timeoutMs = 50 } = {}) {
   return { write, flush: flushPending, reset };
 }
 
+export const cliCommandSpecs = [
+  { cmd: '/status', hasArgs: false, description: 'session, queue, usage, plan & audit status' },
+  { cmd: '/stats', hasArgs: true, subcommands: ['today', '7d', '30d', '12w', 'all'], subArgs: { today: ['tokens', 'cost', 'turns', 'tools', 'samples'], '7d': ['tokens', 'cost', 'turns', 'tools', 'samples'], '30d': ['tokens', 'cost', 'turns', 'tools', 'samples'], '12w': ['tokens', 'cost', 'turns', 'tools', 'samples'], all: ['tokens', 'cost', 'turns', 'tools', 'samples'] }, description: 'usage stats in a GitHub chart' },
+  { cmd: '/version', hasArgs: false, description: 'Neon version and runtime info' },
+  { cmd: '/effort', hasArgs: true, subcommands: ['default', 'minimal', 'low', 'medium', 'high'], description: 'show or set thinking effort' },
+  { cmd: '/auto', hasArgs: true, subcommands: ['on', 'off'], description: 'toggle shell auto-approval' },
+  { cmd: '/steer', hasArgs: true, description: 'inject live guidance into the running turn' },
+  { cmd: '/undo', hasArgs: false, description: 'revert file changes from the last turn' },
+  { cmd: '/bg', hasArgs: true, subcommands: ['list', 'watch', 'pin', 'unpin', 'logs', 'stop', 'clear'], argSubcommands: new Set(['watch', 'pin', 'logs', 'stop']), description: 'manage background processes' },
+  { cmd: '/update', hasArgs: true, subcommands: ['check', 'apply'], description: 'check or install upstream release' },
+  { cmd: '/queue', hasArgs: true, subcommands: ['clear'], description: 'show, clear, or add queued follow-ups' },
+  { cmd: '/expand', hasArgs: true, subcommands: ['list'], description: 'expand a collapsed shell command' },
+  { cmd: '/review', hasArgs: true, subcommands: ['apply', 'auto', 'rounds', 'codex', 'api', 'on', 'off', 'changes', 'always', 'manual', 'status', 'reset'], subArgs: { auto: ['on', 'off', 'issues', 'all'] }, argSubcommands: new Set(['auto', 'rounds']), description: 'Codex/API code reviewer' },
+  { cmd: '/plan', hasArgs: true, subcommands: ['status', 'run', 'pause', 'edit', 'clear', 'new'], argSubcommands: new Set(['edit', 'new']), description: 'draft or execute overnight action plan' },
+  { cmd: '/audit', hasArgs: true, subcommands: ['status', 'on', 'off', 'tag', 'note', 'export'], subArgs: { export: ['trajectories', 'shell'], tag: ['good', 'bad'] }, argSubcommands: new Set(['tag', 'note', 'export']), description: 'inspect, tag, or export audit log' },
+  { cmd: '/compact', hasArgs: true, description: 'summarize conversation history' },
+  { cmd: '/resume', hasArgs: true, subcommands: ['latest', 'list', 'all'], description: 'list or resume a previous session' },
+  { cmd: '/cancel', hasArgs: false, description: 'cancel active turn and clear queue' },
+  { cmd: '/voice', hasArgs: true, description: 'record a voice message' },
+  { cmd: '/clear', hasArgs: false, description: 'clear screen and reset conversation' },
+  { cmd: '/exit', hasArgs: false, description: 'end the session' },
+  { cmd: '/help', hasArgs: false, description: 'show commands' },
+];
+
+function longestCommonPrefix(items) {
+  if (!items.length) return '';
+  let prefix = items[0];
+  for (let i = 1; i < items.length; i++) {
+    const s = items[i];
+    let j = 0;
+    while (j < prefix.length && j < s.length && prefix[j].toLowerCase() === s[j].toLowerCase()) j++;
+    prefix = prefix.slice(0, j);
+    if (!prefix) break;
+  }
+  return prefix;
+}
+
+export function completeSlashCommand(line, { getDynamicArgs = null } = {}) {
+  const raw = String(line ?? '');
+  if (!raw.startsWith('/') || raw.includes('\n')) return null;
+
+  const hasTrailingSpace = /\s$/.test(raw);
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return null;
+
+  // 1. Completing the command name itself (e.g. "/", "/pl", "/re")
+  if (tokens.length === 1 && !hasTrailingSpace) {
+    const prefix = tokens[0].toLowerCase();
+    const matches = cliCommandSpecs.filter(s => s.cmd.startsWith(prefix));
+    if (!matches.length) return null;
+    const candidates = matches.map(s => ({
+      value: s.hasArgs ? `${s.cmd} ` : s.cmd,
+      label: s.cmd,
+      description: s.description,
+      subcommands: s.subcommands || [],
+    }));
+    const lcp = longestCommonPrefix(matches.map(s => s.cmd));
+    return {
+      kind: 'command',
+      typed: raw,
+      lcp: matches.length === 1 ? candidates[0].value : (lcp.length > raw.length ? lcp : null),
+      candidates,
+    };
+  }
+
+  const spec = cliCommandSpecs.find(s => s.cmd === tokens[0].toLowerCase());
+  if (!spec) return null;
+
+  // 2. Completing a 2nd token (subcommand)
+  if ((tokens.length === 1 && hasTrailingSpace) || (tokens.length === 2 && !hasTrailingSpace)) {
+    const subs = spec.subcommands || [];
+    if (!subs.length) return null;
+    const partial = (tokens.length === 2 ? tokens[1] : '').toLowerCase();
+    const matches = subs.filter(sub => sub.toLowerCase().startsWith(partial));
+    if (!matches.length) return null;
+    const candidates = matches.map(sub => ({
+      value: `${spec.cmd} ${sub}${spec.argSubcommands?.has(sub) ? ' ' : ''}`,
+      label: sub,
+      description: '',
+    }));
+    const fullPrefix = `${spec.cmd} ${longestCommonPrefix(matches)}`;
+    return {
+      kind: 'subcommand',
+      command: spec.cmd,
+      typed: raw,
+      lcp: matches.length === 1 ? candidates[0].value : (fullPrefix.length > raw.length ? fullPrefix : null),
+      candidates,
+    };
+  }
+
+  // 3. Completing a 3rd token (nested subcommand options or dynamic args like bg job IDs)
+  if ((tokens.length === 2 && hasTrailingSpace) || (tokens.length === 3 && !hasTrailingSpace)) {
+    const sub = tokens[1].toLowerCase();
+    const staticOpts = spec.subArgs?.[sub] || [];
+    const dynamicOpts = typeof getDynamicArgs === 'function' ? (getDynamicArgs(spec.cmd, sub) || []) : [];
+    const pool = [...new Set([...staticOpts, ...dynamicOpts].map(String).filter(Boolean))];
+    if (!pool.length) return null;
+    const partial = (tokens.length === 3 ? tokens[2] : '').toLowerCase();
+    const matches = pool.filter(opt => opt.toLowerCase().startsWith(partial));
+    if (!matches.length) return null;
+    const candidates = matches.map(opt => ({
+      value: `${spec.cmd} ${sub} ${opt}`,
+      label: opt,
+      description: '',
+    }));
+    const fullPrefix = `${spec.cmd} ${sub} ${longestCommonPrefix(matches)}`;
+    return {
+      kind: 'arg',
+      command: `${spec.cmd} ${sub}`,
+      typed: raw,
+      lcp: matches.length === 1 ? candidates[0].value : (fullPrefix.length > raw.length ? fullPrefix : null),
+      candidates,
+    };
+  }
+
+  return null;
+}
+
+export function formatSlashSuggestionsLine(candidates, activeIndex = -1, { width = 80, style = ui, prefixLabel = '' } = {}) {
+  if (!candidates?.length) return '';
+  const maxWidth = Math.max(24, Number(width) || 80);
+  const hint = candidates.length > 1 ? '  (Tab)' : '';
+  const lead = prefixLabel ? style.muted(`${prefixLabel}: `) : '';
+  const leadW = 2 + (prefixLabel ? prefixLabel.length + 2 : 0);
+  const budget = Math.max(12, maxWidth - leadW - hint.length);
+
+  // Rotate window around activeIndex so the highlighted item is always visible
+  const start = activeIndex >= 0 ? Math.max(0, Math.min(activeIndex, candidates.length - 1)) : 0;
+  let windowStart = 0;
+  if (activeIndex >= 0) {
+    let acc = 0;
+    for (let i = 0; i <= activeIndex; i++) {
+      acc += candidates[i].label.length + (i > 0 ? 3 : 0);
+    }
+    if (acc > budget) {
+      windowStart = Math.max(0, start - 1);
+    }
+  }
+
+  const parts = [];
+  let used = 0;
+  let hidden = 0;
+  for (let i = windowStart; i < candidates.length; i++) {
+    const label = candidates[i].label;
+    const sepW = parts.length ? 3 : 0;
+    if (parts.length && used + sepW + label.length > budget - 6) {
+      hidden = candidates.length - i;
+      break;
+    }
+    const styled = i === activeIndex
+      ? (style.accent ? style.accent(label) : label)
+      : (style.slate ? style.slate(label) : style.muted(label));
+    parts.push(styled);
+    used += sepW + label.length;
+  }
+  const suffix = hidden > 0 ? style.muted(` +${hidden}`) : '';
+  const activeDesc = activeIndex >= 0 && candidates[activeIndex]?.description && candidates.length <= 4
+    ? (() => {
+        const desc = ` — ${candidates[activeIndex].description}`;
+        return used + desc.length + hint.length <= budget ? style.muted(desc) : '';
+      })()
+    : '';
+  return `  ${lead}${parts.join(style.muted(' · '))}${suffix}${activeDesc}${style.muted(hint)}`;
+}
+
 export function createChatInput(input, output, {
   editorOutput = output,
   onEscape = null,
   onBgWatch = null,
   onTab = null,
+  onNonTabKey = null,
   history = [],
   historySize = 500,
   escapeCodeTimeout = 100,
@@ -1257,6 +1465,7 @@ export function createChatInput(input, output, {
       return;
     }
     if ((key?.name === 'escape' && !key.ctrl && !key.shift) || key?.sequence === '\x1b[27u') {
+      onNonTabKey?.(key);
       onEscape?.();
       return;
     }
@@ -1266,6 +1475,7 @@ export function createChatInput(input, output, {
     if (key?.name === 'tab' && !key.ctrl && !key.meta) {
       if (onTab && onTab({ shift: Boolean(key.shift) }) !== false) return;
     }
+    onNonTabKey?.(key);
     const isNewlineKey =
       ((key?.name === 'return' || key?.name === 'enter') && (key.shift || key.meta || key.ctrl)) ||
       (key?.name === 'enter' && key?.sequence === '\n');
@@ -1797,6 +2007,7 @@ export function helpText(output) {
     ['/queue [msg|clear]', 'Show, clear, or add queued follow-ups (while busy: Tab + Enter to queue)'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
     ['/review [cmd]', 'Run Codex/API reviewer, apply feedback, or change review mode'],
+    ['/plan [cmd]', 'Draft or execute a persistent overnight action plan (.neon/plan.md): /plan <goal>|status|run|pause|edit|clear'],
     ['/audit [cmd]', 'Inspect, pause/resume, tag, or export the session audit log'],
     ['/compact [focus]', 'Summarize conversation history to free context space'],
     ['/resume [target]', 'List or resume a previous session (latest, number, id, or file)'],

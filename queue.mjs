@@ -5,6 +5,7 @@ export function createTurnQueue({
   onStateChange,
   onQueued,
   onStart,
+  onComplete,
   onError,
   onCancel,
 }) {
@@ -30,7 +31,8 @@ export function createTurnQueue({
       try {
         onStart?.(item, item.wasQueued);
         onStateChange?.(snapshot());
-        await run(item, controller.signal);
+        const result = await run(item, controller.signal);
+        await onComplete?.(result, item);
       } catch (error) {
         if (isCancelled(error, controller.signal)) {
           onCancel?.(error, item);
