@@ -17,7 +17,14 @@ export function createTurnQueue({
   function snapshot() {
     return {
       busy: Boolean(active),
-      active: active ? { id: active.id, label: active.label } : null,
+      active: active
+        ? {
+            id: active.id,
+            label: active.label,
+            ...(active.inputSource ? { inputSource: active.inputSource } : {}),
+            ...(active.chatId !== undefined ? { chatId: active.chatId } : {}),
+          }
+        : null,
       pending: pending.map(item => ({ id: item.id, label: item.label })),
       pendingCount: pending.length,
     };

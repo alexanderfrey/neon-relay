@@ -992,6 +992,7 @@ test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats be
 
   const seenRequests = [];
   const stateChanges = [];
+  const queueSnapshots = [];
   const phases = [];
   const logs = [];
   let callNum = 0;
@@ -1024,6 +1025,7 @@ test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats be
   const sharedQueue = createTurnQueue({
     isCancelled,
     createCancelError: () => new CancelledError(),
+    onStateChange: snap => queueSnapshots.push(snap),
     async run(item, signal) {
       if (item.chatId !== undefined) {
         await relay.runTask(item, signal);
@@ -1069,7 +1071,9 @@ test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats be
   assert.equal(usage.thoughtTokens, 150);
   assert.ok(usage.costUsd > 0);
   assert.ok(stateChanges.length >= 2);
-  assert.ok(phases.some(p => p.phase === 'Telegram'));
+  assert.ok(queueSnapshots.some(s => s.active?.inputSource === 'telegram' && s.active?.chatId === 42));
+  assert.ok(phases.some(p => p.phase === 'Thinking'));
+  assert.ok(!phases.some(p => String(p.phase || '').includes('Telegram')));
   assert.ok(logs.some(line => line.includes('✓') && line.includes('#2') && line.includes('↑3k ↓900') && !line.includes('ctx ')));
 
   // /status in Telegram reports cumulative usage and estimated cost

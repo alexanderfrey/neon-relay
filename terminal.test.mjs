@@ -1805,6 +1805,40 @@ test('createLiveTerminal clears prompt text on every streamed stdout line when s
     '✓ Done (1 step)',
     'queue › my draft',
   ]);
+
+  // Submitting a queued message while a 4-row ActivityPanel is visible lifts the prompt & notice cleanly ABOVE the single panel
+  rl.line = '';
+  rl.cursor = 0;
+  live.setLiveBlock([
+    '  ╭─ ⠹ #22 · Thinking · round 3 ─╮',
+    '  │ ✓ edited 3 files             │',
+    '  │ ✓ shell (ok): npm test       │',
+    '  ╰──────────────────────────────╯',
+  ]);
+  const qPromise = rl.question('queue › ');
+  live.setPromptVisible(true);
+  input.write('test 123\r');
+  const submitted = await qPromise;
+  assert.equal(submitted, 'test 123');
+  live.onPromptSubmitted(submitted);
+  live.writeLog('  ◌ #23 queued (#1) · test 123');
+  live.setLiveBlock([
+    '  ╭─ ⠸ #22 · Receiving · r3 ─╮',
+    '  │ ✓ edited 3 files         │',
+    '  │ ✓ shell (ok): npm test   │',
+    '  ╰──────────────────────────╯',
+  ]);
+  rl.setPrompt('steer › ');
+  rl.prompt(true);
+  live.setPromptVisible(true);
+
+  const afterQueue = screen.slice(0, 23).map(l => l.trimEnd());
+  assert.equal(afterQueue.filter(l => l.includes('╭─')).length, 1, `Expected single ActivityPanel, got: ${JSON.stringify(afterQueue)}`);
+  assert.equal(afterQueue.filter(l => l.includes('╰─')).length, 1, `Expected single bottom border, got: ${JSON.stringify(afterQueue)}`);
+  const queuedIdx = afterQueue.findIndex(l => l.includes('◌ #23 queued (#1) · test 123'));
+  const panelTopIdx = afterQueue.findIndex(l => l.includes('╭─ ⠸ #22 · Receiving'));
+  const steerIdx = afterQueue.findIndex(l => l.includes('steer ›'));
+  assert.ok(queuedIdx >= 0 && panelTopIdx > queuedIdx && steerIdx > panelTopIdx, `Bad ordering: ${JSON.stringify(afterQueue)}`);
 });
 
 test('completeSlashCommand and formatSlashSuggestionsLine autocomplete commands, subcommands, and dynamic /bg job IDs', async () => {

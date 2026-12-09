@@ -1065,7 +1065,7 @@ export function createTelegramRelay({
         {
           onRoundStart({ round, context: pending }) {
             statusHeader = round > 1 ? `⏳ Task #${item.id} · Round ${round}…` : `⏳ Task #${item.id} · Thinking…`;
-            onPhase?.(round > 1 ? `Telegram · r${round}` : 'Telegram', pending, session.getUsage?.());
+            onPhase?.(round > 1 ? `Thinking · r${round}` : 'Thinking', pending, session.getUsage?.());
             flushStatus(false).catch(() => {});
           },
           onUsage(liveContext, _showedReply, liveUsage) {
@@ -1073,22 +1073,22 @@ export function createTelegramRelay({
           },
           onRetry(msg, meta = {}) {
             statusHeader = `⏳ Task #${item.id} · ${msg}`;
-            onPhase?.(meta?.offline ? 'Telegram · offline' : 'Telegram · retry', null, session.getUsage?.());
+            onPhase?.(meta?.offline ? 'Offline' : 'Retrying', null, session.getUsage?.());
             flushStatus(false).catch(() => {});
           },
           onReconnect({ elapsedMs = 0, round } = {}) {
             statusHeader = elapsedMs >= 2000
               ? `⏳ Task #${item.id} · Reconnected (${formatOfflineDuration(elapsedMs)}) · continuing…`
               : (round > 1 ? `⏳ Task #${item.id} · Round ${round}…` : `⏳ Task #${item.id} · Thinking…`);
-            onPhase?.(round > 1 ? `Telegram · r${round}` : 'Telegram', null, session.getUsage?.());
+            onPhase?.(round > 1 ? `Thinking · r${round}` : 'Thinking', null, session.getUsage?.());
             flushStatus(false).catch(() => {});
           },
           onToolEvent(event) {
             const isFileMutation = event.tool === 'edit_file' || event.tool === 'multi_edit' || event.tool === 'write_file' || event.tool === 'delete_file' || event.tool === 'move_file';
             if ((event.tool === 'shell' || isFileMutation) && event.phase === 'approval_requested') {
-              onPhase?.('Telegram · approval', null, session.getUsage?.());
+              onPhase?.('Approval', null, session.getUsage?.());
             } else if (event.tool === 'ask_user' && event.phase === 'question_requested') {
-              onPhase?.('Telegram · question', null, session.getUsage?.());
+              onPhase?.('Question', null, session.getUsage?.());
             }
             if (isFileMutation && event.phase === 'done' && event.path) {
               editedFiles.add(event.path);

@@ -1853,13 +1853,75 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
 
   function setPromptVisible(visible) {
     const next = Boolean(visible);
-    if (!next && promptVisible) {
-      liveRows = 0;
+    if (!next) {
+      if (promptVisible) liveRows = 0;
+      partialReply = '';
+      partialRows = 0;
     }
     promptVisible = next;
+    lastPromptTotalRows = promptVisible ? measurePromptTotalRows(stderr.columns || 80) : 0;
+  }
+
+  function onPromptSubmitted(submittedText = '') {
+    const wasVisible = promptVisible;
+    const cols = stderr.columns || 80;
+    const promptStr = (canRedraw && typeof rl.getPrompt === 'function') ? rl.getPrompt() : '';
+    const submitted = String(submittedText ?? '');
+    const submittedLines = submitted.replace(/\r\n/g, '\n').split('\n');
+    const submittedWithPrompt = submittedLines.map((seg, i) => (i === 0 ? promptStr + seg : seg));
+    const submittedRows = Math.max(1, countRows(submittedWithPrompt, cols));
+
+    // When an active live block or partial reply was above the prompt as the user hit Enter,
+    // lift the submitted prompt cleanly ABOVE the live region so the panel is never torn or duplicated.
+    if (canRedraw && wasVisible && !suspended && (liveRows > 0 || partialRows > 0)) {
+      const up = liveRows + partialRows + submittedRows;
+      let buf = '\x1b[?2026h';
+      if (up > 0) buf += `\x1b[${up}A\r`;
+      let writtenRows = 0;
+      if (submitted.trim()) {
+        buf += formatOverwriteLines(submittedWithPrompt);
+        writtenRows += submittedRows;
+      }
+      if (liveLines.length) {
+        buf += formatOverwriteLines(liveLines);
+        liveRows = countRows(liveLines, cols);
+        writtenRows += liveRows;
+      } else {
+        liveRows = 0;
+      }
+      if (partialReply && sharedTty) {
+        const pRows = countRows([partialReply], cols);
+        if (sameStream) {
+          buf += formatOverwriteLines([partialReply]);
+        } else {
+          if (buf) {
+            stderr.write(buf);
+            buf = '';
+          }
+          stdout.write(partialReply + '\x1b[K\n');
+        }
+        partialRows = pRows;
+        writtenRows += pRows;
+      } else {
+        partialReply = '';
+        partialRows = 0;
+      }
+      const extraRows = up - writtenRows;
+      if (extraRows > 0) {
+        buf += clearExtraRowsSeq(extraRows, 0);
+      }
+      buf += '\x1b[?2026l';
+      stderr.write(buf);
+      promptVisible = false;
+      lastPromptTotalRows = 0;
+      return;
+    }
+
+    promptVisible = false;
+    liveRows = 0;
     partialReply = '';
     partialRows = 0;
-    lastPromptTotalRows = promptVisible ? measurePromptTotalRows(stderr.columns || 80) : 0;
+    lastPromptTotalRows = 0;
   }
 
   function refreshPrompt() {
@@ -1944,6 +2006,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     clearLiveBlock,
     commitLiveBlock,
     setPromptVisible,
+    onPromptSubmitted,
     refreshPrompt,
     clearPrompt,
     clearScreen,

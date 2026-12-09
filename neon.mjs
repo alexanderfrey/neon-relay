@@ -742,11 +742,17 @@ async function main() {
     };
   }
 
-  function telegramStatusMeta(basePhase = currentPhase) {
+  function telegramStatusMeta() {
     if (!telegramEnabled) {
       return { telegram: '', telegramActive: false };
     }
-    const active = turnQueue?.snapshot?.().active?.inputSource === 'telegram' || String(basePhase || '').startsWith('Telegram');
+    const activeItem = turnQueue?.snapshot?.().active;
+    const active = Boolean(
+      activeItem && (
+        activeItem.chatId !== undefined ||
+        String(activeItem.inputSource || '').startsWith('telegram')
+      )
+    );
     return {
       telegram: '➤ tg',
       telegramActive: active,
@@ -1846,7 +1852,7 @@ async function main() {
     onStart(item, wasQueued) {
       const fromTg = item.chatId !== undefined;
       item._wasQueued = wasQueued;
-      refreshFooter(statusContext, fromTg ? 'Telegram' : 'Thinking');
+      refreshFooter(statusContext, 'Thinking');
       if (fromTg || wasQueued) {
         const line = taskNotice(wasQueued ? 'dequeued' : 'started', {
           id: item.id,
@@ -2163,7 +2169,7 @@ async function main() {
           rl.prompt(true);
         }
         rawLine = await questionPromise;
-        live.setPromptVisible(false);
+        live.onPromptSubmitted(rawLine);
       } catch (error) {
         const reason = promptController.signal.aborted ? promptController.signal.reason : null;
         promptController = null;
