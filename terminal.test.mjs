@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
+import { stripVTControlCharacters } from 'node:util';
 import { createActivityPanel, createStatusBar, formatReviewCard, formatShellCommand, statusLine, taskNotice, terminal } from './terminal.mjs';
 
 test('reserves the bottom row and repaints after readline erases or the terminal resizes', t => {
@@ -19,13 +20,15 @@ test('reserves the bottom row and repaints after readline erases or the terminal
   footer.editorOutput.write('\x1b[0J');
   assert.match(read(), /^\x1b\[0J\x1b7\x1b\[24;1H/);
   footer.update({ tokens: 200_000 }, 'Replying');
-  assert.match(read(), /━━━━━─────.*Replying/);
+  assert.match(stripVTControlCharacters(read()), /━━━━━─────.*Replying/);
 
   output.rows = 10;
   output.columns = 32;
   output.emit('resize');
   assert.equal(footer.editorOutput.columns, 32);
-  assert.match(read(), /\x1b\[1;9r[\s\S]*\x1b\[10;1H[\s\S]*━━━━━─────/);
+  const resized = read();
+  assert.match(resized, /\x1b\[1;9r[\s\S]*\x1b\[10;1H/);
+  assert.match(stripVTControlCharacters(resized), /━━━━━─────/);
 
   footer.close();
   assert.match(read(), /\x1b\[r\x1b\[10;1H\x1b\[2K/);
@@ -41,14 +44,28 @@ test('shows model and effort level in the status bar and updates effort dynamica
     if (term === undefined) delete process.env.TERM;
     else process.env.TERM = term;
   });
-  const output = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 80 });
+  const output = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 80, getColorDepth: () => 24 });
   const footer = createStatusBar(output, { tokens: 500 }, { model: 'gemini-4-neon', effort: 'default' });
   t.after(() => footer.close());
   const read = () => output.read()?.toString() || '';
-  assert.match(read(), /gemini-4-neon\s+·\s+effort: default\s+·\s+Context  ──────────\s+·\s+Ready/);
+  const initial = read();
+  assert.match(stripVTControlCharacters(initial), /gemini-4-neon\s+·\s+effort: default\s+·\s+Context  ──────────\s+·\s+Ready/);
+  // Model sky blue (#38BDF8), Ready green (#22C55E)
+  assert.match(initial, /\x1b\[38;2;56;189;248mgemini-4-neon/);
+  assert.match(initial, /\x1b\[38;2;34;197;94mReady/);
 
   footer.update({ tokens: 120_000 }, 'Ready · auto', { effort: 'high' });
-  assert.match(read(), /gemini-4-neon\s+·\s+effort: high\s+·\s+Context  ━━━───────\s+·\s+Ready · auto/);
+  const updated = read();
+  assert.match(stripVTControlCharacters(updated), /gemini-4-neon\s+·\s+effort: high\s+·\s+Context  ━━━───────\s+·\s+Ready · auto/);
+  // High effort amber (#F59E0B) and low context fill green (#22C55E)
+  assert.match(updated, /\x1b\[38;2;245;158;11mhigh/);
+  assert.match(updated, /\x1b\[38;2;34;197;94m━━━/);
+
+  // High context fill (>= 80%) turns red (#EF4444) and busy phase turns amber (#F59E0B)
+  footer.update({ tokens: 360_000 }, 'Thinking', { effort: 'high' });
+  const critical = read();
+  assert.match(critical, /\x1b\[38;2;239;68;68m━━━━━━━━━/);
+  assert.match(critical, /\x1b\[38;2;245;158;11mThinking/);
 });
 
 test('statusLine adapts gracefully across terminal widths', () => {
@@ -172,19 +189,27 @@ test('taskNotice formats started, queued, and dequeued background task messages'
   const plain = terminal(new PassThrough());
   assert.equal(
     taskNotice('started', { id: 1, label: 'fix the parser' }, plain),
-    '  ▸ Background task #1 started · fix the parser',
+    '  ▸ #1  fix the parser',
+  );
+  assert.equal(
+    taskNotice('started', { id: 42, label: 'what are we working on?', source: 'telegram' }, plain),
+    '  ➤ #42  what are we working on?',
   );
   assert.equal(
     taskNotice('queued', { id: 2, label: 'update README', position: 1 }, plain),
-    '  ◌ Background task #2 queued (#1) · update README',
+    '  ◌ #2 queued (#1) · update README',
+  );
+  assert.equal(
+    taskNotice('queued', { id: 45, label: 'follow up', position: 1, source: 'telegram' }, plain),
+    '  ◌ #45 queued (#1) ➤ · follow up',
   );
   assert.equal(
     taskNotice('dequeued', { id: 2, label: 'update README' }, plain),
-    '  ▸ Background task #2 started (from queue) · update README',
+    '  ▸ #2 (from queue)  update README',
   );
   assert.equal(
     taskNotice('started', { id: 3 }, plain),
-    '  ▸ Background task #3 started',
+    '  ▸ #3',
   );
 });
 
@@ -281,14 +306,16 @@ test('statusLine and createStatusBar show cumulative token usage and optional US
     if (term === undefined) delete process.env.TERM;
     else process.env.TERM = term;
   });
-  const output = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 100 });
+  const output = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 100, getColorDepth: () => 24 });
   const footer = createStatusBar(output, ctx, { model: 'gemini-4-neon', effort: 'default', usage: tokOnly });
   t.after(() => footer.close());
   const read = () => output.read()?.toString() || '';
-  assert.match(read(), /↑12.4k ↓3.1k/);
+  assert.match(stripVTControlCharacters(read()), /↑12\.4k ↓3\.1k/);
 
   footer.update(ctx, 'Ready · tg', { usage: snap });
-  assert.ok(read().includes('↑100k ↓10k · $0.240'));
+  const withCost = read();
+  assert.ok(stripVTControlCharacters(withCost).includes('↑100k ↓10k · $0.240'));
+  assert.match(withCost, /\x1b\[38;2;52;211;153m\$0\.240/);
 });
 
 test('renderMarkdown formats headings, inline styles, lists, quotes, syntax-colored code/diffs, and tables with Chalk', async () => {
@@ -974,6 +1001,31 @@ test('structured terminal replies indent and wrap prose/lists cleanly, and rende
   const noColor = renderMarkdown('Hello world\n1. Item one\n', { width: 60, color: false, indent: '  ', wrap: true });
   assert.doesNotMatch(noColor, /\x1b\[/);
   assert.ok(noColor.includes('  Hello world\n  1. Item one\n'));
+
+  // Wide terminal caps prose wrapping (~96 cols) while code blocks keep full width
+  const { formatReplyHeader } = await import('./terminal.mjs');
+  assert.equal(stripVTControlCharacters(formatReplyHeader(new PassThrough())), '◆ Neon');
+  const wideSample = [
+    'This is a long narrative paragraph designed to exceed one hundred and forty characters so that on an ultrawide two hundred column terminal it wraps at a comfortable reading measure.',
+    '',
+    '```js',
+    'const wide = "' + 'x'.repeat(130) + '";',
+    '```',
+  ].join('\n') + '\n';
+  const wideRendered = stripVTControlCharacters(renderMarkdown(wideSample, {
+    width: 200,
+    colorLevel: 3,
+    indent: '  ',
+    wrap: true,
+  }));
+  const wideLines = wideRendered.split('\n');
+  const proseLines = wideLines.filter(l => l.includes('narrative') || l.includes('ultrawide') || l.includes('comfortable'));
+  assert.ok(proseLines.length >= 2, 'Expected long prose to wrap on 200-col terminal');
+  for (const pl of proseLines) {
+    assert.ok(pl.length <= 98, `Expected prose line <= 98 cols, got ${pl.length}: ${pl}`);
+  }
+  const wideCodeLine = wideLines.find(l => l.includes('const wide ='));
+  assert.ok(wideCodeLine && wideCodeLine.length > 130, 'Expected code block to keep full width without prose cap');
 });
 
 test('createStatusBar displays live background process rows below a divider and createActivityPanel renders live plan checklists', async t => {
@@ -982,10 +1034,21 @@ test('createStatusBar displays live background process rows below a divider and 
   t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
 
   const { stripVTControlCharacters } = await import('node:util');
-  const { formatBackgroundJobLine, formatElapsedClock } = await import('./terminal.mjs');
+  const { formatBackgroundJobLine, formatElapsedClock, summarizeBackgroundCommand } = await import('./terminal.mjs');
   const plain = terminal(new PassThrough());
 
   assert.equal(formatElapsedClock(35981000), '09:59:41');
+  assert.equal(
+    summarizeBackgroundCommand(
+      'CUDA_VISIBLE_DEVICES=0 PYTHONPATH=/media/alexander/Tank3/hope-experiments/hnet/venv2/lib/python3.13/site-packages /media/alexander/Tank3/hope-experiments/hnet/venv2/bin/python3 -u /media/alexander/Tank3/hope-experiments/hnet/train_sleep.py --lr 1e-4',
+    ),
+    'python3 -u hnet/train_sleep.py --lr 1e-4 (gpu:0)',
+  );
+  assert.equal(
+    summarizeBackgroundCommand('export HNET=/home/alex/hnet && python train.py --seed 9'),
+    'python train.py --seed 9',
+  );
+
   const now = Date.now();
   const formatted = stripVTControlCharacters(formatBackgroundJobLine({
     id: 'bg-1',
@@ -993,11 +1056,11 @@ test('createStatusBar displays live background process rows below a divider and 
     startedAt: now - 35981000,
     status: 'running',
   }, { width: 70, style: plain, now }));
-  assert.ok(formatted.startsWith('  ● [09:59:41] export HNET='));
+  assert.ok(formatted.startsWith('  ● bg-1 [09:59:41] python train.py --seed 9'));
   assert.ok(formatted.endsWith('running'));
   assert.equal(formatted.length, 70);
 
-  // Status bar expands reservedRows dynamically when backgroundJobs are supplied and shrinks back when cleared
+  // Status bar expands reservedRows for running jobs, hides old finished jobs, and shows finished count in divider
   let written = '';
   const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 90 });
   tty.on('data', chunk => { written += chunk.toString('utf8'); });
@@ -1009,18 +1072,25 @@ test('createStatusBar displays live background process rows below a divider and 
     backgroundJobs: [
       { id: 'bg-1', pid: 101, command: 'python train_v7.py', startedAt: now - 125000, status: 'running' },
       { id: 'bg-2', pid: 102, command: 'python eval_v6.py', startedAt: now - 60000, status: 'running' },
+      { id: 'bg-0', pid: 99, command: 'python old_stopped.py', startedAt: now - 7200000, endedAt: now - 3600000, status: 'stopped' },
     ],
   });
-  // 1 divider + 2 jobs + 1 status bar = 4 reserved rows, scroll region 1..20
+  // Old stopped job is excluded from tray rows -> 1 labelled divider + 2 running jobs + 1 status bar = 4 reserved rows
   assert.equal(bar.reservedRows, 4);
   assert.ok(written.includes('\x1b[1;20r'));
   const cleanOut = stripVTControlCharacters(written);
-  assert.ok(cleanOut.includes('● [00:02:05] python train_v7.py'));
-  assert.ok(cleanOut.includes('● [00:01:00] python eval_v6.py'));
+  assert.ok(cleanOut.includes('background · 2 running · 1 finished'));
+  assert.ok(cleanOut.includes('● bg-1 [00:02:05] python train_v7.py'));
+  assert.ok(cleanOut.includes('● bg-2 [00:01:00] python eval_v6.py'));
+  assert.equal(cleanOut.includes('old_stopped.py'), false);
 
-  // Clearing background jobs restores 1 reserved row
+  // When only old finished jobs remain, tray collapses back to 1 status bar row
   written = '';
-  bar.update({ tokens: 1000, estimated: false }, 'Ready', { backgroundJobs: [] });
+  bar.update({ tokens: 1000, estimated: false }, 'Ready', {
+    backgroundJobs: [
+      { id: 'bg-0', pid: 99, command: 'python old_stopped.py', startedAt: now - 7200000, endedAt: now - 3600000, status: 'stopped' },
+    ],
+  });
   assert.equal(bar.reservedRows, 1);
   assert.ok(written.includes('\x1b[1;23r'));
   bar.close();
@@ -1596,4 +1666,129 @@ test('persistent prompt history saves/loads newest-first with secret filtering, 
   out = '';
   assert.equal(notifyTerminal(tty, 'Neon: bg-1 done', { enabled: false, env: { TERM_PROGRAM: 'ghostty' } }), false);
   assert.equal(out, '');
+});
+
+test('createLiveTerminal clears prompt text on every streamed stdout line when stdout !== stderr and preserves liveRows across refreshPrompt', async t => {
+  const { createInterface } = await import('node:readline/promises');
+  const { createLiveTerminal } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  // Minimal cell-accurate virtual TTY buffer shared by distinct stdout & stderr streams
+  const screen = [''];
+  let row = 0;
+  let col = 0;
+  let saved = { row: 0, col: 0 };
+  const ensureRow = r => { while (screen.length <= r) screen.push(''); };
+  const feed = chunk => {
+    const s = String(chunk);
+    for (let i = 0; i < s.length; ) {
+      if (s[i] === '\x1b') {
+        if (s[i + 1] === '7') { saved = { row, col }; i += 2; continue; }
+        if (s[i + 1] === '8') { row = saved.row; col = saved.col; ensureRow(row); i += 2; continue; }
+        const csi = s.slice(i).match(/^\x1b\[(\??)([0-9;]*)([A-Za-z])/);
+        if (csi) {
+          const [, priv, params, cmd] = csi;
+          const n = Number(params.split(';')[0]) || 0;
+          if (!priv) {
+            if (cmd === 'A') { row = Math.max(0, row - (n || 1)); }
+            else if (cmd === 'B') { row += (n || 1); ensureRow(row); }
+            else if (cmd === 'G') { col = Math.max(0, (n || 1) - 1); }
+            else if (cmd === 'H') {
+              const [rStr, cStr] = params.split(';');
+              row = Math.max(0, (Number(rStr) || 1) - 1);
+              col = Math.max(0, (Number(cStr) || 1) - 1);
+              ensureRow(row);
+            } else if (cmd === 'K') {
+              ensureRow(row);
+              if (n === 2) screen[row] = '';
+              else if (n === 0) screen[row] = screen[row].slice(0, col);
+            } else if (cmd === 'J') {
+              ensureRow(row);
+              if (n === 0) {
+                screen[row] = screen[row].slice(0, col);
+                for (let r = row + 1; r < screen.length; r++) screen[r] = '';
+              }
+            }
+          }
+          i += csi[0].length;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (s[i] === '\r') { col = 0; i++; continue; }
+      if (s[i] === '\n') { row++; col = 0; ensureRow(row); i++; continue; }
+      ensureRow(row);
+      const line = screen[row];
+      const padded = col > line.length ? line + ' '.repeat(col - line.length) : line;
+      screen[row] = padded.slice(0, col) + s[i] + padded.slice(col + 1);
+      col++;
+      i++;
+    }
+  };
+
+  const makeStream = () => Object.assign(new Writable({
+    decodeStrings: false,
+    write(c, _e, d) { feed(c); d(); },
+  }), { isTTY: true, rows: 24, columns: 80 });
+
+  const fakeStdout = makeStream();
+  const fakeStderr = makeStream();
+  const input = new PassThrough();
+  const footer = createStatusBar(fakeStderr, { tokens: 100 }, { model: 'gemini-4-neon', handleSigint: false });
+  const rl = createInterface({ input, output: footer.editorOutput, terminal: true });
+  const live = createLiveTerminal({ stdout: fakeStdout, stderr: fakeStderr, footer, rl });
+  t.after(() => {
+    live.close();
+    rl.close();
+    footer.close();
+  });
+
+  // Start with a visible prompt + user draft on screen
+  rl.setPrompt('steer › ');
+  rl.line = 'my draft';
+  rl.cursor = rl.line.length;
+  rl.prompt(true);
+  live.setPromptVisible(true);
+
+  // Stream lines including blank lines and short lines (< prompt length) via separate stdout
+  live.writeReply('Hello world\n');
+  live.writeReply('\n');
+  live.writeReply('Hi\n');
+  live.writeReply('\n');
+  live.writeReply('Done.\n');
+  live.endReply();
+
+  const visibleAboveFooter = screen.slice(0, 23).map(l => l.trimEnd());
+  const promptOccurrences = visibleAboveFooter.filter(l => l.includes('steer ›'));
+  assert.equal(promptOccurrences.length, 1, `Expected prompt once, got: ${JSON.stringify(visibleAboveFooter)}`);
+  assert.deepEqual(visibleAboveFooter.slice(0, 6), [
+    'Hello world',
+    '',
+    'Hi',
+    '',
+    'Done.',
+    'steer › my draft',
+  ]);
+
+  // Live block + refreshPrompt() (e.g. Tab toggle) must NOT orphan the live block above the prompt
+  live.setLiveBlock(['╭─ Thinking ─╮', '│ step 1     │', '╰────────────╯']);
+  rl.setPrompt('queue › ');
+  live.refreshPrompt();
+  live.commitLiveBlock(['✓ Done (1 step)']);
+
+  const afterCommit = screen.slice(0, 23).map(l => l.trimEnd());
+  assert.equal(afterCommit.some(l => l.includes('Thinking')), false, `Orphaned live block found: ${JSON.stringify(afterCommit)}`);
+  assert.equal(afterCommit.filter(l => l.includes('queue ›')).length, 1);
+  assert.deepEqual(afterCommit.slice(0, 7), [
+    'Hello world',
+    '',
+    'Hi',
+    '',
+    'Done.',
+    '✓ Done (1 step)',
+    'queue › my draft',
+  ]);
 });

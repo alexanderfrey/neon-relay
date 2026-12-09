@@ -1027,11 +1027,11 @@ test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats be
     typingIntervalMs: 0,
   });
 
-  // 1. Send a local terminal turn, then immediately a Telegram turn on the same shared queue
+  // 1. Send a local terminal turn, then explicitly queue a Telegram turn on the same shared queue
   sharedQueue.enqueue({ label: 'Hello from terminal', parts: [{ text: 'Hello from terminal' }], inputSource: 'interactive' });
   await relay.handleUpdate({
     update_id: 100,
-    message: { chat: { id: 42 }, from: { id: 42 }, text: 'Follow up from Telegram' },
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/queue Follow up from Telegram' },
   });
   await sharedQueue.waitForIdle();
 
@@ -1052,7 +1052,7 @@ test('hybrid mode shares session, FIFO queue, and cumulative token/cost stats be
   assert.ok(usage.costUsd > 0);
   assert.ok(stateChanges.length >= 2);
   assert.ok(phases.some(p => p.phase === 'Telegram'));
-  assert.ok(logs.some(line => line.includes('Task #2 completed') && line.includes('ctx 2,500/400k') && line.includes('↑3k ↓900')));
+  assert.ok(logs.some(line => line.includes('✓') && line.includes('#2') && line.includes('↑3k ↓900') && !line.includes('ctx ')));
 
   // /status in Telegram reports cumulative usage and estimated cost
   await relay.handleUpdate({
@@ -1443,11 +1443,18 @@ test('relay supports /steer to inject live mid-turn guidance into an active task
   await relay.handleUpdate({ update_id: 300, message: { chat: { id: 42 }, from: { id: 42 }, text: '/steer focus on tests' } });
   assert.match(api.sent.at(-1).text, /No active task to steer/i);
 
-  // Start task and steer while active
+  // Start task and steer via both /steer and plain text (default while busy)
   await relay.handleUpdate({ update_id: 301, message: { chat: { id: 42 }, from: { id: 42 }, text: 'Refactor module' } });
   await relay.handleUpdate({ update_id: 302, message: { chat: { id: 42 }, from: { id: 42 }, text: '/steer focus on tests' } });
   assert.deepEqual(steered, ['focus on tests']);
   assert.match(api.sent.at(-1).text, /Steering note queued/i);
+
+  // Plain text sent while a task is running defaults to steering instead of queuing
+  await relay.handleUpdate({ update_id: 303, message: { chat: { id: 42 }, from: { id: 42 }, text: 'also check lint' } });
+  assert.deepEqual(steered, ['focus on tests', 'also check lint']);
+  assert.match(api.sent.at(-1).text, /Steering active task.*also check lint/i);
+  assert.match(api.sent.at(-1).text, /\/queue/);
+  assert.equal(relay.turnQueue.snapshot().pendingCount, 0);
 
   gate.resolve();
   await relay.turnQueue.waitForIdle();

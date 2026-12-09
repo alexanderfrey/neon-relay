@@ -119,7 +119,7 @@ export const declarations = [
       properties: {
         path: { type: 'STRING', description: 'Relative path to the UTF-8 workspace file.' },
         startLine: { type: 'INTEGER', description: 'Optional 1-based inclusive starting line number.' },
-        endLine: { type: 'INTEGER', description: 'Optional 1-based inclusive ending line number.' },
+        endLine: { type: 'INTEGER', description: 'Optional 1-based inclusive ending line number (must be >= startLine; absolute line number, not a line count).' },
         lineNumbers: { type: 'BOOLEAN', description: 'Optional. Set true to prefix each line with its 1-based line number.' },
         outline: { type: 'BOOLEAN', description: 'Optional. Set true to return a structural symbol/heading outline with line numbers instead of file contents.' },
       },

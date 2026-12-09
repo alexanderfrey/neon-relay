@@ -114,16 +114,18 @@ export function extractFileOutline(text, filePath = '', { maxEntries = 200 } = {
 }
 
 export async function readWorkspaceFile(workspace, inputPath, { startLine, endLine, lineNumbers = false, outline = false, signal } = {}) {
-  const reqStart = parseOptionalLine(startLine, 'startLine');
-  const reqEnd = parseOptionalLine(endLine, 'endLine');
   if (typeof lineNumbers !== 'boolean') {
     throw Error('lineNumbers must be a boolean.');
   }
   if (typeof outline !== 'boolean') {
     throw Error('outline must be a boolean.');
   }
+  let reqStart = outline ? null : parseOptionalLine(startLine, 'startLine');
+  let reqEnd = outline ? null : parseOptionalLine(endLine, 'endLine');
+  let invertedRange = null;
   if (reqStart !== null && reqEnd !== null && reqEnd < reqStart) {
-    throw Error('endLine must be greater than or equal to startLine.');
+    invertedRange = { origStart: reqStart, origEnd: reqEnd };
+    [reqStart, reqEnd] = [reqEnd, reqStart];
   }
   const hasRange = reqStart !== null || reqEnd !== null;
   const { target, local } = await resolveWorkspacePath(workspace, inputPath);
@@ -232,6 +234,9 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
   if (sliceBytes > maxReadSliceBytes) {
     throw Error(`Selected line range (${from}-${to}) exceeds 128 KiB (${sliceBytes.toLocaleString('en-US')} bytes). Request a smaller line range.`);
   }
+  const sliceNote = invertedRange
+    ? `Normalized inverted range (startLine ${invertedRange.origStart} > endLine ${invertedRange.origEnd} → lines ${from}-${to}). Note: endLine is an absolute 1-based line number, not a line count.`
+    : null;
   return {
     path: local,
     bytes: sliceBytes,
@@ -241,6 +246,7 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
     totalLines,
     partial: from > 1 || to < totalLines,
     ...(lineNumbers ? { lineNumbers: true } : {}),
+    ...(sliceNote ? { note: sliceNote } : {}),
     text: slice,
     fileState,
   };

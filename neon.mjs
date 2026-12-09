@@ -31,7 +31,7 @@ import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, appendPromptHistory, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, taskNotice, terminal, ui, welcome } from './terminal.mjs';
+import { activity, appendPromptHistory, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatReviewCard, formatShellCommand, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 
 const rawArgv = process.argv.slice(2);
@@ -811,7 +811,10 @@ async function main() {
         ? (info.exitCode != null ? `exit ${info.exitCode}` : 'done')
         : (info.exitCode != null ? `failed (exit ${info.exitCode})` : 'failed');
       const icon = info.status === 'failed' ? ui.error('!') : ui.success('✓');
-      log(`  ${icon} ${ui.muted(`Background ${info.jobId} ${statusText} · [${elapsed}] · ${truncateLabel(display(info.command), 55)}`)}`);
+      const idStyled = info.status === 'failed' ? ui.error(info.jobId) : ui.sky(info.jobId);
+      const statusStyled = info.status === 'failed' ? ui.error(statusText) : ui.muted(statusText);
+      const summary = truncateLabel(display(summarizeBackgroundCommand(info.command)), 64);
+      log(`  ${icon} ${idStyled} ${statusStyled} ${ui.muted(`[${elapsed}] · ${summary}`)}`);
       pingUser(`Neon: ${info.jobId} ${statusText}`);
     },
     onStateChange() {
@@ -853,10 +856,10 @@ async function main() {
   let busyInputMode = 'steer';
   let lastBusyPromptState = false;
   function currentPromptLabel() {
-    if (!turnQueue?.snapshot?.().busy) return ui.accent('›') + ' ';
+    if (!turnQueue?.snapshot?.().busy) return ui.accent('▎ ›') + ' ';
     return busyInputMode === 'queue'
-      ? ui.attention('queue ›') + ' '
-      : ui.accent('steer ›') + ' ';
+      ? ui.attention('▎ queue ›') + ' '
+      : ui.accent('▎ steer ›') + ' ';
   }
   function syncBusyPrompt() {
     if (!rl || rlClosed) return;
@@ -1254,8 +1257,11 @@ async function main() {
             });
             latestStreamContext = liveContext;
             refreshFooter(liveContext, 'Replying');
-            if (useStructuredReply && collapsedInfo?.lines?.length) {
-              log('');
+            if (useStructuredReply) {
+              if (collapsedInfo?.lines?.length || !repliedInTurn) {
+                log('');
+                log(formatReplyHeader(process.stderr));
+              }
             }
             repliedInTurn = true;
             lastReplyEndedWithNewline = true;
@@ -1711,21 +1717,26 @@ async function main() {
       }
     },
     onQueued(item, position) {
-      if (item.chatId !== undefined) {
+      const fromTg = item.chatId !== undefined;
+      if (fromTg) {
         telegramRelay?.onTaskQueued(item, position);
       }
-      const prefix = item.chatId !== undefined ? '[tg] ' : '';
-      log(taskNotice('queued', { id: item.id, label: truncateLabel(prefix + display(item.label)), position }));
+      log(taskNotice('queued', {
+        id: item.id,
+        label: truncateLabel(display(item.label)),
+        position,
+        source: fromTg ? 'telegram' : 'local',
+      }));
     },
     onStart(item, wasQueued) {
       const fromTg = item.chatId !== undefined;
       item._wasQueued = wasQueued;
       refreshFooter(statusContext, fromTg ? 'Telegram' : 'Thinking');
       if (fromTg || wasQueued) {
-        const prefix = fromTg ? '[tg] ' : '';
         const line = taskNotice(wasQueued ? 'dequeued' : 'started', {
           id: item.id,
-          label: truncateLabel(prefix + display(item.label)),
+          label: truncateLabel(display(item.label)),
+          source: fromTg ? 'telegram' : 'local',
         });
         log(wasQueued ? '\n' + line : line);
       }
@@ -1746,7 +1757,10 @@ async function main() {
       });
       if (replied) {
         log('');
-        if (process.stderr.isTTY) log(formatTurnDivider(process.stderr));
+        if (process.stderr.isTTY) {
+          log(formatTurnDivider(process.stderr));
+          log('');
+        }
       }
     },
     onCancel(error, item) {
@@ -1756,7 +1770,10 @@ async function main() {
       }
       const reason = error?.message && error.message !== 'Cancelled.' ? display(error.message) : '';
       log('  ' + ui.muted(`Background task #${item.id} cancelled` + (reason ? ' · ' + reason : '.')));
-      if (process.stderr.isTTY) log('\n' + formatTurnDivider(process.stderr));
+      if (process.stderr.isTTY) {
+        log('\n' + formatTurnDivider(process.stderr));
+        log('');
+      }
     },
     onError(error, item) {
       if (item.chatId !== undefined) {
@@ -1765,7 +1782,10 @@ async function main() {
       }
       if (!rlClosed) {
         log(ui.error(`Error (task #${item.id})`) + '  ' + display(redact(error.message)));
-        if (process.stderr.isTTY) log('\n' + formatTurnDivider(process.stderr));
+        if (process.stderr.isTTY) {
+          log('\n' + formatTurnDivider(process.stderr));
+          log('');
+        }
       }
     },
   }) : null;

@@ -233,9 +233,18 @@ test('readWorkspaceFile supports full reads, 1-based line ranges, large-file sli
   assert.match(bigSlice.text, /row-1502-/);
   await assert.rejects(readWorkspaceFile(dir, 'big.log', { startLine: 1, endLine: 3000 }), /Selected line range.*128 KiB/);
 
+  // Inverted ranges normalize cleanly with a note instead of failing; outline ignores line bounds
+  const inverted = await readWorkspaceFile(dir, 'sample.txt', { startLine: 4, endLine: 2 });
+  assert.equal(inverted.startLine, 2);
+  assert.equal(inverted.endLine, 4);
+  assert.equal(inverted.text, 'line2\nline3\nline4\n');
+  assert.match(inverted.note, /Normalized inverted range.*not a line count/i);
+
+  const outlineWithBounds = await readWorkspaceFile(dir, 'sample.txt', { outline: true, startLine: 4, endLine: 2 });
+  assert.equal(outlineWithBounds.outline, true);
+
   // Validation & protected paths
   await assert.rejects(readWorkspaceFile(dir, 'sample.txt', { startLine: 0 }), /positive integer/i);
-  await assert.rejects(readWorkspaceFile(dir, 'sample.txt', { startLine: 4, endLine: 2 }), /greater than or equal/i);
   await assert.rejects(readWorkspaceFile(dir, 'sample.txt', { endLine: 1.5 }), /positive integer/i);
   await assert.rejects(readWorkspaceFile(dir, '.env', { startLine: 1, endLine: 1 }), /protected/i);
 });

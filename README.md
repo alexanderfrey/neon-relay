@@ -317,8 +317,8 @@ Slash commands execute immediately—even while a background task is running:
 | `/effort [level]` | ✓ | ✓ | Show or set thinking effort (`default`, `minimal`, `low`, `medium`, `high`) |
 | `/auto [on\|off]` | ✓ | ✓ | Show or toggle shell auto-approval |
 | `/feedback [on\|off]` | — | ✓ | Toggle opt-in 👍/👎 training feedback buttons on completed Telegram replies |
-| `/queue [msg\|clear]` | ✓ | ✓ | Inspect, clear, or add queued follow-up instructions (while busy in terminal: `Tab` + `Enter` queues instead of steering) |
-| `/steer <note>` | ✓ | ✓ | Inject live guidance into the currently running turn (default `Enter` while busy in terminal) |
+| `/queue [msg\|clear]` | ✓ | ✓ | Inspect, clear, or add queued follow-up instructions (while busy: `Tab` + `Enter` in terminal or `/queue <msg>` in Telegram queues instead of steering) |
+| `/steer <note>` | ✓ | ✓ | Inject live guidance into the currently running turn (also the default for plain text while busy in both terminal and Telegram) |
 | `/undo` | ✓ | ✓ | Revert file changes made during the last turn |
 | `/bg [list\|watch\|pin\|unpin\|logs\|stop\|clear]` | ✓ | ✓ | Watch live output (`/bg watch [id]` or `Ctrl+O`), pin an inline tail (`/bg pin [id] [lines]`), inspect logs, stop, or clear tracked background processes |
 | `/update [apply]` | ✓ | ✓ (check) | Check local version vs. latest upstream release (and optionally apply updates) |

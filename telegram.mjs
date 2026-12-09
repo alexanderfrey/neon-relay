@@ -6,7 +6,15 @@ import { defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime
 import { compressionThreshold } from './context.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { collectUsageStats, parseStatsArgs, renderTelegramUsageStats } from './stats.mjs';
+import { ui } from './terminal.mjs';
 import { checkForUpdate, detectInstallMode, formatUpdateSource, readLocalVersion } from './update.mjs';
+
+function formatCompactTok(n) {
+  const v = Number(n) || 0;
+  if (v >= 1_000_000) return (v / 1_000_000).toFixed(v >= 10_000_000 ? 1 : 2).replace(/\.0+$/, '') + 'M';
+  if (v >= 1_000) return (v / 1_000).toFixed(v >= 100_000 ? 0 : 1).replace(/\.0$/, '') + 'k';
+  return String(v);
+}
 
 const maxTelegramMessageLength = 4000;
 const maxTelegramHtmlLength = 4096;
@@ -667,7 +675,7 @@ export function createTelegramRelay({
       `<b>Effort:</b> <code>${escapeHtml(session.getEffort())}</code> · <b>Auto-approve:</b> ${escapeHtml(autoText)}`,
       audit?.enabled ? `<b>Audit:</b> active (<code>${escapeHtml(audit.sessionId.slice(0, 8))}</code>)` : '<b>Audit:</b> disabled',
       '',
-      'Send any text, voice note, screenshot/photo, or file to run a task.',
+      'Send any text, voice note, screenshot/photo, or file to run a task. While a task is running, plain text messages steer it live (use <code>/queue &lt;msg&gt;</code> to queue a follow-up instead).',
       '',
       '<b>Commands:</b>',
       '<code>/status</code> — session, queue, context, usage &amp; audit status',
@@ -907,21 +915,22 @@ export function createTelegramRelay({
   }
 
   function onTaskCancelled(error, item) {
-    log(`[telegram] Task #${item.id} cancelled.`);
+    log(`  ${ui.muted(`– #${item.id}  cancelled`)}`);
     const reason = error?.message && error.message !== 'Cancelled.' ? ` · ${display(redact(error.message))}` : '';
     api.sendMessage(item.chatId, `⛔ Task #${item.id} cancelled${reason}`).catch(() => {});
   }
 
   function onTaskError(error, item) {
     const msg = display(redact(error.message));
-    log(`[telegram] Task #${item.id} error: ${msg}`);
+    log(`  ${ui.error('!')} ${ui.muted(`#${item.id}  ${msg}`)}`);
     api.sendMessage(item.chatId, `❌ Error (task #${item.id}): ${msg}`).catch(() => {});
   }
 
   async function runTask(item, signal) {
     const { chatId } = item;
     if (!externalQueue) {
-      log(`[telegram] Task #${item.id} started (${item.inputSource}): ${truncateLabel(display(item.label), 80)}`);
+      const label = truncateLabel(display(item.label), 80);
+      log(`  ${ui.telegram('➤')} ${ui.muted(`#${item.id}`)}${label ? '  ' + ui.muted(label) : ''}`);
     }
 
     let statusMessageId = null;
@@ -1044,10 +1053,10 @@ export function createTelegramRelay({
             flushStatus(false).catch(() => {});
           },
           onCompressed(before, after) {
-            log(`[telegram] Context compressed · ${before.toLocaleString('en-US')} → ${after.toLocaleString('en-US')} tokens`);
+            log(`  ${ui.violet('↻')} ${ui.muted(`Context compressed · ${formatCompactTok(before)} → ${formatCompactTok(after)}`)}`);
           },
           onBackgroundCompactUpdate(next, notice) {
-            if (notice) log(`[telegram] ${notice}`);
+            if (notice) log(`  ${ui.violet('↻')} ${ui.muted(notice)}`);
             onPhase?.(null, next, session.getUsage?.());
           },
           requestShellApproval: opts => requestShellApproval(chatId, opts),
@@ -1084,19 +1093,14 @@ export function createTelegramRelay({
           : {}),
       };
       await api.sendMessage(chatId, replyText, replyExtra);
-      const ctxLimit = session.contextLimit || compressionThreshold;
-      const ctxTokens = result.context?.tokens ?? session.getContext().tokens;
-      const ctxPct = Math.floor((100 * ctxTokens) / ctxLimit);
-      const ctxInfo = `ctx ${ctxTokens.toLocaleString('en-US')}/${Math.round(ctxLimit / 1000)}k (${ctxPct}%)`;
       const usageInfo = formatUsageStats(result.usage ?? session.getUsage?.());
       const summaryMeta = [
         `${result.rounds} ${result.rounds === 1 ? 'round' : 'rounds'}`,
         ...(result.shellCommands ? [`${result.shellCommands} shell`] : []),
         `${secs}s`,
-        ctxInfo,
         ...(usageInfo ? [usageInfo] : []),
       ].join(' · ');
-      log(`[telegram] Task #${item.id} completed (${summaryMeta})`);
+      log(`  ${ui.success('✓')} ${ui.muted(`#${item.id}  ${summaryMeta}`)}`);
       if (result.turnSummary) reviewer?.recordTurn(result.turnSummary, { chatId, inputSource: item.inputSource });
     } catch (error) {
       if (typingTimer) clearInterval(typingTimer);
@@ -2129,6 +2133,15 @@ export function createTelegramRelay({
       return;
     }
     reviewer?.notifyUserActivity?.();
+    if (turnQueue.snapshot().busy && typeof session.steer === 'function') {
+      session.steer(text);
+      await api.sendMessage(
+        chatId,
+        `🧭 Steering active task: ${escapeHtml(truncateLabel(display(text), 120))}\n<i>Use /queue &lt;message&gt; to queue a follow-up instead.</i>`,
+        { format: 'html' },
+      );
+      return;
+    }
     turnQueue.enqueue({
       chatId,
       label: text,
