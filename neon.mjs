@@ -76,6 +76,7 @@ const { values, positionals } = parseArgs({
     telegram: { type: 'boolean' },
     'telegram-token': { type: 'string' },
     'telegram-user': { type: 'string', multiple: true },
+    'feedback-buttons': { type: 'boolean' },
     'no-feedback-buttons': { type: 'boolean' },
     reviewer: { type: 'string' },
     'reviewer-model': { type: 'string' },
@@ -426,9 +427,11 @@ async function main() {
     const envFeedback = getConfigValue(['TELEGRAM_FEEDBACK_BUTTONS'], process.env, localEnv);
     const initialFeedbackButtons = values['no-feedback-buttons']
       ? false
-      : !envFeedback
+      : values['feedback-buttons']
         ? true
-        : !/^(?:0|false|no|off)$/i.test(envFeedback);
+        : !envFeedback
+          ? false
+          : /^(?:1|true|yes|on)$/i.test(envFeedback);
     reviewer = createSessionReviewer({
       workspace,
       primaryModel: activeModel,
@@ -530,7 +533,7 @@ async function main() {
   let telegramApi = null;
   let telegramMe = null;
   let allowedUsers = new Set();
-  let initialFeedbackButtons = true;
+  let initialFeedbackButtons = false;
   let telegramBotTag = '';
   let telegramBanner = '';
 
@@ -545,9 +548,11 @@ async function main() {
     const envFeedback = getConfigValue(['TELEGRAM_FEEDBACK_BUTTONS'], process.env, localEnv);
     initialFeedbackButtons = values['no-feedback-buttons']
       ? false
-      : !envFeedback
+      : values['feedback-buttons']
         ? true
-        : !/^(?:0|false|no|off)$/i.test(envFeedback);
+        : !envFeedback
+          ? false
+          : /^(?:1|true|yes|on)$/i.test(envFeedback);
   }
   const redact = createRedactor(redactSecrets);
 
@@ -724,10 +729,20 @@ async function main() {
     };
   }
 
+  function telegramStatusMeta(basePhase = currentPhase) {
+    if (!telegramEnabled) {
+      return { telegram: '', telegramActive: false };
+    }
+    const active = turnQueue?.snapshot?.().active?.inputSource === 'telegram' || String(basePhase || '').startsWith('Telegram');
+    return {
+      telegram: '➤ tg',
+      telegramActive: active,
+    };
+  }
+
   function idlePhase() {
     const parts = ['Ready'];
     if (session?.getAutoApprove()) parts.push('auto');
-    if (telegramEnabled) parts.push('tg');
     if (session?.bgCompactor.running) parts.push('compressing');
     return parts.join(' · ');
   }
@@ -752,6 +767,7 @@ async function main() {
       backgroundJobs: session?.getBackgroundJobs?.() ?? [],
       pinnedBgOutput: buildPinnedBgMeta(),
       ...reviewerStatusMeta(),
+      ...telegramStatusMeta(basePhase),
     });
   }
 
@@ -810,6 +826,8 @@ async function main() {
           usage,
           backgroundJobs: session.getBackgroundJobs?.() ?? [],
           pinnedBgOutput: buildPinnedBgMeta(),
+          ...reviewerStatusMeta(),
+          ...telegramStatusMeta(currentPhase),
         });
       }
     },
@@ -824,6 +842,7 @@ async function main() {
         usage: statusUsage,
         workspace: display(workspace),
         ...reviewerStatusMeta(),
+        ...telegramStatusMeta(),
         contextLimit,
         handleSigint: false,
         onClose: () => rl?.close(),
@@ -2033,7 +2052,7 @@ async function main() {
         log('  ' + ui.accent('Session') + '  ' + ui.muted(`${activeModel}${provider !== 'gemini' ? ` (${provider})` : ''} · effort: ${session.getEffort()} · auto-approve: ${session.getAutoApprove() ? 'on' : 'off'}`));
         if (baseUrl) log('  ' + ui.muted(`Backend: ${display(baseUrl)}`));
         log('  ' + ui.muted(`Workspace: ${display(workspace)}`));
-        if (telegramEnabled) log('  ' + ui.muted(`Telegram: ${telegramBanner}`));
+        if (telegramEnabled) log('  ' + ui.telegram('➤ Telegram') + ui.muted(`: ${telegramBanner}`));
         const rs = reviewer.status();
         const autoTag = rs.autoApply ? `auto-apply ≤${rs.maxAutoRounds}` : 'manual apply';
         log('  ' + ui.muted(`Reviewer: ${rs.enabled ? `${rs.backend} (${rs.mode} · ${autoTag}${rs.model ? `, ${rs.model}` : ''})${rs.running ? ' · reviewing' : ''}` : 'off (use /review or /review on)'}`));
@@ -2341,7 +2360,8 @@ async function main() {
         }
         continue;
       }
-      if (line.toLowerCase() === '/clear') {
+      if (line.toLowerCase() === '/clear' || line.toLowerCase() === '/reset') {
+        const clearScreen = line.toLowerCase() === '/clear';
         turnQueue.cancelActive({ clearQueue: true });
         await turnQueue.waitForIdle();
         compressionNotice = null;
@@ -2349,21 +2369,9 @@ async function main() {
         session.resetContext();
         reviewer.reset();
         statusContext = session.getContext();
-        live.clearScreen();
+        if (clearScreen) live.clearScreen();
         refreshFooter(statusContext, idlePhase(), session.getUsage());
-        log(ui.success('✓') + ' Screen & conversation cleared.');
-        continue;
-      }
-      if (line === '/reset') {
-        turnQueue.cancelActive({ clearQueue: true });
-        await turnQueue.waitForIdle();
-        compressionNotice = null;
-        collapsedStore.length = 0;
-        session.resetContext();
-        reviewer.reset();
-        statusContext = session.getContext();
-        refreshFooter(statusContext, idlePhase(), session.getUsage());
-        log(ui.success('✓') + ' Conversation cleared.');
+        log(ui.success('✓') + (clearScreen ? ' Screen & conversation cleared.' : ' Conversation cleared.'));
         continue;
       }
       const resumeCmd = line.match(/^\/resume(?:\s+([\s\S]+))?$/i);
@@ -2539,11 +2547,6 @@ async function main() {
         }
         const summary = undone.files.map(f => `${f.action} ${display(f.path)}`).join(', ');
         log(ui.success('✓') + ` Reverted turn #${undone.turnId}: ${summary}`);
-        continue;
-      }
-      const watchCmd = line.match(/^\/watch(?:\s+(\S+))?$/i);
-      if (watchCmd) {
-        await openBgWatch(watchCmd[1] || null);
         continue;
       }
       const bgCmd = line.match(/^\/bg(?:\s+(\S+)(?:\s+(\S+)(?:\s+(\S+))?)?)?$/i);

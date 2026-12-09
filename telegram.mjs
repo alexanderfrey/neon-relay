@@ -33,7 +33,6 @@ export const telegramBotCommands = [
   { command: 'resume', description: 'List or resume a previous session' },
   { command: 'cancel', description: 'Cancel active task and clear queue' },
   { command: 'clear', description: 'Clear conversation history' },
-  { command: 'reset', description: 'Clear conversation history' },
   { command: 'help', description: 'Show commands and usage' },
 ];
 
@@ -636,28 +635,6 @@ function formatQuestionHtml(question, options = []) {
   return lines.join('\n');
 }
 
-function effortPickerMarkup(current) {
-  const btn = level => ({
-    text: level === current ? `✓ ${level}` : level,
-    callback_data: `set:effort:${level}`,
-  });
-  return {
-    inline_keyboard: [
-      effortLevels.slice(0, 3).map(btn),
-      effortLevels.slice(3).map(btn),
-    ],
-  };
-}
-
-function autoPickerMarkup(enabled) {
-  return {
-    inline_keyboard: [[
-      { text: enabled ? '✓ Auto-approve ON' : 'Auto-approve ON', callback_data: 'set:auto:on' },
-      { text: !enabled ? '✓ Confirm shell' : 'Confirm shell', callback_data: 'set:auto:off' },
-    ]],
-  };
-}
-
 export function createTelegramRelay({
   api,
   session,
@@ -670,7 +647,7 @@ export function createTelegramRelay({
   typingIntervalMs = 4500,
   maxVoiceBytes = defaultMaxVoiceBytes,
   maxAttachmentBytes = defaultMaxAttachmentBytes,
-  initialFeedbackButtons = true,
+  initialFeedbackButtons = false,
   externalQueue = null,
   onPhase = null,
   auditDirs = null,
@@ -699,13 +676,17 @@ export function createTelegramRelay({
       '<code>/effort</code> [level] — default | minimal | low | medium | high',
       '<code>/auto</code> [on|off] — toggle shell auto-approval',
       '<code>/feedback</code> [on|off] — toggle 👍/👎 training buttons on replies',
+      '<code>/steer</code> &lt;msg&gt; — inject live guidance into the active task',
+      '<code>/undo</code> — revert file changes from the last turn',
+      '<code>/bg</code> [list|logs|stop|clear] — manage background processes',
+      '<code>/update</code> — check local version vs. upstream release',
       '<code>/queue</code> [msg|clear] — show, clear, or add queued tasks',
       '<code>/review</code> [focus|apply|auto|rounds|on|off|changes|always|manual|status|reset] — Codex code reviewer',
       '<code>/audit</code> [status|on|off|tag|note|export] — manage audit log',
       '<code>/compact</code> [focus] — summarize history to free context space',
       '<code>/resume</code> [latest|all|id|number] — list or resume a previous session',
       '<code>/cancel</code> — cancel active task and clear queue',
-      '<code>/clear</code> / <code>/reset</code> — clear conversation history',
+      '<code>/clear</code> — cancel active work and clear conversation history',
       '<code>/help</code> — show this message',
     ].join('\n');
   }
@@ -735,23 +716,12 @@ export function createTelegramRelay({
     const footerNote = review.autoApplied
       ? `_↻ Sent to Neon (auto-review round ${review.autoRound}/${review.maxAutoRounds})_`
       : review.autoLimitReached
-        ? `_Auto-review limit reached (${review.maxAutoRounds}/${review.maxAutoRounds}). Tap below to continue._`
-        : '';
+        ? `_Auto-review limit reached (${review.maxAutoRounds}/${review.maxAutoRounds}). Send /review apply to continue._`
+        : (review.verdict === 'issues' || review.verdict === 'suggestions')
+          ? '_Send /review apply to hand this feedback to Neon._'
+          : '';
     const body = [header, review.body || '', footerNote].filter(Boolean).join('\n\n');
-    const showApplyButton = !review.autoApplied && (review.verdict === 'issues' || review.verdict === 'suggestions');
-    const extra = {
-      format: 'markdown',
-      ...(showApplyButton
-        ? {
-            reply_markup: {
-              inline_keyboard: [[
-                { text: '🔧 Apply review feedback', callback_data: `rev:apply:${review.reviewId}` },
-              ]],
-            },
-          }
-        : {}),
-    };
-    await api.sendMessage(chatId, body, extra);
+    await api.sendMessage(chatId, body, { format: 'markdown' });
   }
 
     async function requestShellApproval(chatId, { command, step, signal }) {
@@ -957,9 +927,6 @@ export function createTelegramRelay({
     let statusMessageId = null;
     let statusHeader = `⏳ Task #${item.id} started…`;
     let statusActive = true;
-    const cancelMarkup = {
-      inline_keyboard: [[{ text: '⛔ Cancel', callback_data: `cancel:${item.id}` }]],
-    };
     const stepLines = [];
     let lastEditAt = 0;
     let pendingEditTimer = null;
@@ -986,16 +953,13 @@ export function createTelegramRelay({
         return;
       }
       lastEditAt = now;
-      const extra = {
+      await api.editMessageText(chatId, statusMessageId, formatStatusHtml(), {
         parse_mode: 'HTML',
-        ...(statusActive ? { reply_markup: cancelMarkup } : {}),
-      };
-      await api.editMessageText(chatId, statusMessageId, formatStatusHtml(), extra).catch(() => {});
+      }).catch(() => {});
     }
 
     const initialSent = await api.sendMessage(chatId, formatStatusHtml(), {
       format: 'html',
-      reply_markup: cancelMarkup,
     }).catch(() => []);
     statusMessageId = initialSent.at(-1)?.message_id ?? null;
 
@@ -1334,15 +1298,8 @@ export function createTelegramRelay({
             return true;
           }
           lastListedSessions = list;
-          const reqId = randomUUID().slice(0, 8);
-          pendingResumes.set(reqId, { sessions: list, allWorkspaces });
-          while (pendingResumes.size > 16) {
-            const oldestKey = pendingResumes.keys().next().value;
-            pendingResumes.delete(oldestKey);
-          }
           const title = allWorkspaces ? 'Recent sessions (all workspaces)' : 'Recent sessions (this workspace)';
           const lines = [`<b>${escapeHtml(title)}</b>`, ''];
-          const rows = [];
           for (const [i, item] of list.entries()) {
             const when = formatRelativeTime(item.updatedAt || item.startedAt);
             const turnLabel = `${item.turns} ${item.turns === 1 ? 'turn' : 'turns'}${item.hadSummary ? ' + summary' : ''}`;
@@ -1354,14 +1311,9 @@ export function createTelegramRelay({
             ].join(' · ');
             const preview = item.lastPrompt || item.firstPrompt;
             lines.push(`<b>${i + 1}.</b> ${meta}${preview ? `\n   <i>${escapeHtml(truncateLabel(display(preview), 90))}</i>` : ''}`);
-            const btnLabel = `${i + 1} · ${when} · ${item.turns}t${preview ? ' · ' + truncateLabel(display(preview), 28) : ''}`;
-            rows.push([{ text: truncateLabel(btnLabel, 60), callback_data: `res:${reqId}:${i}` }]);
           }
-          rows.push([{ text: '❌ Cancel', callback_data: `res:${reqId}:cancel` }]);
-          await api.sendMessage(chatId, lines.join('\n'), {
-            format: 'html',
-            reply_markup: { inline_keyboard: rows },
-          });
+          lines.push('', '<i>Send /resume &lt;number&gt;, /resume &lt;id&gt;, or /resume latest.</i>');
+          await api.sendMessage(chatId, lines.join('\n'), { format: 'html' });
         } catch (error) {
           await api.sendMessage(chatId, `❌ Failed to list sessions: ${display(redact(error.message))}`);
         }
@@ -1574,9 +1526,7 @@ export function createTelegramRelay({
       const arg = effortCmd[1]?.toLowerCase();
       if (!arg) {
         const current = session.getEffort();
-        await api.sendMessage(chatId, `Effort level: ${current}`, {
-          reply_markup: effortPickerMarkup(current),
-        });
+        await api.sendMessage(chatId, `Effort level: ${current}. Use /effort [${effortLevels.join('|')}].`);
         return true;
       }
       if (!effortLevels.includes(arg)) {
@@ -1595,8 +1545,9 @@ export function createTelegramRelay({
         const enabled = session.getAutoApprove();
         await api.sendMessage(
           chatId,
-          enabled ? 'Shell auto-approve: ON (runs automatically)' : 'Shell auto-approve: OFF (asks via buttons)',
-          { reply_markup: autoPickerMarkup(enabled) },
+          enabled
+            ? 'Shell auto-approve: ON (runs automatically). Use /auto off to confirm.'
+            : 'Shell auto-approve: OFF (asks via buttons). Use /auto on to auto-approve.',
         );
         return true;
       }
@@ -1873,9 +1824,7 @@ export function createTelegramRelay({
       const chatId = query.message?.chat?.id;
       const messageId = query.message?.message_id;
       if (chatId && messageId) {
-        await api.editMessageText(chatId, messageId, `Effort level: ${level}`, {
-          reply_markup: effortPickerMarkup(level),
-        }).catch(() => {});
+        await api.editMessageText(chatId, messageId, `Effort level: ${level}`).catch(() => {});
       }
       return;
     }
@@ -1891,7 +1840,6 @@ export function createTelegramRelay({
           chatId,
           messageId,
           next ? 'Shell auto-approve: ON (runs automatically)' : 'Shell auto-approve: OFF (asks via buttons)',
-          { reply_markup: autoPickerMarkup(next) },
         ).catch(() => {});
       }
       return;

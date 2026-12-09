@@ -33,7 +33,10 @@ test('counts one active context and compresses at exactly 400,000', async () => 
   } });
   assert.deepEqual(compressed.contents.slice(2), recent);
   assert.equal(compressed.tokens, 540);
-  assert.match(contextBar(compressed), /540 \/ 400k/);
+  assert.equal(contextBar(compressed), 'Context  ──────────');
+  assert.equal(contextBar({ tokens: 200_000 }), 'Context  ━━━━━─────');
+  assert.equal(contextBar({ tokens: 200_000 }, 40), 'ctx ━━━━━─────');
+  assert.equal(contextBar({ tokens: 200_000 }, 0), '━━━━━─────');
   assert.equal(compressed.estimated, false);
 });
 
@@ -53,7 +56,8 @@ test('checks new tool results before the follow-up and preserves the active call
 
 test('keeps an oversized pending prompt and uses the measured size for estimates', async () => {
   const state = appendMessage(emptyContext(), user('a'.repeat(410000)));
-  assert.match(contextBar(state), /~/);
+  assert.equal(state.estimated, true);
+  assert.equal(contextBar(state), 'Context  ━━────────');
   for (const measured of [110000, 410000]) {
     const checked = await compact(state, { count: async () => measured, summarize: assert.fail });
     assert.equal(checked.contents, state.contents);

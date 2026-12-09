@@ -24,7 +24,7 @@ Neon Relay is a fast, lightweight Node.js 22+ coding agent with **no build step*
 | :-: | --- | --- |
 | 📱 | **Dual-Control Terminal + Telegram** | Run `--telegram` in a terminal to type locally at `you ›` **and** control the exact same conversation & FIFO queue from your phone. Runs headless automatically under `systemd` / non-TTY. |
 | 🔌 | **Any Model Backend** | Works out of the box with **Gemini** (`gemini-4-neon`), **OpenRouter** (hundreds of models with automatic live USD cost), **vLLM** (auto-discovers model & `max_model_len`, no key needed), or any OpenAI-compatible API. |
-| 💬 | **Native Mobile Controls** | Send text, iPhone voice notes, screenshots, PDFs, or log files. Answer Neon’s `ask_user` questions and `--confirm` shell approvals with tappable inline buttons, cancel live tasks with one tap, and read formatted code blocks + collapsible task logs. |
+| 💬 | **Native Mobile Controls** | Send text, iPhone voice notes, screenshots, PDFs, or log files. Answer Neon’s `ask_user` questions and `--confirm` approvals with tappable inline buttons, cancel live tasks with `/cancel`, and read formatted code blocks + collapsible task logs. |
 | 🎨 | **Truecolor Terminal UX** | Chalk-powered streaming Markdown with syntax-highlighted code blocks & diffs, aligned tables, non-blocking live prompt, collapsible shell commands (`/expand`), and a pinned status bar showing **context size + token usage + USD cost**. |
 | 🧾 | **Audit Log & Dataset Export** | Every session is automatically logged to `~/.neon/audit/` (`neon.audit.v1`) with reasoning traces, tool calls, shell outputs, exit codes, Git/OS snapshots, and 👍/👎 labels—exportable offline to `trajectories` or `shell` JSONL datasets. |
 | ⚡ | **Built for Real Coding Work** | Unlimited tool rounds, workspace-sandboxed editing tools (`edit_file`, `multi_edit`, `write_file`, `delete_file`, `move_file`), parallel read & distinct-path write batching, ripgrep-accelerated `find_files`/`search_files`, auto-loaded `NEON.md`/`AGENTS.md`/`CLAUDE.md` + workspace/Git priming, mid-turn `/steer`, `--resume` from audit logs, micro-compaction + prompt caching, and strict secret redaction across output, tool results, and logs. |
@@ -143,9 +143,9 @@ Run `neon-relay --telegram` on your laptop or a remote Linux/GPU server and cont
 
 - **Text, voice notes, screenshots & files** — Type instructions, hold the mic icon for native voice notes (`audio/ogg`, no `ffmpeg` needed), send UI bug screenshots/photos, or upload PDFs and UTF-8 code/log files.
 - **Mobile-optimized HTML formatting** — Code blocks render in `<pre><code>` with Telegram’s built-in **Copy** button; narrow tables render in aligned monospace and wide tables automatically become scannable mobile cards; noisy web link previews are disabled.
-- **Collapsible live progress cards & one-tap cancel** — Watch tool steps live with a **⛔ Cancel** button; once finished, tool steps collapse automatically into a native expandable card (`<blockquote expandable>`).
-- **Interactive questions & shell approval buttons** — When Neon needs a decision (`ask_user`), tap an inline button (or reply with custom text). Start with `--confirm` (or `/auto off`) to approve shell commands with **✅ Run / ⚡ Always / ❌ Decline** buttons above a syntax-formatted command block.
-- **Native `/` command menu & button pickers** — Commands auto-register in Telegram’s `/` menu on startup; `/effort` and `/auto` open clickable button pickers.
+- **Collapsible live progress cards** — Watch tool steps live and cancel anytime with `/cancel`; once finished, tool steps collapse automatically into a native expandable card (`<blockquote expandable>`).
+- **Clean chat with question-only inline buttons** — Inline buttons appear only when Neon needs your input (`ask_user` questions or `--confirm` approvals), keeping replies uncluttered.
+- **Native `/` command menu** — Commands auto-register in Telegram’s `/` menu on startup.
 - **Shared terminal + phone session** — When launched in an interactive terminal, both your local `you ›` prompt and Telegram share the same session, memory, settings, and FIFO queue.
 
 ### Setup in 3 Steps
@@ -238,7 +238,7 @@ neon-relay --export-audit ~/.neon/audit \
 | `tool.call` / `tool.approval` / `tool.result` | Tool arguments, parallel flag, approval decision & wait time, structured `read_file` line ranges (`startLine`/`endLine`/`totalLines`), shell command, `cwd`, `exitCode`, `signal`, `timedOut`, `stdout`/`stderr` (up to 64 KiB each), `ask_user` answers |
 | `file.changes` | Exact per-edit and per-shell file deltas (added/modified/deleted files, unified diffs, SHA-256 hashes, byte counts, Git branch/commit transitions; binaries & protected files safely summarized) |
 | `context.compressed` | Inline or background compaction token counts and summary |
-| `session.setting` / `session.reset` | Mid-session `/effort`, `/auto`, `/feedback`, and `/reset` boundaries |
+| `session.setting` / `session.reset` | Mid-session `/effort`, `/auto`, `/feedback`, and `/clear` boundaries |
 | `review.request` / `review.result` / `review.error` | Codex reviewer prompts, persistent thread IDs, verdicts (`lgtm`/`suggestions`/`issues`), critiques, and latencies |
 | `turn.annotation` | Human labels/notes from Telegram 👍/👎 buttons, `/audit tag`, or `/audit note` |
 
@@ -314,24 +314,22 @@ Slash commands execute immediately—even while a background task is running:
 | `/status` | ✓ | ✓ | Model, backend, workspace, context tokens, cumulative token usage/cost, queue & audit stats |
 | `/version` | ✓ | ✓ | Show Neon version, install mode, Node/platform runtime, and active model |
 | `/stats [range] [metric]` | ✓ | ✓ | Historical usage stats rendered as a GitHub contribution chart (`30d`, `12w`, `6m`, `1y`; `tokens`, `calls`, `turns`, `cost`) |
-| `/effort [level]` | ✓ | ✓ | Show/pick thinking effort (`default`, `minimal`, `low`, `medium`, `high`; opens button picker in Telegram) |
-| `/auto [on\|off]` | ✓ | ✓ | Toggle shell auto-approval (opens button picker in Telegram when called without args) |
-| `/feedback [on\|off]` | — | ✓ | Toggle 👍/👎 training feedback buttons on completed Telegram replies |
+| `/effort [level]` | ✓ | ✓ | Show or set thinking effort (`default`, `minimal`, `low`, `medium`, `high`) |
+| `/auto [on\|off]` | ✓ | ✓ | Show or toggle shell auto-approval |
+| `/feedback [on\|off]` | — | ✓ | Toggle opt-in 👍/👎 training feedback buttons on completed Telegram replies |
 | `/queue [msg\|clear]` | ✓ | ✓ | Inspect, clear, or add queued follow-up instructions (while busy in terminal: `Tab` + `Enter` queues instead of steering) |
 | `/steer <note>` | ✓ | ✓ | Inject live guidance into the currently running turn (default `Enter` while busy in terminal) |
 | `/undo` | ✓ | ✓ | Revert file changes made during the last turn |
-| `/bg [list\|watch\|pin\|unpin\|logs\|stop\|clear]` | ✓ | ✓ | Watch live output (`/bg watch [id]`), pin an inline tail (`/bg pin [id] [lines]`), inspect logs, stop, or clear tracked background processes |
-| `/watch [id]` | ✓ | — | Open fullscreen live terminal viewer for a background process (supports `\r` progress bars, scrollback, job switching, `p` to pin; shortcut: `Ctrl+O`) |
+| `/bg [list\|watch\|pin\|unpin\|logs\|stop\|clear]` | ✓ | ✓ | Watch live output (`/bg watch [id]` or `Ctrl+O`), pin an inline tail (`/bg pin [id] [lines]`), inspect logs, stop, or clear tracked background processes |
 | `/update [apply]` | ✓ | ✓ (check) | Check local version vs. latest upstream release (and optionally apply updates) |
 | `/expand [id\|list]` | ✓ | — | Show full text of collapsed multiline or long shell commands |
 | `/review [cmd]` | ✓ | ✓ | Run reviewer (`[focus]`, `apply`, `auto [on\|off\|issues\|all]`, `rounds <n>`, `codex`/`api`/`on`/`off`, `changes`/`always`/`manual`, `status`, `reset`) |
 | `/audit [cmd]` | ✓ | ✓ | `status`, `on`/`off`, `tag <label> [note]`, `note <text>`, or `export [trajectories\|shell] [file]` |
 | `/voice [seconds]` | ✓ | — | Record audio from default macOS mic (1–60s, default 10s; Enter/Space to send) |
 | `/compact [focus]` | ✓ | ✓ | Summarize conversation history on demand to free context space |
-| `/resume [target]` | ✓ | ✓ | List recent sessions or resume a previous session (`latest`, `list`, `all`, number, ID prefix, or file; button picker in Telegram) |
+| `/resume [target]` | ✓ | ✓ | List recent sessions or resume a previous session (`latest`, `list`, `all`, number, ID prefix, or file) |
 | `/cancel` | ✓ | ✓ | Cancel the active turn and clear queued instructions |
-| `/clear` | ✓ | ✓ | Clear the terminal screen and reset conversation history |
-| `/reset` | ✓ | ✓ | Cancel active work, clear conversation history, and start a new trajectory segment |
+| `/clear` | ✓ | ✓ | Cancel active work, clear the screen (CLI), and reset conversation history |
 | `/exit` | ✓ | — | Flush audit log, stop Telegram polling, and exit cleanly |
 | `/help` | ✓ | ✓ | Show available commands |
 
@@ -357,7 +355,7 @@ Slash commands execute immediately—even while a background task is running:
 | `--telegram` | — | off | Enable Telegram remote control (hybrid terminal + Telegram in TTY, headless when non-TTY) |
 | `--telegram-token <tok>` | `TELEGRAM_BOT_TOKEN` | — | Bot token from `@BotFather` |
 | `--telegram-user <id>` | `TELEGRAM_ALLOWED_USERS` | — | Allowlisted numeric Telegram user ID(s) (repeatable or comma-separated) |
-| `--no-feedback-buttons` | `TELEGRAM_FEEDBACK_BUTTONS=0` | on | Hide 👍/👎 training feedback buttons on Telegram replies |
+| `--feedback-buttons` | `TELEGRAM_FEEDBACK_BUTTONS=1` | off | Show 👍/👎 training feedback buttons on Telegram replies (`--no-feedback-buttons` to force off) |
 | `--audit <file\|dir\|off>` | `NEON_AUDIT_FILE` / `NEON_AUDIT_DIR` | `~/.neon/audit` | Audit log destination (`.jsonl` file or directory) or `off` |
 | `--no-audit` | `NEON_AUDIT=0` | — | Disable session audit logging |
 | `--reviewer <codex\|api\|off>` | `NEON_REVIEWER` | `off` | Attach a read-only code reviewer (`codex` CLI or `api` LLM backend) |

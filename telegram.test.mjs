@@ -199,6 +199,7 @@ test('relay runs a shell turn, redacts bot tokens, posts feedback buttons, and l
     audit,
     allowedUsers: new Set(['42']),
     redact,
+    initialFeedbackButtons: true,
     log: () => {},
     statusThrottleMs: 0,
     typingIntervalMs: 0,
@@ -422,7 +423,6 @@ test('relay supports toggling 👍/👎 feedback buttons with /feedback and init
     session,
     audit,
     allowedUsers: new Set(['42']),
-    initialFeedbackButtons: false,
     log: () => {},
     statusThrottleMs: 0,
     typingIntervalMs: 0,
@@ -430,7 +430,7 @@ test('relay supports toggling 👍/👎 feedback buttons with /feedback and init
 
   assert.equal(relay.feedbackButtons, false);
 
-  // First turn: buttons disabled at startup
+  // First turn: buttons disabled by default
   await relay.handleUpdate({
     update_id: 40,
     message: { chat: { id: 42 }, from: { id: 42 }, text: 'hi' },
@@ -870,7 +870,7 @@ test('relay handles Telegram photos and document attachments (PDF, UTF-8 text, a
   assert.match(api.sent.at(-1).text, /Unsupported file/);
 });
 
-test('relay provides /effort and /auto button pickers, registers bot commands, and supports live Cancel button', async t => {
+test('relay handles /effort, /auto, and /cancel without inline buttons and registers bot commands', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'neon-tg-ui-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -914,46 +914,36 @@ test('relay provides /effort and /auto button pickers, registers bot commands, a
   await runTelegramPolling({ api, relay, signal: pollController.signal, log: () => {}, allowedUsers: new Set(['42']) });
   assert.deepEqual(registeredCommands, telegramBotCommands);
 
-  // 2. /effort opens interactive picker and button tap updates effort
+  // 2. /effort shows text status without buttons; /effort <level> updates effort
   await relay.handleUpdate({
     update_id: 90,
     message: { chat: { id: 42 }, from: { id: 42 }, text: '/effort' },
   });
   const effortMsg = api.sent.at(-1);
   assert.match(effortMsg.text, /Effort level: default/);
-  assert.equal(effortMsg.extra.reply_markup.inline_keyboard[0][0].text, '✓ default');
+  assert.equal(effortMsg.extra?.reply_markup, undefined);
 
   await relay.handleUpdate({
     update_id: 91,
-    callback_query: {
-      id: 'cb-eff',
-      from: { id: 42 },
-      data: 'set:effort:high',
-      message: { chat: { id: 42 }, message_id: effortMsg.message_id },
-    },
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/effort high' },
   });
   assert.equal(session.getEffort(), 'high');
-  assert.ok(api.edits.some(e => e.messageId === effortMsg.message_id && e.text === 'Effort level: high'));
 
-  // 3. /auto opens interactive picker and button tap switches to confirm mode
+  // 3. /auto shows text status without buttons; /auto off switches to confirm mode
   await relay.handleUpdate({
     update_id: 92,
     message: { chat: { id: 42 }, from: { id: 42 }, text: '/auto' },
   });
   const autoMsg = api.sent.at(-1);
   assert.match(autoMsg.text, /Shell auto-approve: ON/);
+  assert.equal(autoMsg.extra?.reply_markup, undefined);
   await relay.handleUpdate({
     update_id: 93,
-    callback_query: {
-      id: 'cb-auto',
-      from: { id: 42 },
-      data: 'set:auto:off',
-      message: { chat: { id: 42 }, message_id: autoMsg.message_id },
-    },
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/auto off' },
   });
   assert.equal(session.getAutoApprove(), false);
 
-  // 4. Running task shows ⛔ Cancel button on status message; tapping it cancels the task and clears the button
+  // 4. Running task status message has no buttons; /cancel cancels the task cleanly
   await relay.handleUpdate({
     update_id: 94,
     message: { chat: { id: 42 }, from: { id: 42 }, text: 'Run long task' },
@@ -963,11 +953,11 @@ test('relay provides /effort and /auto button pickers, registers bot commands, a
   }
   const statusMsg = api.sent.find(m => m.text.includes('Task #1 started'));
   assert.ok(statusMsg);
-  assert.equal(statusMsg.extra.reply_markup.inline_keyboard[0][0].callback_data, 'cancel:1');
+  assert.equal(statusMsg.extra?.reply_markup, undefined);
 
   await relay.handleUpdate({
     update_id: 95,
-    callback_query: { id: 'cb-cancel', from: { id: 42 }, data: 'cancel:1' },
+    message: { chat: { id: 42 }, from: { id: 42 }, text: '/cancel' },
   });
   await relay.turnQueue.waitForIdle();
 
@@ -1578,7 +1568,7 @@ test('relay supports /update to show local version vs. upstream release', async 
   assert.match(msg, /GitHub Release/);
 });
 
-test('relay supports /resume picker buttons, direct /resume latest and ID prefix, and cancel', async t => {
+test('relay supports /resume text list, numbered /resume <n>, and /resume <idPrefix> without inline buttons', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'neon-tg-resume-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -1633,53 +1623,27 @@ test('relay supports /resume picker buttons, direct /resume latest and ID prefix
     typingIntervalMs: 0,
   });
 
-  // 1. /resume lists previous sessions (excluding current active audit file) with inline buttons
+  // 1. /resume lists previous sessions (excluding current active audit file) without inline buttons
   assert.ok(telegramBotCommands.some(c => c.command === 'resume'));
   await relay.handleUpdate({ update_id: 401, message: { chat: { id: 42 }, from: { id: 42 }, text: '/resume' } });
-  const picker = api.sent.at(-1);
-  assert.match(picker.text, /abcd1234/);
-  assert.match(picker.text, /Implement dark mode toggle/);
-  assert.doesNotMatch(picker.text, /ffff9999/);
-  const buttons = picker.extra.reply_markup.inline_keyboard;
-  assert.equal(buttons.length, 2); // 1 session button + cancel button
-  const pickData = buttons[0][0].callback_data;
-  assert.match(pickData, /^res:[a-z0-9-]+:0$/i);
+  const listMsg = api.sent.at(-1);
+  assert.match(listMsg.text, /abcd1234/);
+  assert.match(listMsg.text, /Implement dark mode toggle/);
+  assert.doesNotMatch(listMsg.text, /ffff9999/);
+  assert.equal(listMsg.extra?.reply_markup, undefined);
 
-  // 2. Tapping the session button resumes context and restores Codex reviewer thread
-  await relay.handleUpdate({
-    update_id: 402,
-    callback_query: {
-      id: 'cb-res-1',
-      from: { id: 42 },
-      data: pickData,
-      message: { message_id: picker.message_id, chat: { id: 42 } },
-    },
-  });
+  // 2. /resume 1 resumes context from the listed session and restores Codex reviewer thread
+  await relay.handleUpdate({ update_id: 402, message: { chat: { id: 42 }, from: { id: 42 }, text: '/resume 1' } });
   assert.equal(resumedPayload?.sessionId, 'abcd1234-1111-2222-3333-444444444444');
   assert.equal(reviewerResetCount, 1);
   assert.equal(restoredThreadId, 'thr_dark_99');
-  assert.match(api.edits.at(-1).text, /Resumed session.*abcd1234/s);
+  assert.match(api.sent.at(-1).text, /Resumed session.*abcd1234/s);
 
-  // 3. Direct /resume latest and /resume <idPrefix> work too
+  // 3. Direct /resume <idPrefix> works too
   resumedPayload = null;
   await relay.handleUpdate({ update_id: 403, message: { chat: { id: 42 }, from: { id: 42 }, text: '/resume abcd12' } });
   assert.equal(resumedPayload?.sessionId, 'abcd1234-1111-2222-3333-444444444444');
   assert.match(api.sent.at(-1).text, /Resumed session.*abcd1234/s);
-
-  // 4. Picker cancel button works cleanly
-  await relay.handleUpdate({ update_id: 404, message: { chat: { id: 42 }, from: { id: 42 }, text: '/resume' } });
-  const picker2 = api.sent.at(-1);
-  const cancelData = picker2.extra.reply_markup.inline_keyboard.at(-1)[0].callback_data;
-  await relay.handleUpdate({
-    update_id: 405,
-    callback_query: {
-      id: 'cb-res-cancel',
-      from: { id: 42 },
-      data: cancelData,
-      message: { message_id: picker2.message_id, chat: { id: 42 } },
-    },
-  });
-  assert.match(api.edits.at(-1).text, /Resume cancelled/);
   await currentAudit.close();
 });
 
@@ -1711,6 +1675,8 @@ test('relay supports /version and /clear commands', async () => {
   await relay.handleUpdate({ update_id: 502, message: { chat: { id: 42 }, from: { id: 42 }, text: '/clear' } });
   assert.equal(resetCalls, 1);
   assert.match(api.sent.at(-1).text, /Conversation cleared/);
+  assert.ok(telegramBotCommands.some(c => c.command === 'clear'));
+  assert.equal(telegramBotCommands.some(c => c.command === 'reset'), false);
 });
 
 test('relay supports /queue <message> to enqueue follow-up instructions explicitly', async () => {

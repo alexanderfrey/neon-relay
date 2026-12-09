@@ -371,20 +371,15 @@ test('Telegram relay supports /review commands, review delivery with Apply butto
 
   const reviewMsg = sent.find(m => m.text.includes('Reviewer (Codex): Issues found'));
   assert.ok(reviewMsg);
-  assert.equal(reviewMsg.extra.reply_markup.inline_keyboard[0][0].callback_data, 'rev:apply:1');
+  assert.equal(reviewMsg.extra?.reply_markup, undefined);
+  assert.match(reviewMsg.text, /\/review apply/);
 
-  // Tap Apply button -> enqueues reviewer feedback to Neon
+  // Send /review apply -> enqueues reviewer feedback to Neon
   await relay.handleUpdate({
-    callback_query: {
-      id: 'cb1',
-      from: { id: 123 },
-      data: 'rev:apply:1',
-      message: { chat: { id: 99 }, message_id: 2 },
-    },
+    message: { chat: { id: 99 }, from: { id: 123 }, text: '/review apply' },
   });
   assert.equal(enqueued.length, 1);
   assert.match(enqueued[0].parts[0].text, /index\.mjs:10/);
-  assert.equal(callbacks.at(-1).text, 'Sent reviewer feedback to Neon');
 });
 
 test('createSessionReviewer runs automatic Neon <-> Codex loop for issues/suggestions, stops on LGTM or no-edit decline, respects max rounds, and skips when superseded by user', async () => {

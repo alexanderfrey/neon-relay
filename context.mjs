@@ -1,7 +1,6 @@
 export const compressionThreshold = 400_000;
 const retainedByteBudget = 200_000;
 const memoryRequest = 'Recall the summary of our earlier conversation.';
-const counts = new Intl.NumberFormat('en-US');
 
 export function effectiveCompactionThreshold(limit = compressionThreshold) {
   const safe = Number.isFinite(limit) && limit > 0 ? limit : compressionThreshold;
@@ -199,15 +198,13 @@ export function appendMessage(context, message, usage = {}) {
     upperBound: context.upperBound + bytes, estimated: true };
 }
 
-export function contextBar({ tokens, estimated }, columns = 80, threshold = compressionThreshold) {
+export function contextBar({ tokens }, columns = 80, threshold = compressionThreshold) {
   const limit = Number.isFinite(threshold) && threshold > 0 ? threshold : compressionThreshold;
-  const filled = Math.min(10, Math.floor(10 * tokens / limit));
-  const limitLabel = limit >= 1000 ? Math.round(limit / 1000) + 'k' : String(limit);
-  const amount = (estimated ? '~' : '') + counts.format(tokens) + ' / ' + limitLabel;
-  if (columns < amount.length + 9) return amount;
-  if (columns < 52) return 'Context  ' + amount;
-  const percent = tokens > 0 && tokens < limit / 100 ? '<1' : Math.floor(100 * tokens / limit);
-  return 'Context  ' + '━'.repeat(filled) + '─'.repeat(10 - filled) + '  ' + amount + ' tokens · ' + percent + '%';
+  const filled = Math.min(10, Math.max(0, Math.floor(10 * (Number(tokens) || 0) / limit)));
+  const bar = '━'.repeat(filled) + '─'.repeat(10 - filled);
+  if (columns < 14) return bar;
+  if (columns < 52) return 'ctx ' + bar;
+  return 'Context  ' + bar;
 }
 
 function summaryPlan({ contents, hasSummary }) {

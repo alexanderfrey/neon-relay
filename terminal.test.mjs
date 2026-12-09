@@ -18,14 +18,14 @@ test('reserves the bottom row and repaints after readline erases or the terminal
 
   footer.editorOutput.write('\x1b[0J');
   assert.match(read(), /^\x1b\[0J\x1b7\x1b\[24;1H/);
-  footer.update({ tokens: 500 }, 'Replying');
-  assert.match(read(), /500 \/ 400k.*Replying/);
+  footer.update({ tokens: 200_000 }, 'Replying');
+  assert.match(read(), /━━━━━─────.*Replying/);
 
   output.rows = 10;
   output.columns = 32;
   output.emit('resize');
   assert.equal(footer.editorOutput.columns, 32);
-  assert.match(read(), /\x1b\[1;9r[\s\S]*\x1b\[10;1H[\s\S]*500 \/ 400k/);
+  assert.match(read(), /\x1b\[1;9r[\s\S]*\x1b\[10;1H[\s\S]*━━━━━─────/);
 
   footer.close();
   assert.match(read(), /\x1b\[r\x1b\[10;1H\x1b\[2K/);
@@ -45,29 +45,32 @@ test('shows model and effort level in the status bar and updates effort dynamica
   const footer = createStatusBar(output, { tokens: 500 }, { model: 'gemini-4-neon', effort: 'default' });
   t.after(() => footer.close());
   const read = () => output.read()?.toString() || '';
-  assert.match(read(), /gemini-4-neon · effort: default · Context  500 \/ 400k · Ready/);
+  assert.match(read(), /gemini-4-neon\s+·\s+effort: default\s+·\s+Context  ──────────\s+·\s+Ready/);
 
-  footer.update({ tokens: 500 }, 'Ready · auto', { effort: 'high' });
-  assert.match(read(), /gemini-4-neon · effort: high · Context  500 \/ 400k · Ready · auto/);
+  footer.update({ tokens: 120_000 }, 'Ready · auto', { effort: 'high' });
+  assert.match(read(), /gemini-4-neon\s+·\s+effort: high\s+·\s+Context  ━━━───────\s+·\s+Ready · auto/);
 });
 
 test('statusLine adapts gracefully across terminal widths', () => {
-  const ctx = { tokens: 12345, estimated: false };
+  const ctx = { tokens: 120_000, estimated: false };
   const wide = statusLine(ctx, { model: 'gemini-4-neon', effort: 'medium', phase: 'Ready · auto', width: 119 });
   assert.ok(wide.length <= 119);
-  assert.match(wide, /gemini-4-neon  ·  effort: medium  ·  Context  .*12,345 \/ 400k tokens · 3%  ·  Ready · auto/);
+  assert.equal(wide, 'gemini-4-neon  ·  effort: medium  ·  Context  ━━━───────  ·  Ready · auto');
+  assert.equal(wide.includes('%'), false);
+  assert.equal(wide.includes('tokens'), false);
+  assert.equal(wide.includes('400k'), false);
 
   const standard = statusLine(ctx, { model: 'gemini-4-neon', effort: 'medium', phase: 'Ready · auto', width: 79 });
   assert.ok(standard.length <= 79);
-  assert.equal(standard, 'gemini-4-neon · effort: medium · Context  12,345 / 400k · Ready · auto');
+  assert.equal(standard, 'gemini-4-neon  ·  effort: medium  ·  Context  ━━━───────  ·  Ready · auto');
 
   const narrow = statusLine(ctx, { model: 'gemini-4-neon', effort: 'medium', phase: 'Ready · auto', width: 49 });
   assert.ok(narrow.length <= 49);
-  assert.equal(narrow, 'gemini-4-neon · effort: medium · 12,345 / 400k');
+  assert.equal(narrow, 'gemini-4-neon · effort: medium · ctx ━━━───────');
 
   const tiny = statusLine(ctx, { model: 'gemini-4-neon', effort: 'medium', phase: 'Ready · auto', width: 20 });
   assert.ok(tiny.length <= 20);
-  assert.match(tiny, /12,345 \/ 400k/);
+  assert.equal(tiny, 'ctx ━━━───────');
 });
 
 test('redirected output never reserves terminal rows', () => {
@@ -264,11 +267,11 @@ test('statusLine and createStatusBar show cumulative token usage and optional US
 
   const midWithTokens = statusLine(ctx, { model: 'gemini-4-neon', effort: 'default', usage: tokOnly, phase: 'Ready', width: 95 });
   assert.ok(midWithTokens.length <= 95);
-  assert.ok(midWithTokens.includes('Context  12,400 / 400k'));
+  assert.ok(midWithTokens.includes('Context  ──────────'));
 
   const eightyWithTokens = statusLine(ctx, { model: 'gemini-4-neon', effort: 'default', usage: tokOnly, phase: 'Ready · auto · tg', width: 79 });
   assert.ok(eightyWithTokens.length <= 79);
-  assert.ok(eightyWithTokens.includes('ctx 12,400 / 400k'));
+  assert.ok(eightyWithTokens.includes('ctx ──────────'));
   assert.ok(eightyWithTokens.includes('↑12.4k ↓3.1k'));
   assert.match(midWithTokens, /↑12.4k ↓3.1k/);
 
@@ -789,6 +792,51 @@ test('status bar renders a coloured reviewer icon when activated and highlights 
   assert.equal(stripVTControlCharacters(off).includes('◈'), false);
 });
 
+test('status bar renders a coloured Telegram icon alongside reviewer and highlights it when active', async t => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => {
+    if (term === undefined) delete process.env.TERM;
+    else process.env.TERM = term;
+  });
+
+  const output = Object.assign(new PassThrough(), {
+    isTTY: true,
+    rows: 24,
+    columns: 110,
+    getColorDepth: () => 24,
+  });
+  const footer = createStatusBar(output, { tokens: 500 }, {
+    model: 'gemini-4-neon',
+    effort: 'default',
+    telegram: '➤ tg',
+    telegramActive: false,
+    reviewer: '◈ codex',
+    reviewerActive: false,
+  });
+  t.after(() => footer.close());
+  const read = () => output.read()?.toString() || '';
+
+  const initial = read();
+  assert.match(stripVTControlCharacters(initial), /➤ tg\s+·\s+◈ codex/);
+  // Vivid Telegram blue truecolor ANSI escape (#2AABEE -> 42;171;238) on icon & label
+  assert.match(initial, /\x1b\[38;2;42;171;238m➤/);
+  // Reviewer purple (#C084FC -> 192;132;252) stays styled independently on the same bar
+  assert.match(initial, /\x1b\[38;2;192;132;252m◈/);
+
+  // Active Telegram turn -> bold Telegram blue badge
+  footer.update({ tokens: 500 }, 'Telegram', { telegram: '➤ tg', telegramActive: true });
+  const active = read();
+  assert.match(active, /\x1b\[1m\x1b\[38;2;42;171;238m➤ tg/);
+
+  // Disabled -> Telegram badge disappears while reviewer stays
+  footer.update({ tokens: 500 }, 'Ready · auto', { telegram: '', telegramActive: false });
+  const off = read();
+  assert.equal(stripVTControlCharacters(off).includes('➤ tg'), false);
+  assert.match(stripVTControlCharacters(off), /◈ codex/);
+});
+
 test('formatDiffPreview highlights unified diffs and truncates long diffs cleanly', async () => {
   const { stripVTControlCharacters } = await import('node:util');
   const { formatDiffPreview } = await import('./terminal.mjs');
@@ -1166,12 +1214,13 @@ test('createStatusBar pins live background output tail, suspends/resumes cleanly
   assert.equal(bar.pinned, false);
   assert.equal(bar.reservedRows, 0);
   written = '';
-  bar.update({ tokens: 2000, estimated: false }, 'Thinking');
+  bar.update({ tokens: 200_000, estimated: false }, 'Thinking');
   assert.equal(written, '');
   bar.resumeDisplay();
   assert.equal(bar.pinned, true);
   assert.equal(bar.reservedRows, 5);
-  assert.ok(stripVTControlCharacters(written).includes('2,000'));
+  assert.ok(stripVTControlCharacters(written).includes('Thinking'));
+  assert.ok(stripVTControlCharacters(written).includes('━━━━━─────'));
 
   // Unpinning collapses back to standard background summary row (divider + 1 job + status bar = 3)
   bar.update({ tokens: 2000, estimated: false }, 'Ready', {
@@ -1358,7 +1407,7 @@ test('statusLine and createStatusBar show compacted repo path across widths and 
   const narrow = statusLine(ctx, { workspace: repoPath, model: 'gemini-4-neon', effort: 'medium', phase: 'Ready', width: 46 });
   assert.ok(narrow.length <= 46);
   assert.ok(narrow.includes('gemini-neon'));
-  assert.ok(narrow.includes('12,345 / 400k'));
+  assert.ok(narrow.includes('──────────'));
 
   let written = '';
   const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 120 });

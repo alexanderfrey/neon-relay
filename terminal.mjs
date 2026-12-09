@@ -123,12 +123,14 @@ export function terminal(output) {
     error: text => c.bold.hex('#EF4444')(text),
     reviewer: text => c.bold.hex('#C084FC')(text),
     reviewerSoft: text => c.hex('#C084FC')(text),
+    telegram: text => c.bold.hex('#2AABEE')(text),
+    telegramSoft: text => c.hex('#2AABEE')(text),
   };
 }
 
 export const ui = terminal(process.stderr);
 
-export function statusLine(context, { phase = '', model = '', effort = '', usage = null, reviewer = '', workspace = '', contextLimit = undefined, width = 80 } = {}) {
+export function statusLine(context, { phase = '', model = '', effort = '', usage = null, reviewer = '', telegram = '', workspace = '', contextLimit = undefined, width = 80 } = {}) {
   if (width <= 0) return '';
   const info = [model, effort ? 'effort: ' + effort : ''].filter(Boolean);
   const usageFull = formatUsageStats(usage);
@@ -137,6 +139,8 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
   const compact = contextBar(context, 40, contextLimit);
   const minimal = contextBar(context, 0, contextLimit);
   const rev = String(reviewer || '').trim();
+  const tg = String(telegram || '').trim();
+  const badges = [tg, rev].filter(Boolean);
   const wsRaw = String(workspace || '').trim();
   const wsVariants = wsRaw
     ? [...new Set([
@@ -153,32 +157,32 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
 
     if (usageFull) {
       const labeled = 'ctx ' + minimal;
-      if (info.length || phase || rev) {
+      if (info.length || phase || badges.length) {
         list.push(!wsPrefix || wsPrefix === wsVariants[0]
-          ? join([...lead, ...info, full, usageFull, phase, rev], '  ·  ')
+          ? join([...lead, ...info, full, usageFull, phase, ...badges], '  ·  ')
           : null);
-        list.push(join([...lead, ...info, full, usageFull, phase, rev], ' · '));
-        list.push(join([...lead, ...info, compact, usageFull, phase, rev], ' · '));
-        list.push(join([...lead, ...info, labeled, usageFull, phase, rev], ' · '));
+        list.push(join([...lead, ...info, full, usageFull, phase, ...badges], ' · '));
+        list.push(join([...lead, ...info, compact, usageFull, phase, ...badges], ' · '));
+        list.push(join([...lead, ...info, labeled, usageFull, phase, ...badges], ' · '));
         if (usageCompact && usageCompact !== usageFull) {
-          list.push(join([...lead, ...info, compact, usageCompact, phase, rev], ' · '));
-          list.push(join([...lead, ...info, labeled, usageCompact, phase, rev], ' · '));
+          list.push(join([...lead, ...info, compact, usageCompact, phase, ...badges], ' · '));
+          list.push(join([...lead, ...info, labeled, usageCompact, phase, ...badges], ' · '));
         }
-        list.push(join([...lead, model, labeled, usageFull, phase, rev], ' · '));
+        list.push(join([...lead, model, labeled, usageFull, phase, ...badges], ' · '));
         if (usageCompact && usageCompact !== usageFull) {
-          list.push(join([...lead, model, labeled, usageCompact, phase, rev], ' · '));
+          list.push(join([...lead, model, labeled, usageCompact, phase, ...badges], ' · '));
         }
-        if (rev) {
-          list.push(join([...lead, model, labeled, usageCompact || usageFull, rev], ' · '));
-          list.push(join([...lead, labeled, usageFull, phase, rev], ' · '));
-          list.push(join([...lead, labeled, phase, rev], ' · '));
-          list.push(join([...lead, minimal, phase, rev], ' · '));
-          list.push(join([...lead, minimal, rev], ' · '));
+        if (badges.length) {
+          list.push(join([...lead, model, labeled, usageCompact || usageFull, ...badges], ' · '));
+          list.push(join([...lead, labeled, usageFull, phase, ...badges], ' · '));
+          list.push(join([...lead, labeled, phase, ...badges], ' · '));
+          list.push(join([...lead, minimal, phase, ...badges], ' · '));
+          list.push(join([...lead, minimal, ...badges], ' · '));
         }
         list.push(join([...lead, labeled, usageFull, phase], ' · '));
         list.push(join([...lead, minimal, usageFull, phase], ' · '));
       }
-      if (info.length && (phase || rev)) {
+      if (info.length && (phase || badges.length)) {
         list.push(join([...lead, ...info, labeled, usageCompact || usageFull], ' · '));
         list.push(join([...lead, ...info, minimal, usageCompact || usageFull], ' · '));
       }
@@ -187,24 +191,24 @@ export function statusLine(context, { phase = '', model = '', effort = '', usage
       list.push(join([...lead, minimal, usageCompact || usageFull], ' · '));
     }
 
-    if (info.length || phase || rev) {
+    if (info.length || phase || badges.length) {
       list.push(!wsPrefix || wsPrefix === wsVariants[0]
-        ? join([...lead, ...info, full, phase, rev], '  ·  ')
+        ? join([...lead, ...info, full, phase, ...badges], '  ·  ')
         : null);
-      list.push(join([...lead, ...info, full, phase, rev], ' · '));
-      list.push(join([...lead, ...info, compact, phase, rev], ' · '));
-      list.push(join([...lead, ...info, minimal, phase, rev], ' · '));
+      list.push(join([...lead, ...info, full, phase, ...badges], ' · '));
+      list.push(join([...lead, ...info, compact, phase, ...badges], ' · '));
+      list.push(join([...lead, ...info, minimal, phase, ...badges], ' · '));
       if (wsPrefix && model && effort) {
-        list.push(join([...lead, model, minimal, phase, rev], ' · '));
+        list.push(join([...lead, model, minimal, phase, ...badges], ' · '));
       }
-      if (rev) {
-        list.push(join([...lead, model, minimal, phase, rev], ' · '));
-        list.push(join([...lead, model, minimal, rev], ' · '));
-        list.push(join([...lead, minimal, phase, rev], ' · '));
-        list.push(join([...lead, minimal, rev], ' · '));
+      if (badges.length) {
+        list.push(join([...lead, model, minimal, phase, ...badges], ' · '));
+        list.push(join([...lead, model, minimal, ...badges], ' · '));
+        list.push(join([...lead, minimal, phase, ...badges], ' · '));
+        list.push(join([...lead, minimal, ...badges], ' · '));
       }
     }
-    if (info.length && (phase || rev)) {
+    if (info.length && (phase || badges.length)) {
       list.push(join([...lead, ...info, compact], ' · '));
       list.push(join([...lead, ...info, minimal], ' · '));
     }
@@ -380,6 +384,8 @@ export function createStatusBar(output, initialContext, options = {}) {
   let usage = options.usage || null;
   let reviewer = options.reviewer || '';
   let reviewerActive = Boolean(options.reviewerActive);
+  let telegram = options.telegram || '';
+  let telegramActive = Boolean(options.telegramActive);
   let workspace = options.workspace || '';
   let contextLimit = options.contextLimit;
   let backgroundJobs = Array.isArray(options.backgroundJobs) ? options.backgroundJobs : [];
@@ -452,26 +458,50 @@ export function createStatusBar(output, initialContext, options = {}) {
     }
   }
 
+  function styleBadge(text, active, boldFn, softFn) {
+    if (active) return boldFn(text);
+    const spaceIdx = text.indexOf(' ');
+    return spaceIdx > 0
+      ? boldFn(text.slice(0, spaceIdx)) + softFn(text.slice(spaceIdx))
+      : boldFn(text);
+  }
+
   function styleBarLine(line) {
+    const spans = [];
+    if (telegram) {
+      const idx = line.lastIndexOf(telegram);
+      if (idx !== -1) {
+        spans.push({
+          start: idx,
+          end: idx + telegram.length,
+          render: text => styleBadge(text, telegramActive, style.telegram, style.telegramSoft),
+        });
+      }
+    }
     if (reviewer) {
       const idx = line.lastIndexOf(reviewer);
       if (idx !== -1) {
-        const before = line.slice(0, idx);
-        const match = line.slice(idx, idx + reviewer.length);
-        const after = line.slice(idx + reviewer.length);
-        let styledRev;
-        if (reviewerActive) {
-          styledRev = style.reviewer(match);
-        } else {
-          const spaceIdx = match.indexOf(' ');
-          styledRev = spaceIdx > 0
-            ? style.reviewer(match.slice(0, spaceIdx)) + style.reviewerSoft(match.slice(spaceIdx))
-            : style.reviewer(match);
+        const overlaps = spans.some(s => idx < s.end && idx + reviewer.length > s.start);
+        if (!overlaps) {
+          spans.push({
+            start: idx,
+            end: idx + reviewer.length,
+            render: text => styleBadge(text, reviewerActive, style.reviewer, style.reviewerSoft),
+          });
         }
-        return (before ? style.muted(before) : '') + styledRev + (after ? style.muted(after) : '');
       }
     }
-    return style.muted(line);
+    if (!spans.length) return style.muted(line);
+    spans.sort((a, b) => a.start - b.start);
+    let out = '';
+    let cursor = 0;
+    for (const span of spans) {
+      if (span.start > cursor) out += style.muted(line.slice(cursor, span.start));
+      out += span.render(line.slice(span.start, span.end));
+      cursor = span.end;
+    }
+    if (cursor < line.length) out += style.muted(line.slice(cursor));
+    return out;
   }
 
   function updateScrollRegion(nextReserved) {
@@ -533,10 +563,10 @@ export function createStatusBar(output, initialContext, options = {}) {
       updateScrollRegion(nextReserved);
     }
     const width = Math.max(0, output.columns - 1);
-    const line = statusLine(context, { phase, model, effort, usage, reviewer, workspace, contextLimit, width });
+    const line = statusLine(context, { phase, model, effort, usage, reviewer, telegram, workspace, contextLimit, width });
 
     if (reservedRows <= 1) {
-      const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${line}`;
+      const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${telegramActive ? '1' : '0'}:${telegram}:${line}`;
       if (force || cacheKey !== rendered) {
         rendered = cacheKey;
         return `\x1b7\x1b[${rows};1H\x1b[2K` + styleBarLine(line) + '\x1b8';
@@ -723,6 +753,8 @@ export function createStatusBar(output, initialContext, options = {}) {
       if (nextMeta.usage !== undefined) usage = nextMeta.usage;
       if (nextMeta.reviewer !== undefined) reviewer = nextMeta.reviewer;
       if (nextMeta.reviewerActive !== undefined) reviewerActive = Boolean(nextMeta.reviewerActive);
+      if (nextMeta.telegram !== undefined) telegram = nextMeta.telegram;
+      if (nextMeta.telegramActive !== undefined) telegramActive = Boolean(nextMeta.telegramActive);
       if (nextMeta.workspace !== undefined) workspace = nextMeta.workspace || '';
       if (nextMeta.contextLimit !== undefined) contextLimit = nextMeta.contextLimit;
       if (nextMeta.backgroundJobs !== undefined) {
@@ -1580,7 +1612,7 @@ export function welcome(model, workspace, autoApprove = false, effort = '', audi
     ? '\n  ' + ui.muted('backend · ' + backendInfo)
     : '';
   const telegramLine = telegramInfo
-    ? '\n  ' + ui.muted('telegram · ' + telegramInfo)
+    ? '\n  ' + ui.telegram('➤ telegram') + ui.muted(' · ' + telegramInfo)
     : '';
   const reviewerLine = reviewerInfo
     ? '\n  ' + ui.muted('reviewer · ' + reviewerInfo)
@@ -1603,8 +1635,7 @@ export function helpText(output) {
     ['/auto [on|off]', 'Toggle auto-approval for shell commands'],
     ['/steer <msg>', 'Inject live guidance into the running turn (default Enter while busy)'],
     ['/undo', 'Revert file changes from the last turn'],
-    ['/bg [cmd]', 'Watch live output, pin tail, inspect logs, or stop bg tasks (/bg watch|pin|unpin|logs|stop|clear)'],
-    ['/watch [id]', 'Open fullscreen live terminal viewer for a background task (shortcut: Ctrl+O)'],
+    ['/bg [cmd]', 'Watch live output (Ctrl+O), pin tail, inspect logs, or stop bg tasks (/bg watch|pin|unpin|logs|stop|clear)'],
     ['/update [apply]', 'Check current version vs. upstream release (and optionally install)'],
     ['/queue [msg|clear]', 'Show, clear, or add queued follow-ups (while busy: Tab + Enter to queue)'],
     ['/expand [id]', 'Show the full text of a collapsed shell command'],
@@ -1614,8 +1645,7 @@ export function helpText(output) {
     ['/resume [target]', 'List or resume a previous session (latest, number, id, or file)'],
     ['/cancel', 'Cancel the active turn and clear queued instructions'],
     ['/voice [seconds]', 'Record a message (default 10s; Enter to stop)'],
-    ['/clear', 'Clear the terminal screen and reset conversation history'],
-    ['/reset', 'Cancel active work and clear the conversation'],
+    ['/clear', 'Cancel active work, clear the screen, and reset conversation history'],
     ['/exit', 'End the session'],
     ['/help', 'Show commands'],
   ];

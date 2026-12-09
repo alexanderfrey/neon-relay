@@ -10,7 +10,7 @@ import { gunzip } from 'node:zlib';
 
 const gunzipAsync = promisify(gunzip);
 
-export const fallbackVersion = '0.1.7';
+export const fallbackVersion = '0.1.8';
 export const defaultRepo = 'alexanderfrey/neon-relay';
 
 let cachedLocalVersion = null;
