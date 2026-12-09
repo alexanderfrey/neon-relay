@@ -1226,8 +1226,8 @@ export const cliCommandSpecs = [
   { cmd: '/queue', hasArgs: true, subcommands: ['clear'], description: 'show, clear, or add queued follow-ups' },
   { cmd: '/expand', hasArgs: true, subcommands: ['list'], description: 'expand a collapsed shell command' },
   { cmd: '/review', hasArgs: true, subcommands: ['apply', 'auto', 'rounds', 'codex', 'api', 'on', 'off', 'changes', 'always', 'manual', 'status', 'reset'], subArgs: { auto: ['on', 'off', 'issues', 'all'] }, argSubcommands: new Set(['auto', 'rounds']), description: 'Codex/API code reviewer' },
-  { cmd: '/plan', hasArgs: true, subcommands: ['status', 'run', 'pause', 'edit', 'clear', 'new'], argSubcommands: new Set(['edit', 'new']), description: 'draft or execute overnight action plan' },
-  { cmd: '/audit', hasArgs: true, subcommands: ['status', 'on', 'off', 'tag', 'note', 'export'], subArgs: { export: ['trajectories', 'shell'], tag: ['good', 'bad'] }, argSubcommands: new Set(['tag', 'note', 'export']), description: 'inspect, tag, or export audit log' },
+  { cmd: '/plan', hasArgs: true, subcommands: ['status', 'run', 'pause', 'edit', 'clear', 'auto', 'new'], subArgs: { auto: ['on', 'ask', 'off'] }, argSubcommands: new Set(['edit', 'auto', 'new']), description: 'draft or execute overnight action plan' },
+  { cmd: '/audit', hasArgs: true, subcommands: ['status', 'on', 'off', 'tag', 'note', 'export'], subArgs: { export: ['trajectories', 'shell', 'edit-steps', 'preference'], tag: ['good', 'bad'] }, argSubcommands: new Set(['tag', 'note', 'export']), description: 'inspect, tag, or export audit log' },
   { cmd: '/compact', hasArgs: true, description: 'summarize conversation history' },
   { cmd: '/resume', hasArgs: true, subcommands: ['latest', 'list', 'all'], description: 'list or resume a previous session' },
   { cmd: '/cancel', hasArgs: false, description: 'cancel active turn and clear queue' },
@@ -3207,6 +3207,8 @@ export function createActivityPanel({
               ? `List · ${item.path || '.'}`
             : item.tool === 'delegate_explore'
               ? `Explore · ${item.question || ''}`
+            : item.tool === 'start_plan'
+              ? `Plan · ${item.title || ''}`
               : item.tool;
       rows.push(frameRow(`${style.accent('▸')} ${fitPlain(activeLabel, innerWidth - 2)}`));
     } else if (activeList.length > 1) {

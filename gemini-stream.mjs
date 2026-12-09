@@ -72,6 +72,7 @@ export function streamedReply(key, write) {
     },
     finish() {
       emit(pending);
+      pending = '';
       if (needsNewline) write('\n');
     },
   };

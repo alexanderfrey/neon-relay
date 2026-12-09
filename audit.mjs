@@ -1333,7 +1333,7 @@ export function createAuditLogger({
   };
 }
 
-export function parseAuditJsonl(text) {
+export function parseAuditJsonl(text, { tolerant = false } = {}) {
   const events = [];
   const lines = String(text).split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -1342,6 +1342,7 @@ export function parseAuditJsonl(text) {
     try {
       events.push(JSON.parse(line));
     } catch (error) {
+      if (tolerant) continue;
       throw Error(`Invalid JSON on audit line ${i + 1}: ${error.message}`);
     }
   }
@@ -1536,6 +1537,7 @@ export function buildTrajectories(events, { contextMode = 'full' } = {}) {
     if (sessionMeta.systemInstruction) {
       messages.push({ role: 'system', content: sessionMeta.systemInstruction });
     }
+    callIdMap.clear();
     toolMessageByKey.clear();
     tracking = {
       lastEditSeq: -1,
@@ -2776,7 +2778,7 @@ export async function listAuditSessions({
 
   for (const candidate of candidates) {
     const raw = await readFile(candidate.filePath, 'utf8').catch(() => '');
-    const events = parseAuditJsonl(raw);
+    const events = parseAuditJsonl(raw, { tolerant: true });
     const info = summarizeAuditEvents(events, candidate.filePath, candidate.mtimeMs);
     if (!info) continue;
     const isResumable = info.turns > 0 || info.hadSummary || Boolean(info.resumedFrom?.filePath);
@@ -2817,7 +2819,7 @@ export async function loadAuditSessionContext(target = 'latest', {
 
     for (const candidate of candidates) {
       const raw = await readFile(candidate.filePath, 'utf8').catch(() => '');
-      const events = parseAuditJsonl(raw);
+      const events = parseAuditJsonl(raw, { tolerant: true });
       const summary = summarizeAuditEvents(events, candidate.filePath, candidate.mtimeMs);
       if (!summary) continue;
       const isResumable = summary.turns > 0 || summary.hadSummary || Boolean(summary.resumedFrom?.filePath);
@@ -2871,7 +2873,7 @@ export async function loadAuditSessionContext(target = 'latest', {
       for (const candidate of candidates) {
         const nameLower = candidate.name.toLowerCase();
         const raw = await readFile(candidate.filePath, 'utf8').catch(() => '');
-        const events = parseAuditJsonl(raw);
+        const events = parseAuditJsonl(raw, { tolerant: true });
         const summary = summarizeAuditEvents(events, candidate.filePath, candidate.mtimeMs);
         if (!summary) continue;
         const idLower = String(summary.sessionId || '').toLowerCase();
@@ -2900,20 +2902,20 @@ export async function loadAuditSessionContext(target = 'latest', {
   visited.add(realFilePath);
 
   const raw = await readFile(filePath, 'utf8');
-  const events = parseAuditJsonl(raw);
+  const events = parseAuditJsonl(raw, { tolerant: true });
   if (!events.length) {
     throw Error(`Audit file ${filePath} is empty.`);
   }
 
   // Keep only events after the last session.reset or session.resumed.
   let startIdx = 0;
-  let midResumedFrom = null;
+  let midResumedFrom = events.find(e => e?.type === 'session.start')?.data?.resumedFrom || null;
   for (let i = events.length - 1; i >= 0; i--) {
     if (events[i]?.type === 'session.reset' || events[i]?.type === 'session.resumed') {
       startIdx = i + 1;
-      if (events[i]?.type === 'session.resumed') {
-        midResumedFrom = events[i]?.data?.resumedFrom || null;
-      }
+      midResumedFrom = events[i]?.type === 'session.resumed'
+        ? (events[i]?.data?.resumedFrom || null)
+        : null;
       break;
     }
   }

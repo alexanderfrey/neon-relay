@@ -55,5 +55,6 @@ test('redacts a key across chunks while streaming ordinary text immediately', ()
   assert.equal(output, 'hello ');
   reply.append('ret!\n');
   reply.finish();
+  reply.finish();
   assert.equal(output, 'hello [redacted]!\n');
 });

@@ -332,7 +332,7 @@ export async function collectUsageStats({
         const decision = String(data.decision || '').toLowerCase();
         const r = event.round ?? t.rounds.length;
         if (decision === 'declined' || decision === 'denied') t.declinedRounds.push(r);
-        else if (decision === 'approved' || decision === 'auto') t.approvedRounds.push(r);
+        else if (decision === 'approved' || decision === 'approved_always' || decision === 'auto_approved' || decision === 'auto') t.approvedRounds.push(r);
       } else if (event.type === 'tool.result') {
         const toolName = String(data.tool || '');
         if (toolName === 'shell') training.shellSteps++;

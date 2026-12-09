@@ -314,7 +314,12 @@ export function globToRegExp(pattern, { caseSensitive = false } = {}) {
     }
   }
   regexStr += '$';
-  const re = new RegExp(regexStr, caseSensitive ? '' : 'i');
+  let re;
+  try {
+    re = new RegExp(regexStr, caseSensitive ? '' : 'i');
+  } catch (err) {
+    throw Error(`Invalid glob pattern "${pattern}": ${err.message}`);
+  }
   return {
     matchPath,
     test(relPath) {
@@ -404,7 +409,19 @@ function hasIgnoredDir(relPath) {
 }
 
 function buildRgBaseExcludes() {
-  const args = ['--glob', '!.git/', '--glob', '!.env', '--glob', '!.env.*', '--glob', '.env.example'];
+  // Never pass a positive --glob here: in ripgrep, any positive glob switches rg into whitelist-only mode.
+  // .env.* secrets (other than .env.example) are additionally filtered by protectedPath() on rg output.
+  const args = [
+    '--glob', '!.git/',
+    '--glob', '!.ssh/',
+    '--glob', '!.env',
+    '--glob', '!.npmrc',
+    '--glob', '!*.pem',
+    '--glob', '!*.key',
+    '--glob', '!*.p12',
+    '--glob', '!id_rsa',
+    '--glob', '!id_ed25519',
+  ];
   for (const dir of defaultIgnoredDirs) {
     args.push('--glob', `!${dir}/`);
   }
@@ -1395,9 +1412,23 @@ export async function multiEditWorkspaceFile(workspace, inputPath, options = {})
 }
 
 export async function planDeleteWorkspaceFile(workspace, inputPath, { signal } = {}) {
-  const { root, target, local } = await resolveWorkspacePath(workspace, inputPath);
-  if (!local || local === '.') {
-    throw Error('Cannot delete the workspace root.');
+  if (typeof inputPath !== 'string' || !inputPath.trim() || inputPath.includes('\0') || protectedPath(inputPath)) {
+    throw Error('Invalid or protected path.');
+  }
+  const root = await realpath(workspace);
+  const candidate = resolve(root, inputPath);
+  const candidateLocal = relative(root, candidate);
+  if (!candidateLocal || candidateLocal === '.' || isAbsolute(candidateLocal) || candidateLocal === '..' || candidateLocal.startsWith('..' + sep) || protectedPath(candidateLocal)) {
+    throw Error('Path outside the workspace or protected.');
+  }
+  const parentReal = await realpath(dirname(candidate));
+  if (!isInsideRoot(root, parentReal)) {
+    throw Error('Path outside the workspace or protected.');
+  }
+  const target = join(parentReal, basename(candidate));
+  const local = relative(root, target);
+  if (!local || local === '.' || isAbsolute(local) || local === '..' || local.startsWith('..' + sep) || protectedPath(local)) {
+    throw Error('Path outside the workspace or protected.');
   }
   const linkInfo = await lstat(target);
   if (linkInfo.isDirectory()) {

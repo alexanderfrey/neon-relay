@@ -42,9 +42,13 @@ export function createTurnQueue({
         await onComplete?.(result, item);
       } catch (error) {
         if (isCancelled(error, controller.signal)) {
-          onCancel?.(error, item);
+          try {
+            await onCancel?.(error, item);
+          } catch {}
         } else {
-          onError?.(error, item);
+          try {
+            await onError?.(error, item);
+          } catch {}
         }
       } finally {
         active = null;

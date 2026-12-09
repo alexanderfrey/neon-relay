@@ -47,7 +47,16 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+STAGED_BIN=""
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [ -n "$STAGED_BIN" ] && [ -e "$STAGED_BIN" ]; then
+    rm -f "$STAGED_BIN"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 DL_ASSET="$ASSET"
 COMPRESSED=0
@@ -98,8 +107,11 @@ if [ "$COMPRESSED" -eq 1 ]; then
 fi
 
 mkdir -p "$INSTALL_DIR"
-chmod 755 "${TMP_DIR}/${ASSET}"
-mv "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/neon"
+STAGED_BIN="${INSTALL_DIR}/.neon.tmp.$$"
+cp "${TMP_DIR}/${ASSET}" "$STAGED_BIN"
+chmod 755 "$STAGED_BIN"
+mv -f "$STAGED_BIN" "${INSTALL_DIR}/neon"
+STAGED_BIN=""
 
 INSTALLED_VERSION="$("${INSTALL_DIR}/neon" --version 2>/dev/null || echo "neon")"
 echo "Installed ${INSTALLED_VERSION} to ${INSTALL_DIR}/neon"

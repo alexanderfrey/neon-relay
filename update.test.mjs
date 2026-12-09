@@ -260,3 +260,38 @@ test('checkForUpdate prefers .gz release assets and applyUpdate verifies SHA-256
   assert.ok(stages.includes('installing'));
   assert.deepEqual(await readFile(binPath), rawBinary);
 });
+
+test('applyUpdate rejects truncated downloads when received bytes do not match content-length', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-trunc-update-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const binPath = join(dir, 'neon');
+  await writeFile(binPath, 'old-binary', 'utf8');
+  const info = {
+    currentVersion: '0.1.0',
+    latestVersion: '0.2.0',
+    status: 'update_available',
+    installMode: 'binary',
+    expectedAsset: 'neon-darwin-arm64',
+    asset: { name: 'neon-darwin-arm64', url: 'https://example.test/neon-darwin-arm64' },
+    checksumAsset: null,
+  };
+
+  await assert.rejects(
+    applyUpdate(info, {
+      execPath: binPath,
+      entryDir: dir,
+      fetchImpl: async () => {
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(Buffer.from('partial'));
+            controller.close();
+          },
+        });
+        return new Response(body, { status: 200, headers: { 'content-length': '1024' } });
+      },
+    }),
+    /Truncated download/,
+  );
+  assert.equal(await readFile(binPath, 'utf8'), 'old-binary');
+});

@@ -143,6 +143,14 @@ export function toOpenAiMessages(contents = [], systemInstruction = '', { cacheC
           content: JSON.stringify(fr.response ?? {}),
         });
       }
+      // Preserve any trailing user text (e.g. mid-turn steering) attached alongside tool responses.
+      const extraText = entry.parts
+        .filter(p => !p?.functionResponse && typeof p?.text === 'string' && p.text)
+        .map(p => p.text)
+        .join('\n');
+      if (extraText) {
+        messages.push({ role: 'user', content: extraText });
+      }
       continue;
     }
 
@@ -241,10 +249,14 @@ export function normalizeOpenAiUsage(rawUsage) {
 
 function extractReasoningText(delta) {
   if (!delta || typeof delta !== 'object') return '';
+  // OpenRouter frequently returns both `reasoning` and `reasoning_details` with identical text;
+  // prefer the direct string fields and only fall back to `reasoning_details` when neither is present.
   let text = '';
-  if (typeof delta.reasoning === 'string' && delta.reasoning) text += delta.reasoning;
   if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) text += delta.reasoning_content;
-  if (Array.isArray(delta.reasoning_details)) {
+  if (typeof delta.reasoning === 'string' && delta.reasoning && delta.reasoning !== delta.reasoning_content) {
+    text += delta.reasoning;
+  }
+  if (!text && Array.isArray(delta.reasoning_details)) {
     for (const item of delta.reasoning_details) {
       if (typeof item?.text === 'string' && item.text) text += item.text;
     }
@@ -252,7 +264,7 @@ function extractReasoningText(delta) {
   return text;
 }
 
-async function* sseEvents(body) {
+async function* sseEvents(body, meta = null) {
   let buffer = '';
   for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
     buffer += chunk;
@@ -267,7 +279,10 @@ async function* sseEvents(body) {
       if (!dataLines.length) continue;
       const data = dataLines.join('\n').trim();
       if (!data) continue;
-      if (data === '[DONE]') return;
+      if (data === '[DONE]') {
+        if (meta) meta.sawDone = true;
+        return;
+      }
       yield JSON.parse(data);
     }
   }
@@ -278,7 +293,11 @@ async function* sseEvents(body) {
       .filter(line => line === 'data' || line.startsWith('data:'))
       .map(line => line.slice(5).replace(/^ /, ''));
     const data = dataLines.join('\n').trim();
-    if (data && data !== '[DONE]') yield JSON.parse(data);
+    if (data === '[DONE]') {
+      if (meta) meta.sawDone = true;
+    } else if (data) {
+      yield JSON.parse(data);
+    }
   }
 }
 
@@ -350,9 +369,10 @@ export async function readOpenAiStream(response, onText, onUsage) {
   let visibleText = '';
   let thoughtText = '';
   let finishReason = null;
+  const sseMeta = { sawDone: false };
   const toolCallsByIndex = new Map();
 
-  for await (const event of sseEvents(response.body)) {
+  for await (const event of sseEvents(response.body, sseMeta)) {
     if (event?.error) {
       throw Error(event.error.message || 'Backend stream failed.');
     }
@@ -375,7 +395,11 @@ export async function readOpenAiStream(response, onText, onUsage) {
 
       if (Array.isArray(delta.tool_calls)) {
         for (const tc of delta.tool_calls) {
-          const idx = Number.isInteger(tc.index) ? tc.index : toolCallsByIndex.size;
+          const idx = Number.isInteger(tc.index)
+            ? tc.index
+            : ((tc.id || tc.function?.name || toolCallsByIndex.size === 0)
+                ? toolCallsByIndex.size
+                : toolCallsByIndex.size - 1);
           let entry = toolCallsByIndex.get(idx);
           if (!entry) {
             entry = { id: '', name: '', arguments: '' };
@@ -393,6 +417,9 @@ export async function readOpenAiStream(response, onText, onUsage) {
 
   if (finishReason === 'content_filter') {
     throw Error('Backend blocked the response due to content filter.');
+  }
+  if (!finishReason && !sseMeta.sawDone) {
+    throw Error('Backend stream ended before the response was complete.');
   }
 
   const parts = [];

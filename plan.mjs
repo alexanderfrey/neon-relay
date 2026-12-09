@@ -1,7 +1,17 @@
-import { readFile, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 
 export const defaultPlanRelPath = '.neon/plan.md';
+export const autoPlanModes = ['on', 'ask', 'off'];
+
+export function normalizeAutoPlanMode(value, fallback = 'on') {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (!raw) return fallback;
+  if (raw === 'on' || raw === 'auto' || raw === '1' || raw === 'true' || raw === 'yes') return 'on';
+  if (raw === 'ask' || raw === 'prompt' || raw === 'confirm') return 'ask';
+  if (raw === 'off' || raw === '0' || raw === 'false' || raw === 'no' || raw === 'disabled') return 'off';
+  return fallback;
+}
 
 export function resolvePlanPath(workspace, relPath = defaultPlanRelPath) {
   return join(workspace, relPath);
@@ -86,6 +96,61 @@ export async function readPlanFile(workspace, relPath = defaultPlanRelPath) {
     relPath,
     raw,
     ...parsePlanMarkdown(raw),
+  };
+}
+
+export function formatPlanMarkdown({ title = 'Action Plan', objective = '', guardrails = [], milestones = [] } = {}) {
+  const cleanTitle = String(title || 'Action Plan').replace(/^Plan:\s*/i, '').trim() || 'Action Plan';
+  const cleanObjective = String(objective || '').trim() || `Complete all milestones for ${cleanTitle}.`;
+  const cleanGuardrails = Array.isArray(guardrails)
+    ? guardrails.map(g => String(g || '').trim()).filter(Boolean)
+    : [];
+  const effectiveGuardrails = cleanGuardrails.length
+    ? cleanGuardrails
+    : [
+        'Do not commit, push, or perform destructive actions unless explicitly requested.',
+        'Verify each milestone with concrete checks before marking it [x].',
+        'Work through milestones sequentially without pausing for routine confirmations.',
+      ];
+
+  const lines = [
+    `# Plan: ${cleanTitle}`,
+    '',
+    '## Objective',
+    cleanObjective,
+    '',
+    '## Guardrails',
+    ...effectiveGuardrails.map(g => `- ${g}`),
+    '',
+    '## Milestones',
+    '',
+  ];
+
+  milestones.forEach((m, idx) => {
+    const step = typeof m === 'string' ? m.trim() : String(m?.step || '').trim();
+    if (!step) return;
+    const numbered = /^\d+\.\s+/.test(step) ? step : `${idx + 1}. ${step}`;
+    lines.push(`- [ ] ${numbered}`);
+    const verify = typeof m === 'object' && m?.verify ? String(m.verify).trim() : '';
+    const ifBlocked = typeof m === 'object' && m?.ifBlocked ? String(m.ifBlocked).trim() : '';
+    if (verify) lines.push(`  - Verify: ${verify}`);
+    if (ifBlocked) lines.push(`  - If blocked: ${ifBlocked}`);
+  });
+
+  lines.push('', '## Progress Log', '- _Not started yet._', '');
+  return lines.join('\n');
+}
+
+export async function writePlanFile(workspace, markdown, relPath = defaultPlanRelPath) {
+  const filePath = resolvePlanPath(workspace, relPath);
+  await mkdir(dirname(filePath), { recursive: true });
+  const text = String(markdown ?? '');
+  await writeFile(filePath, text, 'utf8');
+  return {
+    path: filePath,
+    relPath,
+    raw: text,
+    ...parsePlanMarkdown(text),
   };
 }
 
@@ -181,6 +246,7 @@ export function parsePlanCommand(rawArg = '') {
   if (first === 'pause' || first === 'stop') return { action: 'pause', arg: rest };
   if (first === 'edit' || first === 'update') return { action: 'edit', arg: rest };
   if (first === 'clear' || first === 'delete' || first === 'rm') return { action: 'clear', arg: rest };
+  if (first === 'auto' || first === 'auto-plan') return { action: 'auto', arg: rest };
   if (first === 'new' || first === 'create' || first === 'draft') return { action: 'draft', arg: rest };
   return { action: 'draft', arg: trimmed };
 }
@@ -239,7 +305,7 @@ export function createPlanRunner({
   function enqueueNext(plan) {
     const next = plan.next;
     if (!next) return false;
-    const attemptKey = `${next.lineNumber}:${next.text}`;
+    const attemptKey = `${next.index}:${next.text}`;
     if (attemptKey === lastAttemptKey) {
       sameAttemptCount++;
       if (sameAttemptCount > maxSameMilestoneAttempts) {

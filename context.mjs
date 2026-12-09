@@ -180,6 +180,7 @@ export function emptyContext() {
 }
 
 export function reportedTokens(usage) {
+  if (!usage || typeof usage !== 'object') return null;
   // Hidden reasoning is billed but does not become an ordinary replayed reply.
   const reported = Number.isSafeInteger(usage.promptTokenCount)
     ? usage.promptTokenCount + (usage.candidatesTokenCount || 0)
@@ -208,7 +209,9 @@ export function contextBar({ tokens }, columns = 80, threshold = compressionThre
 }
 
 function summaryPlan({ contents, hasSummary }) {
+  if (!Array.isArray(contents) || !contents.length) return null;
   const request = contents.findLastIndex(message => message.role === 'user' && !message.parts.some(p => p.functionResponse));
+  if (request < 0) return { prefix: contents, keep: [] };
   const recent = contents.slice(request);
   const summaryLength = hasSummary ? 2 : 0;
   // Keep the latest ordinary turn intact when it leaves substantial headroom.

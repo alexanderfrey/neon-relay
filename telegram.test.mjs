@@ -1834,3 +1834,141 @@ test('relay supports /plan draft, status, autonomous run, quiet milestone update
   assert.ok(api.sent.some(m => m.text.includes('Plan 1/2 (50%)') && m.extra?.disable_notification === true));
   assert.ok(api.sent.some(m => m.text.includes('Plan Complete: Overnight Run') && !m.extra?.disable_notification));
 });
+
+test('relay /audit export supports edit-steps and preference formats, and /clear & /compact refresh hybrid phase', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-export-fmt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const auditPath = join(dir, 'sess.jsonl');
+  const audit = createAuditLogger({ filePath: auditPath, sessionId: 'tg-exp-1' });
+  audit.record('session.start', { model: 'gemini-4-neon', workspace: dir });
+  audit.record('turn.start', { parts: [{ text: 'Edit file' }] }, { turnId: 1 });
+  audit.record('turn.end', { status: 'completed', replyText: 'Done' }, { turnId: 1 });
+  await audit.flush();
+
+  const api = createFakeTelegramApi();
+  const phaseUpdates = [];
+  let ctxTokens = 5000;
+  const session = {
+    workspace: dir,
+    model: 'gemini-4-neon',
+    provider: 'gemini',
+    bgCompactor: { awaitPending: async () => {} },
+    getContext: () => ({ contents: [], tokens: ctxTokens }),
+    getUsage: () => ({ requests: 1, inputTokens: 100, cachedTokens: 0, outputTokens: 20, thoughtTokens: 0, totalTokens: 120, costUsd: null }),
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    resetContext: () => { ctxTokens = 0; },
+    compactNow: async () => { ctxTokens = 800; return { compacted: true, before: 5000, after: 800 }; },
+    settings: () => ({ model: 'gemini-4-neon', provider: 'gemini' }),
+    async turn() { return { replyText: 'ok', rounds: 1, toolCalls: 0, context: { contents: [], tokens: ctxTokens } }; },
+  };
+
+  const relay = createTelegramRelay({
+    api,
+    session,
+    audit,
+    allowedUsers: new Set(['42']),
+    onPhase: (phase, ctx) => phaseUpdates.push({ phase, tokens: ctx?.tokens }),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({ update_id: 801, message: { chat: { id: 42 }, from: { id: 42 }, text: '/audit export edit-steps' } });
+  assert.match(api.sent.at(-1).text, /Exported \d+ edit-steps/);
+
+  await relay.handleUpdate({ update_id: 802, message: { chat: { id: 42 }, from: { id: 42 }, text: '/audit export preference' } });
+  assert.match(api.sent.at(-1).text, /Exported \d+ preference/);
+
+  await relay.handleUpdate({ update_id: 803, message: { chat: { id: 42 }, from: { id: 42 }, text: '/compact' } });
+  assert.ok(phaseUpdates.some(p => p.phase === null && p.tokens === 800));
+
+  await relay.handleUpdate({ update_id: 804, message: { chat: { id: 42 }, from: { id: 42 }, text: '/clear' } });
+  assert.ok(phaseUpdates.some(p => p.phase === null && p.tokens === 0));
+
+  await audit.close({ exitReason: 'normal' });
+});
+
+test('relay auto-starts planRunner when a turn triggers start_plan and supports /plan auto [on|ask|off]', async t => {
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tg-autoplan-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const api = createFakeTelegramApi();
+  let autoPlanMode = 'on';
+  let milestoneRuns = 0;
+  const session = {
+    workspace: dir,
+    model: 'gemini-4-neon',
+    provider: 'gemini',
+    bgCompactor: { awaitPending: async () => {} },
+    getContext: () => ({ contents: [], tokens: 100 }),
+    getUsage: () => ({ requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0, costUsd: null }),
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getAutoPlan: () => autoPlanMode,
+    setAutoPlan: next => { autoPlanMode = next; return autoPlanMode; },
+    settings: () => ({ model: 'gemini-4-neon', provider: 'gemini' }),
+    async turn(parts, _sig, meta) {
+      const txt = parts[0]?.text || '';
+      if (!meta?.planAutonomous && /go ahead/i.test(txt)) {
+        await mkdir(join(dir, '.neon'), { recursive: true });
+        await writeFile(join(dir, '.neon', 'plan.md'), '# Plan: Auto Improvements\n\n- [ ] 1. Step A\n- [ ] 2. Step B\n');
+        return {
+          turnId: 1,
+          replyText: 'Created a 2-step plan — starting now.',
+          rounds: 1,
+          toolCalls: 1,
+          shellCommands: 0,
+          context: { contents: [], tokens: 120 },
+          usage: session.getUsage(),
+          autoPlanStarted: { title: 'Auto Improvements', total: 2, relPath: '.neon/plan.md' },
+        };
+      }
+      milestoneRuns++;
+      await writeFile(
+        join(dir, '.neon', 'plan.md'),
+        milestoneRuns === 1
+          ? '# Plan: Auto Improvements\n\n- [x] 1. Step A\n- [ ] 2. Step B\n'
+          : '# Plan: Auto Improvements\n\n- [x] 1. Step A\n- [x] 2. Step B\n',
+      );
+      return {
+        turnId: 1 + milestoneRuns,
+        replyText: `Completed milestone ${milestoneRuns}`,
+        rounds: 1,
+        toolCalls: 0,
+        shellCommands: 0,
+        context: { contents: [], tokens: 140 },
+        usage: session.getUsage(),
+      };
+    },
+  };
+
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // Toggle /plan auto via Telegram command
+  await relay.handleUpdate({ update_id: 901, message: { chat: { id: 42 }, from: { id: 42 }, text: '/plan auto ask' } });
+  assert.equal(autoPlanMode, 'ask');
+  assert.match(api.sent.at(-1).text, /Auto-plan set to ask/);
+
+  await relay.handleUpdate({ update_id: 902, message: { chat: { id: 42 }, from: { id: 42 }, text: '/plan auto on' } });
+  assert.equal(autoPlanMode, 'on');
+
+  // Sending "great, go ahead" triggers start_plan -> planRunner automatically runs both milestones to 100%
+  await relay.handleUpdate({ update_id: 903, message: { chat: { id: 42 }, from: { id: 42 }, text: 'great, go ahead' } });
+  await relay.turnQueue.waitForIdle();
+  await new Promise(r => setTimeout(r, 25));
+  await relay.turnQueue.waitForIdle();
+
+  assert.equal(milestoneRuns, 2);
+  assert.ok(api.sent.some(m => m.text.includes('Auto-plan started:') && m.text.includes('Auto Improvements')));
+  assert.ok(api.sent.some(m => m.text.includes('Plan Complete: Auto Improvements')));
+});

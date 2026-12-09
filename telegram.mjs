@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { CancelledError, display, effortLevels, formatOfflineDuration, formatUsageDetail, formatUsageStats, isCancelled, truncateLabel } from './agent.mjs';
 import { defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext } from './audit.mjs';
 import { compressionThreshold, contextBar } from './context.mjs';
-import { buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
+import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { collectUsageStats, parseStatsArgs, renderTelegramUsageStats } from './stats.mjs';
 import { formatElapsedClock, summarizeBackgroundCommand, ui } from './terminal.mjs';
@@ -638,6 +638,11 @@ function formatToolStepLine(event) {
     if (event.tool === 'list_directory') return `• List <code>${escapeHtml(display(event.path))}</code> (${event.total} ${event.total === 1 ? 'entry' : 'entries'})`;
     if (event.tool === 'search_files') return `• Search <code>${escapeHtml(display(event.query || ''))}</code> (${event.totalMatches} ${event.filesOnly ? (event.totalMatches === 1 ? 'file' : 'files') : (event.totalMatches === 1 ? 'match' : 'matches')})`;
     if (event.tool === 'update_plan') return `• Plan updated (${event.done ?? 0}/${event.total ?? 0} done)`;
+    if (event.tool === 'start_plan') {
+      return event.started
+        ? `• Auto-plan created: <b>${escapeHtml(truncateLabel(display(event.title || ''), 48))}</b> (${event.total ?? 0} milestones)`
+        : `• Auto-plan skipped (${escapeHtml(event.reason || 'declined')})`;
+    }
     if (event.tool === 'delegate_explore') return `• Explore <i>${escapeHtml(truncateLabel(display(event.question || ''), 48))}</i> (${event.rounds ?? 0} rounds)`;
   }
   return null;
@@ -948,8 +953,9 @@ export function createTelegramRelay({
   }
 
   function formatPlanHtml(plan, snap) {
+    const autoMode = session.getAutoPlan?.() ?? 'on';
     if (!plan) {
-      return `No plan found at <code>${escapeHtml(defaultPlanRelPath)}</code>.\nUse <code>/plan &lt;goal&gt;</code> to draft one.`;
+      return `No plan found at <code>${escapeHtml(defaultPlanRelPath)}</code>.\n<i>Auto-plan: ${escapeHtml(autoMode)}</i> · Use <code>/plan &lt;goal&gt;</code> to draft one.`;
     }
     const bar = planBar(plan, 40);
     const stateTag = snap?.running
@@ -961,7 +967,7 @@ export function createTelegramRelay({
           : '📋 ready';
     const lines = [
       `<b>Plan:</b> ${escapeHtml(plan.title)} (${stateTag})`,
-      `<code>${escapeHtml(bar)}</code> (${plan.done}/${plan.total})`,
+      `<code>${escapeHtml(bar)}</code> (${plan.done}/${plan.total}) · <i>auto-plan: ${escapeHtml(autoMode)}</i>`,
     ];
     if (plan.milestones.length) {
       lines.push('');
@@ -1228,9 +1234,19 @@ export function createTelegramRelay({
     createCancelError: () => new CancelledError(),
     onQueued: onTaskQueued,
     run: runTask,
-    onComplete(result, item) {
+    async onComplete(result, item) {
       if (item?.planMilestone) {
         planRunner?.onMilestoneTurnComplete?.(item, result).catch(() => {});
+        return;
+      }
+      if (result?.autoPlanStarted && planRunner && !planRunner.running) {
+        const res = await planRunner.start({ chatId: item?.chatId ?? null });
+        if (res.ok) {
+          sendPlanNotification(
+            `🚀 <b>Auto-plan started:</b> ${escapeHtml(res.snapshot.title)}\n<code>${escapeHtml(planBar(res.snapshot, 40))}</code> (${res.snapshot.done}/${res.snapshot.total})`,
+            { silent: true, chatId: item?.chatId ?? null },
+          );
+        }
       }
     },
     onCancel(error, item) {
@@ -1363,16 +1379,13 @@ export function createTelegramRelay({
       }
       if (rawArg) {
         reviewer?.notifyUserActivity?.();
-        const item = turnQueue.enqueue({
+        // When busy, onTaskQueued notifies the chat; when idle, runTask posts the live status header.
+        turnQueue.enqueue({
           label: rawArg,
           parts: [{ text: rawArg }],
           inputSource: 'telegram',
           chatId,
         });
-        const pos = turnQueue.snapshot().pendingCount;
-        await api.sendMessage(chatId, pos > 0
-          ? `⏳ Queued #${pos} (Task #${item.id}) · ${truncateLabel(display(rawArg), 70)}`
-          : `▸ Started Task #${item.id} · ${truncateLabel(display(rawArg), 70)}`);
         return true;
       }
       const state = turnQueue.snapshot();
@@ -1394,6 +1407,7 @@ export function createTelegramRelay({
       await turnQueue.waitForIdle();
       session.resetContext();
       reviewer?.reset();
+      onPhase?.(null, session.getContext(), session.getUsage?.());
       await api.sendMessage(chatId, '✓ Conversation cleared.');
       return true;
     }
@@ -1531,6 +1545,7 @@ export function createTelegramRelay({
           const savedPct = res.before > 0 ? Math.max(0, Math.round((1 - res.after / res.before) * 100)) : 0;
           const msg = `✓ Context compacted · ${res.before.toLocaleString('en-US')} → ${res.after.toLocaleString('en-US')} tokens (-${savedPct}%)`;
           log(`[telegram] ${msg}`);
+          onPhase?.(null, session.getContext(), session.getUsage?.());
           await api.sendMessage(chatId, msg);
         } else if (res.reason === 'empty') {
           await api.sendMessage(chatId, 'Conversation is empty — nothing to compact.');
@@ -1839,6 +1854,25 @@ export function createTelegramRelay({
         await api.sendMessage(chatId, formatPlanHtml(plan, planRunner.snapshot()), { format: 'html' });
         return true;
       }
+      if (action === 'auto') {
+        if (!arg) {
+          const cur = session.getAutoPlan?.() ?? 'on';
+          await api.sendMessage(
+            chatId,
+            `Auto-plan: <b>${escapeHtml(cur)}</b>.\nUse <code>/plan auto [${autoPlanModes.join('|')}]</code> (on = auto-run, ask = confirm first, off = disable).`,
+            { format: 'html' },
+          );
+          return true;
+        }
+        const parsed = normalizeAutoPlanMode(arg, null);
+        if (!parsed) {
+          await api.sendMessage(chatId, `Invalid auto-plan mode. Use /plan auto [${autoPlanModes.join('|')}].`);
+          return true;
+        }
+        session.setAutoPlan?.(parsed);
+        await api.sendMessage(chatId, `✓ Auto-plan set to ${parsed}.`);
+        return true;
+      }
       if (action === 'pause') {
         const wasRunning = planRunner.pause();
         await api.sendMessage(chatId, wasRunning
@@ -1951,7 +1985,9 @@ export function createTelegramRelay({
         return true;
       }
       if (sub === 'export') {
-        const format = (argsList[0] === 'shell' || argsList[0] === 'trajectories') ? argsList[0] : 'trajectories';
+        const validFormats = new Set(['trajectories', 'shell', 'edit-steps', 'preference']);
+        const requested = (argsList[0] || '').toLowerCase();
+        const format = validFormats.has(requested) ? requested : 'trajectories';
         const targetOut = defaultExportPath(audit.filePath, format);
         try {
           await audit.flush();
@@ -1962,7 +1998,7 @@ export function createTelegramRelay({
         }
         return true;
       }
-      await api.sendMessage(chatId, 'Use /audit [status|on|off|tag <label> [note]|note <text>|export [trajectories|shell]].');
+      await api.sendMessage(chatId, 'Use /audit [status|on|off|tag <label> [note]|note <text>|export [trajectories|shell|edit-steps|preference]].');
       return true;
     }
 
@@ -2397,6 +2433,7 @@ export function createTelegramRelay({
     pendingApprovals.clear();
     for (const pending of pendingQuestions.values()) pending.cancel();
     pendingQuestions.clear();
+    pendingResumes.clear();
     if (!externalQueue) {
       turnQueue.cancelActive({ clearQueue: true });
       await turnQueue.waitForIdle();

@@ -29,7 +29,7 @@ import {
 import { captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, resolveAuditTarget } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
-import { buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
+import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
 import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
 import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
@@ -413,6 +413,8 @@ async function main() {
       audit,
       initialEffort,
       initialAutoApprove,
+      initialAutoPlan: normalizeAutoPlanMode(getConfigValue(['NEON_AUTO_PLAN'], process.env, localEnv), 'on'),
+      isPlanRunning: () => Boolean(relay?.planRunner?.running),
       initialContext: resumedSession?.context ?? null,
       initialPlan: resumedSession?.plan ?? [],
       postEditCheck: !/^(?:0|false|no|off)$/i.test(getConfigValue(['NEON_POST_EDIT_CHECK'], process.env, localEnv) || '1'),
@@ -422,6 +424,7 @@ async function main() {
       })(),
       enableBackgroundCompaction: true,
       shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
+      offlineWaitMs: parseOfflineWaitMs(getConfigValue(['NEON_OFFLINE_WAIT_SECONDS'], process.env, localEnv)),
       pricing,
       onBackgroundExit(info) {
         relay?.notifyBackgroundExit?.(info);
@@ -521,6 +524,7 @@ async function main() {
       process.off('SIGINT', onStop);
       process.off('SIGTERM', onStop);
       await relay.shutdown();
+      session.detachBackgroundJobs?.();
       reviewer.cancel();
       await reviewer.waitForIdle();
       const finalEnv = audit.enabled ? await captureEnvironment(workspace).catch(() => null) : null;
@@ -813,6 +817,10 @@ async function main() {
     audit,
     initialEffort,
     initialAutoApprove,
+    initialAutoPlan: interactiveChat
+      ? normalizeAutoPlanMode(getConfigValue(['NEON_AUTO_PLAN'], process.env, localEnv), 'on')
+      : 'off',
+    isPlanRunning: () => Boolean(planRunner?.running),
     initialContext: resumedSession?.context ?? null,
     initialPlan: resumedSession?.plan ?? [],
     postEditCheck: !/^(?:0|false|no|off)$/i.test(getConfigValue(['NEON_POST_EDIT_CHECK'], process.env, localEnv) || '1'),
@@ -1709,7 +1717,7 @@ async function main() {
       if (result.turnSummary) {
         reviewer?.recordTurn(result.turnSummary, { inputSource: turnMeta.inputSource || (chat ? 'interactive' : 'cli') });
       }
-      return result.repliedAny;
+      return { replied: result.repliedAny, autoPlanStarted: result.autoPlanStarted || null };
     } catch (error) {
       stopAllToolProgress();
       panel?.collapse({ status: isCancelled(error, signal) ? 'cancelled' : 'error' });
@@ -1870,25 +1878,39 @@ async function main() {
         return res;
       }
       await settleBackgroundCompact(signal);
-      const replied = await runLocalTurn(item.parts, signal, {
+      const localRes = await runLocalTurn(item.parts, signal, {
         taskId: item.id,
         label: item.label,
         showPanelLabel: Boolean(item._wasQueued),
         inputSource: item.inputSource || 'interactive',
         planAutonomous: Boolean(item.planAutonomous),
       });
-      if (replied) {
+      if (localRes.replied) {
         log('');
         if (process.stderr.isTTY) {
           log(formatTurnDivider(process.stderr));
           log('');
         }
       }
-      return { replied };
+      return localRes;
     },
-    onComplete(result, item) {
+    async onComplete(result, item) {
       if (item?.planMilestone) {
         planRunner?.onMilestoneTurnComplete?.(item, result).catch(() => {});
+        return;
+      }
+      if (result?.autoPlanStarted && planRunner && !planRunner.running) {
+        const res = await planRunner.start({ chatId: item?.chatId ?? null });
+        if (res.ok) {
+          log(`  ${ui.accent('▸ Auto-plan started')}  ${ui.strong(res.snapshot.title)}  ${ui.mint(planBar(res.snapshot, 40))} ${ui.muted(`(${res.snapshot.done}/${res.snapshot.total})`)}`);
+          if (item?.chatId !== undefined) {
+            const escHtml = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            telegramRelay?.sendPlanNotification?.(
+              `🚀 <b>Auto-plan started:</b> ${escHtml(res.snapshot.title)}\n<code>${escHtml(planBar(res.snapshot, 40))}</code> (${res.snapshot.done}/${res.snapshot.total})`,
+              { silent: true, chatId: item.chatId },
+            );
+          }
+        }
       }
     },
     onCancel(error, item) {
@@ -2213,23 +2235,24 @@ async function main() {
       lastIdleInterrupt = 0;
       const line = rawLine.trim();
       if (!line) continue;
-      if (historyFile && line !== '/exit') {
+      const lineLower = line.toLowerCase();
+      if (historyFile && lineLower !== '/exit') {
         appendPromptHistory(historyFile, line, { redact });
       }
-      if (line === '/exit') {
+      if (lineLower === '/exit') {
         exitReason = 'exit_command';
         turnQueue.cancelActive({ clearQueue: true });
         break;
       }
-      if (line === '/help') { log(helpText(process.stderr)); continue; }
-      if (line.toLowerCase() === '/version') {
+      if (lineLower === '/help') { log(helpText(process.stderr)); continue; }
+      if (lineLower === '/version') {
         const ver = readLocalVersion();
         const mode = detectInstallMode();
         log(`${ui.accent('◆ Neon')}  ${ui.strong(`v${ver}`)}  ${ui.muted(`· ${mode} · node ${process.version} · ${process.platform}/${process.arch}`)}`);
         log('  ' + ui.muted(`model · ${activeModel} (${provider}) · workspace · ${display(workspace)} · /update to check releases`));
         continue;
       }
-      if (line === '/status') {
+      if (lineLower === '/status') {
         const q = turnQueue.snapshot();
         const ctx = session.getContext();
         const s = audit.stats();
@@ -2282,7 +2305,7 @@ async function main() {
         }));
         continue;
       }
-      if (line === '/cancel') {
+      if (lineLower === '/cancel') {
         const { cancelledActive, clearedQueued } = turnQueue.cancelActive({ clearQueue: true });
         const cancelledReview = Boolean(reviewer?.cancel());
         if (!cancelledActive && !clearedQueued && !cancelledReview) {
@@ -2431,8 +2454,9 @@ async function main() {
         if (action === 'status') {
           const plan = await readPlanFile(workspace);
           const snap = planRunner?.snapshot();
+          const autoMode = session.getAutoPlan?.() ?? 'on';
           if (!plan) {
-            log('  ' + ui.muted(`No plan found at ${defaultPlanRelPath}. Run /plan <goal> to draft one.`));
+            log('  ' + ui.muted(`No plan found at ${defaultPlanRelPath}. Run /plan <goal> to draft one · auto-plan: ${autoMode}.`));
           } else {
             const stateLabel = snap?.running
               ? ui.success('running')
@@ -2441,7 +2465,7 @@ async function main() {
                 : plan.completed
                   ? ui.success('completed')
                   : ui.muted('ready');
-            log(`  ${ui.accent('Plan')}  ${ui.strong(plan.title)}  ${ui.muted('·')} ${stateLabel}  ${ui.mint(planBar(plan, 40))} ${ui.muted(`(${plan.done}/${plan.total})`)}`);
+            log(`  ${ui.accent('Plan')}  ${ui.strong(plan.title)}  ${ui.muted('·')} ${stateLabel}  ${ui.mint(planBar(plan, 40))} ${ui.muted(`(${plan.done}/${plan.total}) · auto-plan: ${autoMode}`)}`);
             for (const m of plan.milestones.slice(0, 14)) {
               const mark = m.status === 'done'
                 ? ui.success('✓')
@@ -2462,6 +2486,26 @@ async function main() {
                 ? 'All milestones done. Use /plan clear or /plan <new goal>.'
                 : 'Use /plan run to execute autonomously, /plan edit <note> to refine, or /review to critique.'));
           }
+          continue;
+        }
+        if (action === 'auto') {
+          if (!arg) {
+            const cur = session.getAutoPlan?.() ?? 'on';
+            const desc = cur === 'on'
+              ? 'automatically creates & runs .neon/plan.md when you approve multi-step proposals'
+              : cur === 'ask'
+                ? 'asks with clickable options before creating & running an auto-plan'
+                : 'disabled (agent executes directly unless you run /plan)';
+            log('  ' + ui.accent('Auto-plan') + '  ' + ui.strong(cur) + '  ' + ui.muted(`· ${desc} · /plan auto [${autoPlanModes.join('|')}]`));
+            continue;
+          }
+          const parsed = normalizeAutoPlanMode(arg, null);
+          if (!parsed) {
+            log(ui.error('Error') + `  Invalid auto-plan mode "${display(arg)}". Use /plan auto [${autoPlanModes.join('|')}].`);
+            continue;
+          }
+          session.setAutoPlan?.(parsed);
+          log(ui.success('✓') + ` Auto-plan set to ${ui.strong(parsed)}.`);
           continue;
         }
         if (action === 'pause') {
@@ -2569,8 +2613,10 @@ async function main() {
         if (sub === 'export') {
           let format = 'trajectories';
           let outPath = null;
-          if (argsList[0] === 'trajectories' || argsList[0] === 'shell') {
-            format = argsList[0];
+          const validFormats = new Set(['trajectories', 'shell', 'edit-steps', 'preference']);
+          const firstArg = (argsList[0] || '').toLowerCase();
+          if (validFormats.has(firstArg)) {
+            format = firstArg;
             outPath = argsList.slice(1).join(' ').trim() || null;
           } else if (argsList.length) {
             outPath = argsList.join(' ').trim();
@@ -2585,7 +2631,7 @@ async function main() {
           }
           continue;
         }
-        log(ui.error('Error') + '  Use /audit [status|on|off|tag <label> [note]|export [trajectories|shell] [path]].');
+        log(ui.error('Error') + '  Use /audit [status|on|off|tag <label> [note]|export [trajectories|shell|edit-steps|preference] [path]].');
         continue;
       }
       const compactCmd = line.match(/^\/compact(?:\s+([\s\S]+))?$/i);

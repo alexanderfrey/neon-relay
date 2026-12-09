@@ -9,11 +9,14 @@ import {
   clearPlanFile,
   createPlanRunner,
   defaultPlanRelPath,
+  formatPlanMarkdown,
+  normalizeAutoPlanMode,
   parsePlanCommand,
   parsePlanMarkdown,
   planBar,
   readPlanFile,
   resolvePlanPath,
+  writePlanFile,
 } from './plan.mjs';
 
 test('parsePlanMarkdown extracts title, milestone statuses, percent, and ignores fenced code blocks', () => {
@@ -137,9 +140,12 @@ test('createPlanRunner executes milestones sequentially, tracks progress, and pa
     maxSameMilestoneAttempts: 2,
   });
   await runner2.start();
+  // Even if lines are inserted above the unchecked milestone, shifting its line number, loop guard still triggers
+  await writeFile(planPath, '# Plan: Loop Test\n\nExtra note\n\n- [ ] 1. Unchecked step\n');
   await runner2.onMilestoneTurnComplete(stuckQueue[0], {});
   assert.equal(runner2.running, true);
   assert.equal(stuckQueue.length, 2);
+  await writeFile(planPath, '# Plan: Loop Test\n\nExtra note\nAnother note\n\n- [ ] 1. Unchecked step\n');
   await runner2.onMilestoneTurnComplete(stuckQueue[1], {});
   assert.equal(runner2.running, false);
   assert.equal(runner2.paused, true);
@@ -157,4 +163,39 @@ test('createPlanRunner executes milestones sequentially, tracks progress, and pa
     relPath: defaultPlanRelPath,
   });
   assert.match(mp, /AUTONOMOUS PLAN EXECUTION — Milestone 1\/4 \(25% complete\)/);
+});
+
+test('normalizeAutoPlanMode, parsePlanCommand auto, formatPlanMarkdown, and writePlanFile round-trip cleanly', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-plan-fmt-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  assert.equal(normalizeAutoPlanMode('on'), 'on');
+  assert.equal(normalizeAutoPlanMode('1'), 'on');
+  assert.equal(normalizeAutoPlanMode('ask'), 'ask');
+  assert.equal(normalizeAutoPlanMode('confirm'), 'ask');
+  assert.equal(normalizeAutoPlanMode('off'), 'off');
+  assert.equal(normalizeAutoPlanMode('0'), 'off');
+  assert.equal(normalizeAutoPlanMode('bogus', null), null);
+  assert.deepEqual(parsePlanCommand('auto ask'), { action: 'auto', arg: 'ask' });
+  assert.deepEqual(parsePlanCommand('auto'), { action: 'auto', arg: '' });
+
+  const md = formatPlanMarkdown({
+    title: 'Refactor API',
+    objective: 'Clean up handlers and add tests.',
+    guardrails: ['Leave uncommitted', 'Run npm test'],
+    milestones: [
+      { step: 'Split router', verify: 'npm run check', ifBlocked: 'Log blockers' },
+      { step: 'Add unit tests', verify: 'npm test' },
+    ],
+  });
+  const written = await writePlanFile(dir, md);
+  assert.equal(written.title, 'Refactor API');
+  assert.equal(written.total, 2);
+  assert.equal(written.done, 0);
+  assert.equal(written.milestones[0].text, '1. Split router');
+  assert.equal(written.milestones[1].text, '2. Add unit tests');
+
+  const reread = await readPlanFile(dir);
+  assert.equal(reread.title, 'Refactor API');
+  assert.equal(reread.total, 2);
 });

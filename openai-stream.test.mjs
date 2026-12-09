@@ -417,3 +417,63 @@ test('OpenRouter Anthropic prompt caching attaches cache_control breakpoints, fa
   await session.compactNow();
   assert.equal(seenBodies[2].model, 'google/gemini-2.5-flash');
 });
+
+test('toOpenAiMessages preserves mid-turn steering text attached alongside functionResponse parts', () => {
+  const contents = [
+    { role: 'user', parts: [{ text: 'Check files' }] },
+    { role: 'model', parts: [{ functionCall: { id: 'call_1', name: 'read_file', args: { path: 'a.txt' } } }] },
+    {
+      role: 'user',
+      parts: [
+        { functionResponse: { id: 'call_1', name: 'read_file', response: { text: 'abc' } } },
+        { text: '[Mid-turn user steering]: Also inspect b.txt' },
+      ],
+    },
+  ];
+  const messages = toOpenAiMessages(contents, 'Sys');
+  assert.equal(messages[3].role, 'tool');
+  assert.equal(messages[3].tool_call_id, 'call_1');
+  assert.equal(messages[4].role, 'user');
+  assert.equal(messages[4].content, '[Mid-turn user steering]: Also inspect b.txt');
+});
+
+test('readOpenAiStream deduplicates OpenRouter reasoning fields, handles indexless tool chunks, and rejects premature EOF', async () => {
+  // 1. OpenRouter sends both delta.reasoning and delta.reasoning_details with the same text
+  const dupRes = makeOpenAiSse([
+    {
+      choices: [{
+        delta: {
+          reasoning: 'Step 1.',
+          reasoning_details: [{ type: 'reasoning.text', text: 'Step 1.' }],
+        },
+      }],
+    },
+    { choices: [{ delta: { content: 'OK' }, finish_reason: 'stop' }] },
+    '[DONE]',
+  ]);
+  const dupOut = await readOpenAiStream(dupRes, () => {}, () => {});
+  assert.deepEqual(dupOut.parts, [
+    { thought: true, text: 'Step 1.' },
+    { text: 'OK' },
+  ]);
+
+  // 2. Indexless tool call continuation chunks append to the active tool call
+  const idxRes = makeOpenAiSse([
+    { choices: [{ delta: { tool_calls: [{ id: 'c_no_idx', function: { name: 'read_file', arguments: '{"path":' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ function: { arguments: '"a.txt"}' } }] }, finish_reason: 'tool_calls' }] },
+    '[DONE]',
+  ]);
+  const idxOut = await readOpenAiStream(idxRes, () => {}, () => {});
+  assert.deepEqual(idxOut.parts, [
+    { functionCall: { id: 'c_no_idx', name: 'read_file', args: { path: 'a.txt' } } },
+  ]);
+
+  // 3. Premature EOF (neither finish_reason nor [DONE]) throws a retryable stream error
+  const truncatedRes = makeOpenAiSse([
+    { choices: [{ delta: { content: 'Partial reply cut off...' } }] },
+  ]);
+  await assert.rejects(
+    readOpenAiStream(truncatedRes, () => {}, () => {}),
+    /stream ended before the response was complete/i,
+  );
+});

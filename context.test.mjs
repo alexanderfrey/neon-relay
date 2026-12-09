@@ -10,6 +10,7 @@ import {
   effectiveCompactionThreshold,
   emptyContext,
   pruneStaleToolOutputs,
+  reportedTokens,
   transcriptParts,
 } from './context.mjs';
 
@@ -217,4 +218,25 @@ test('effectiveCompactionThreshold reserves output headroom and pruneStaleToolOu
   assert.match(pruned.contents[4].parts[0].functionResponse.response.stdout, /pruned .* chars from earlier shell stdout/);
   // Recent read_file remained completely verbatim
   assert.equal(pruned.contents.at(-1).parts[0].functionResponse.response.text, bigFileText);
+});
+
+test('reportedTokens guards nullish input and compactNow handles histories without an ordinary user message', async () => {
+  assert.equal(reportedTokens(null), null);
+  assert.equal(reportedTokens(undefined), null);
+
+  // History containing only a model + tool-response exchange (no ordinary user prompt)
+  const weird = {
+    contents: [call, result],
+    tokens: 5000,
+    upperBound: 5000,
+    estimated: false,
+    hasSummary: false,
+  };
+  const res = await compactNow(weird, {
+    count: async () => 120,
+    summarize: async () => 'Compacted tool exchange',
+  });
+  assert.equal(res.compacted, true);
+  assert.equal(res.context.hasSummary, true);
+  assert.ok(res.context.contents.every(Boolean));
 });

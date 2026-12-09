@@ -308,3 +308,23 @@ test('collectUsageStats counts agentic training samples and renders them in CLI,
   const tg = renderTelegramUsageStats(stats, { weeks: 12 });
   assert.match(tg, /<b>Training:<\/b> 5 samples \(1 trajectory · 1 shell · 2 edits · 1 pref\) · 1 tagged/);
 });
+
+test('collectUsageStats counts declined_approval preference pairs when follow-up decision is approved_always or auto_approved', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-approval-pref-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const auditFile = join(dir, 'session-approval.jsonl');
+  const lines = [
+    { schema: auditSchemaVersion, sessionId: 's-app', ts: '2026-03-16T10:00:00.000Z', type: 'session.start', data: { model: 'gemini-4-neon' } },
+    { schema: auditSchemaVersion, sessionId: 's-app', ts: '2026-03-16T10:00:01.000Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run cmd' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-app', ts: '2026-03-16T10:00:02.000Z', type: 'model.response', turnId: 1, round: 1, data: {} },
+    { schema: auditSchemaVersion, sessionId: 's-app', ts: '2026-03-16T10:00:03.000Z', type: 'tool.approval', turnId: 1, round: 1, data: { decision: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 's-app', ts: '2026-03-16T10:00:04.000Z', type: 'model.response', turnId: 1, round: 2, data: {} },
+    { schema: auditSchemaVersion, sessionId: 's-app', ts: '2026-03-16T10:00:05.000Z', type: 'tool.approval', turnId: 1, round: 2, data: { decision: 'approved_always' } },
+    { schema: auditSchemaVersion, sessionId: 's-app', ts: '2026-03-16T10:00:06.000Z', type: 'turn.end', turnId: 1, data: { status: 'completed' } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n';
+  await writeFile(auditFile, lines, 'utf8');
+
+  const stats = await collectUsageStats({ auditDirs: [dir], now: new Date('2026-03-16T12:00:00.000Z'), utc: true });
+  assert.equal(stats.training.preferencePairs, 1);
+});

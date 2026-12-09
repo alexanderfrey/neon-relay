@@ -152,3 +152,21 @@ test('onStart fires immediately with wasQueued=false and later with wasQueued=tr
     'state:idle:0',
   ]);
 });
+
+test('errors thrown inside onError or onCancel callbacks do not halt draining subsequent queued turns', async () => {
+  const completed = [];
+  const queue = createTurnQueue({
+    async run(item) {
+      if (item.label === 'fail') throw Error('turn failed');
+      completed.push(item.label);
+    },
+    async onError() {
+      throw Error('callback exploded');
+    },
+  });
+
+  queue.enqueue({ label: 'fail', parts: [] });
+  queue.enqueue({ label: 'next', parts: [] });
+  await queue.waitForIdle();
+  assert.deepEqual(completed, ['next']);
+});

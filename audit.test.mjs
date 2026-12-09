@@ -1771,3 +1771,50 @@ test('createBackgroundProcessManager.wait supports matchRegex, sequential waits,
   );
   mgr.stop(sleeper.id);
 });
+
+test('listAuditSessions and loadAuditSessionContext tolerate crash-truncated JSONL lines and chain --resume parents', async t => {
+  const { listAuditSessions, loadAuditSessionContext } = await import('./audit.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'neon-audit-resilient-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const ws = join(dir, 'ws');
+  await mkdir(ws, { recursive: true });
+  const auditDir = join(dir, 'audits');
+  await mkdir(auditDir, { recursive: true });
+
+  // 1. Corrupt/truncated file in the audit directory must not break listing or loading valid sessions
+  await writeFile(join(auditDir, '2026-04-01_00-00-00Z_corrupt.jsonl'), '{"type":"session.start","data":{}\n{"broken":', 'utf8');
+
+  // 2. Parent session with 1 turn + trailing truncated line from a simulated crash
+  const parentPath = join(auditDir, '2026-04-02_00-00-00Z_parent11.jsonl');
+  const parentLines = [
+    JSON.stringify({ schema: 'neon.audit.v1', sessionId: 'parent11', ts: '2026-04-02T00:00:00Z', type: 'session.start', data: { environment: { workspace: ws }, model: 'gemini-4-neon' } }),
+    JSON.stringify({ schema: 'neon.audit.v1', sessionId: 'parent11', ts: '2026-04-02T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Original prompt' }] } }),
+    JSON.stringify({ schema: 'neon.audit.v1', sessionId: 'parent11', ts: '2026-04-02T00:00:02Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Original answer' } }),
+    '{"schema":"neon.audit.v1","type":"turn.start","truncated',
+  ].join('\n');
+  await writeFile(parentPath, parentLines, 'utf8');
+
+  // 3. Child session started via CLI --resume (resumedFrom recorded on session.start)
+  const childPath = join(auditDir, '2026-04-03_00-00-00Z_child222.jsonl');
+  const childLines = [
+    JSON.stringify({
+      schema: 'neon.audit.v1',
+      sessionId: 'child222',
+      ts: '2026-04-03T00:00:00Z',
+      type: 'session.start',
+      data: { environment: { workspace: ws }, model: 'gemini-4-neon', resumedFrom: { filePath: parentPath, sessionId: 'parent11' } },
+    }),
+    JSON.stringify({ schema: 'neon.audit.v1', sessionId: 'child222', ts: '2026-04-03T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Follow-up prompt' }] } }),
+    JSON.stringify({ schema: 'neon.audit.v1', sessionId: 'child222', ts: '2026-04-03T00:00:02Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Follow-up answer' } }),
+  ].join('\n') + '\n';
+  await writeFile(childPath, childLines, 'utf8');
+
+  const sessions = await listAuditSessions({ defaultDir: auditDir, workspace: ws });
+  assert.equal(sessions.length, 2);
+
+  // Loading child222 should chain-restore parent11 history too!
+  const loaded = await loadAuditSessionContext('child222', { defaultDir: auditDir, workspace: ws });
+  const texts = loaded.context.contents.map(m => m.parts[0].text);
+  assert.deepEqual(texts, ['Original prompt', 'Original answer', 'Follow-up prompt', 'Follow-up answer']);
+});

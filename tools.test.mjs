@@ -670,3 +670,21 @@ test('planEditWorkspaceFile chooses distinctive anchor line and window when firs
     },
   );
 });
+
+test('deleteWorkspaceFile unlinks a workspace symlink without deleting its target file, and globToRegExp reports invalid ranges cleanly', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tools-symlink-del-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  await writeFile(join(dir, 'real.txt'), 'keep me\n');
+  await symlink(join(dir, 'real.txt'), join(dir, 'link.txt'));
+
+  const res = await deleteWorkspaceFile(dir, 'link.txt');
+  assert.equal(res.path, 'link.txt');
+  assert.equal(res.change, 'deleted');
+  // Target file must still exist intact!
+  assert.equal(await readFile(join(dir, 'real.txt'), 'utf8'), 'keep me\n');
+  await assert.rejects(() => readFile(join(dir, 'link.txt'), 'utf8'));
+
+  // Invalid character class range throws a clean glob error
+  assert.throws(() => globToRegExp('[z-a].js'), /Invalid glob pattern/);
+});

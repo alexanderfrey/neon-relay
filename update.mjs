@@ -10,7 +10,7 @@ import { gunzip } from 'node:zlib';
 
 const gunzipAsync = promisify(gunzip);
 
-export const fallbackVersion = '0.1.11';
+export const fallbackVersion = '0.1.12';
 export const defaultRepo = 'alexanderfrey/neon-relay';
 
 let cachedLocalVersion = null;
@@ -419,6 +419,9 @@ export async function applyUpdate(info, {
         }
       }
       binBuf = Buffer.concat(chunks, receivedBytes);
+      if (Number.isFinite(contentLen) && contentLen > 0 && receivedBytes !== contentLen) {
+        throw Error(`Truncated download for ${info.asset.name}: received ${receivedBytes} of ${contentLen} bytes.`);
+      }
       onProgress?.({
         stage: 'downloading',
         assetName: info.asset.name,
