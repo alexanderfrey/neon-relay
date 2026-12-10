@@ -1010,6 +1010,32 @@ export function createTelegramRelay({
     api.sendMessage(item.chatId, `❌ Error (task #${item.id}): ${msg}`).catch(() => {});
   }
 
+  function formatResumedTailHtml(loaded) {
+    const raw = String(loaded.lastReply || loaded.summaryPreview || '').replace(/\r\n/g, '\n').trim();
+    if (!raw) return '';
+    const allLines = raw.split('\n').filter(l => l.trim());
+    if (!allLines.length) return '';
+    const maxTailLines = 6;
+    const omitted = Math.max(0, allLines.length - maxTailLines);
+    const tail = allLines.slice(-maxTailLines).join('\n');
+    const clipped = tail.length > 480 ? '…' + tail.slice(-479) : tail;
+    const prefix = omitted > 0 ? `… (${omitted} earlier lines)\n` : '';
+    const heading = loaded.lastReply ? '<i>Last reply:</i>' : '<i>Summary tail:</i>';
+    return `${heading}\n<blockquote>${escapeHtml(display(prefix + clipped))}</blockquote>`;
+  }
+
+  function formatResumeDetailsHtml(loaded, shortId, ctx) {
+    const turnLabel = `${loaded.turnsRestored} ${loaded.turnsRestored === 1 ? 'turn' : 'turns'}${loaded.hadSummary ? ' + summary' : ''}`;
+    const tailBlock = formatResumedTailHtml(loaded);
+    return [
+      `<b>✓ Resumed session</b> <code>${escapeHtml(shortId)}</code>`,
+      `${escapeHtml(turnLabel)} · ~${ctx.tokens.toLocaleString('en-US')} tokens`,
+      ...(loaded.lastPrompt ? [`<i>Last prompt:</i> ${escapeHtml(truncateLabel(display(loaded.lastPrompt), 120))}`] : []),
+      ...(tailBlock ? [tailBlock] : []),
+      ...(loaded.plan?.length ? [`<i>Checklist:</i> ${loaded.plan.length} ${loaded.plan.length === 1 ? 'step' : 'steps'} restored`] : []),
+    ].join('\n');
+  }
+
   async function runTask(item, signal) {
     const { chatId } = item;
     if (chatId) lastChatId = chatId;
@@ -1592,13 +1618,7 @@ export function createTelegramRelay({
         const turnLabel = `${loaded.turnsRestored} ${loaded.turnsRestored === 1 ? 'turn' : 'turns'}${loaded.hadSummary ? ' + summary' : ''}`;
         const summaryMsg = `✓ Resumed session ${shortId} · ${turnLabel} · ~${ctx.tokens.toLocaleString('en-US')} tokens`;
         log(`[telegram] ${summaryMsg}`);
-        const detailLines = [
-          `<b>✓ Resumed session</b> <code>${escapeHtml(shortId)}</code>`,
-          `${escapeHtml(turnLabel)} · ~${ctx.tokens.toLocaleString('en-US')} tokens`,
-          ...(loaded.lastPrompt ? [`<i>Last prompt:</i> ${escapeHtml(truncateLabel(display(loaded.lastPrompt), 120))}`] : []),
-          ...(loaded.plan?.length ? [`<i>Checklist:</i> ${loaded.plan.length} ${loaded.plan.length === 1 ? 'step' : 'steps'} restored`] : []),
-        ];
-        await api.sendMessage(chatId, detailLines.join('\n'), { format: 'html' });
+        await api.sendMessage(chatId, formatResumeDetailsHtml(loaded, shortId, ctx), { format: 'html' });
       } catch (error) {
         await api.sendMessage(chatId, `❌ Resume failed: ${display(redact(error.message))}`);
       }
@@ -2288,13 +2308,7 @@ export function createTelegramRelay({
         log(`[telegram] ✓ Resumed session ${shortId} · ${turnLabel} · ~${ctx.tokens.toLocaleString('en-US')} tokens`);
         await api.answerCallbackQuery(queryId, `Resumed ${shortId}`);
         if (chatId && messageId) {
-          const detailLines = [
-            `<b>✓ Resumed session</b> <code>${escapeHtml(shortId)}</code>`,
-            `${escapeHtml(turnLabel)} · ~${ctx.tokens.toLocaleString('en-US')} tokens`,
-            ...(loaded.lastPrompt ? [`<i>Last prompt:</i> ${escapeHtml(truncateLabel(display(loaded.lastPrompt), 120))}`] : []),
-            ...(loaded.plan?.length ? [`<i>Checklist:</i> ${loaded.plan.length} ${loaded.plan.length === 1 ? 'step' : 'steps'} restored`] : []),
-          ];
-          await api.editMessageText(chatId, messageId, detailLines.join('\n'), { parse_mode: 'HTML' }).catch(() => {});
+          await api.editMessageText(chatId, messageId, formatResumeDetailsHtml(loaded, shortId, ctx), { parse_mode: 'HTML' }).catch(() => {});
         }
       } catch (error) {
         await api.answerCallbackQuery(queryId, `Resume failed: ${truncateLabel(display(redact(error.message)), 160)}`);

@@ -1817,4 +1817,10 @@ test('listAuditSessions and loadAuditSessionContext tolerate crash-truncated JSO
   const loaded = await loadAuditSessionContext('child222', { defaultDir: auditDir, workspace: ws });
   const texts = loaded.context.contents.map(m => m.parts[0].text);
   assert.deepEqual(texts, ['Original prompt', 'Original answer', 'Follow-up prompt', 'Follow-up answer']);
+  assert.equal(loaded.lastReply, 'Follow-up answer');
+  assert.equal(loaded.recentTurns.length, 2);
+  assert.equal(loaded.recentTurns[0].userText, 'Original prompt');
+  assert.equal(loaded.recentTurns[0].reply, 'Original answer');
+  assert.equal(loaded.recentTurns[1].userText, 'Follow-up prompt');
+  assert.equal(loaded.recentTurns[1].reply, 'Follow-up answer');
 });

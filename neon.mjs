@@ -32,7 +32,7 @@ import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
 import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
+import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatResumedPreview, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 import { normalizeExtraDirs } from './tools.mjs';
 
@@ -2158,6 +2158,11 @@ async function main() {
     if (instructionsBanner) log('  ' + ui.muted(`instructions · ${display(instructionsBanner)}`));
     if (resumedSession) {
       log('  ' + ui.muted(`resumed · ${resumedSession.turnsRestored} ${resumedSession.turnsRestored === 1 ? 'turn' : 'turns'}${resumedSession.hadSummary ? ' + summary' : ''} from ${display(resumedSession.filePath)}`));
+      if (resumedSession.plan?.length) {
+        log('  ' + ui.muted(`checklist · ${resumedSession.plan.length} ${resumedSession.plan.length === 1 ? 'step' : 'steps'} restored`));
+      }
+      const resumedPreview = formatResumedPreview(resumedSession, { output: process.stderr });
+      if (resumedPreview) log('\n' + resumedPreview);
     }
     if (process.stderr.isTTY) {
       log('');
@@ -2789,14 +2794,18 @@ async function main() {
           const shortId = String(loaded.sessionId || '').slice(0, 8) || display(loaded.filePath);
           const turnLabel = `${loaded.turnsRestored} ${loaded.turnsRestored === 1 ? 'turn' : 'turns'}${loaded.hadSummary ? ' + summary' : ''}`;
           log(ui.success('✓') + ` Resumed session ${shortId} · ${turnLabel} · ~${statusContext.tokens.toLocaleString('en-US')} tokens`);
-          if (loaded.lastPrompt) {
-            log('  ' + ui.muted(`last prompt · "${truncateLabel(display(loaded.lastPrompt), 96)}"`));
-          }
           if (loaded.plan?.length) {
             log('  ' + ui.muted(`checklist · ${loaded.plan.length} ${loaded.plan.length === 1 ? 'step' : 'steps'} restored`));
           }
           if (loaded.reviewerThreadId) {
             log('  ' + ui.muted(`reviewer · restored Codex thread ${loaded.reviewerThreadId.slice(0, 8)}`));
+          }
+          const resumedPreview = formatResumedPreview(loaded, { output: process.stderr });
+          if (resumedPreview) {
+            log('\n' + resumedPreview);
+            if (process.stderr.isTTY) log(formatTurnDivider(process.stderr));
+          } else if (loaded.lastPrompt) {
+            log('  ' + ui.muted(`last prompt · "${truncateLabel(display(loaded.lastPrompt), 96)}"`));
           }
         };
 

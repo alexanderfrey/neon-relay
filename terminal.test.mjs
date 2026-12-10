@@ -2143,3 +2143,47 @@ test('createActivityPanel shows Telegram source badge and in-flight background_j
   assert.equal(stored.length, 1);
   assert.match(stored[0].content, /1\. \[bg: wait bg-18\] \(1m 15s\)/);
 });
+
+test('formatResumedPreview displays the last lines from a resumed session cleanly', async () => {
+  const { formatResumedPreview } = await import('./terminal.mjs');
+  const out = new PassThrough();
+  out.columns = 80;
+
+  // 1. Long reply is sliced to its trailing lines with an omitted-lines hint
+  const manyLines = Array.from({ length: 20 }, (_, i) => `Line ${i + 1}: progress update`).join('\n');
+  const longPreview = stripVTControlCharacters(formatResumedPreview({
+    recentTurns: [
+      { userText: 'older prompt', reply: 'older reply', status: 'completed', actionCount: 1 },
+      { userText: 'check training run', reply: manyLines, status: 'completed', actionCount: 2 },
+    ],
+  }, { output: out, width: 80, maxLines: 14 }));
+
+  assert.match(longPreview, /── Previous session ─+/);
+  assert.match(longPreview, /▎ › check training run/);
+  assert.match(longPreview, /◆ Neon/);
+  assert.match(longPreview, /… \(\d+ earlier lines\)/);
+  assert.match(longPreview, /Line 20: progress update/);
+  assert.doesNotMatch(longPreview, /Line 1: progress update/);
+
+  // 2. Short latest turn leaves room to also show the previous exchange
+  const shortPreview = stripVTControlCharacters(formatResumedPreview({
+    recentTurns: [
+      { userText: 'first ask', reply: 'first answer', status: 'completed', actionCount: 0 },
+      { userText: 'second ask', reply: 'second answer', status: 'completed', actionCount: 0 },
+    ],
+  }, { output: out, width: 80, maxLines: 16 }));
+
+  assert.match(shortPreview, /▎ › first ask/);
+  assert.match(shortPreview, /first answer/);
+  assert.match(shortPreview, /▎ › second ask/);
+  assert.match(shortPreview, /second answer/);
+
+  // 3. Summary-only resumed session falls back to summary tail
+  const summaryPreview = stripVTControlCharacters(formatResumedPreview({
+    recentTurns: [],
+    summaryPreview: 'Summary intro\nFinal conclusion from earlier work.',
+  }, { output: out, width: 80 }));
+
+  assert.match(summaryPreview, /── Previous session \(summary\)/);
+  assert.match(summaryPreview, /Final conclusion from earlier work\./);
+});

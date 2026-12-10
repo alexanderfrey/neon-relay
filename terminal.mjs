@@ -2543,6 +2543,118 @@ export function formatTurnDivider(output = process.stderr, { width = null } = {}
   return style.muted('─'.repeat(ruleLen));
 }
 
+export function formatResumedPreview(loaded, {
+  output = process.stderr,
+  width = null,
+  maxLines = 16,
+  maxTurns = 2,
+} = {}) {
+  if (!loaded || typeof loaded !== 'object') return '';
+  const style = terminal(output);
+  const cols = Number(width) || Number(output?.columns) || 80;
+  const ruleWidth = Math.max(20, Math.min(cols - 2, cols));
+  const contentWidth = Math.max(24, cols - 4);
+  const promptWidth = Math.max(20, cols - 6);
+
+  const turns = Array.isArray(loaded.recentTurns) && loaded.recentTurns.length
+    ? loaded.recentTurns.slice(-Math.max(1, maxTurns))
+    : (loaded.lastPrompt || loaded.lastReply)
+      ? [{ userText: loaded.lastPrompt || '', reply: loaded.lastReply || '', status: 'completed', actionCount: 0 }]
+      : [];
+
+  function headerDivider(title) {
+    const label = `── ${title} `;
+    const fill = Math.max(4, ruleWidth - displayWidth(label));
+    return style.muted(label + '─'.repeat(fill));
+  }
+
+  function renderPromptLines(userText, maxPromptLines) {
+    const clean = display(String(userText || '')).replace(/\r\n/g, '\n').trim();
+    if (!clean) return [];
+    const wrapped = [];
+    for (const seg of clean.split('\n')) {
+      const pieces = wrapAnsiLine(seg, promptWidth);
+      wrapped.push(...(pieces.length ? pieces : ['']));
+    }
+    let shown = wrapped;
+    if (wrapped.length > maxPromptLines) {
+      shown = maxPromptLines <= 1
+        ? [wrapped[0]]
+        : [wrapped[0], style.muted(`… (${wrapped.length - maxPromptLines + 1} more lines)`), ...wrapped.slice(-(maxPromptLines - 2))];
+    }
+    return shown.map((line, i) => (i === 0 ? `  ${style.accent('▎ ›')} ${line}` : `      ${line}`));
+  }
+
+  function renderReplyLines(replyText, maxReplyLines) {
+    const raw = String(replyText || '').trim();
+    if (!raw) return [];
+    const rendered = renderMarkdown(raw, { output, width: contentWidth }).replace(/\r\n/g, '\n');
+    const lines = rendered.split('\n');
+    while (lines.length && !stripVTControlCharacters(lines[0]).trim()) lines.shift();
+    while (lines.length && !stripVTControlCharacters(lines[lines.length - 1]).trim()) lines.pop();
+    if (!lines.length) return [];
+    if (lines.length <= maxReplyLines) {
+      return lines.map(l => (l ? `  ${l}` : ''));
+    }
+    const omitted = lines.length - maxReplyLines;
+    const tail = lines.slice(-maxReplyLines).map(l => (l ? `  ${l}` : ''));
+    return [
+      `  ${style.muted(`… (${omitted} earlier ${omitted === 1 ? 'line' : 'lines'})`)}`,
+      ...tail,
+    ];
+  }
+
+  function renderTurn(turn, { maxPromptLines, maxReplyLines }) {
+    const out = [];
+    const promptLines = renderPromptLines(turn.userText, maxPromptLines);
+    out.push(...promptLines);
+    const replyLines = renderReplyLines(turn.reply, maxReplyLines);
+    if (replyLines.length) {
+      if (out.length) out.push('');
+      out.push(`  ${formatReplyHeader(output)}`);
+      out.push(...replyLines);
+    } else if (turn.status && turn.status !== 'completed') {
+      if (out.length) out.push('');
+      const meta = turn.actionCount
+        ? `${turn.status} · ${turn.actionCount} ${turn.actionCount === 1 ? 'action' : 'actions'}`
+        : turn.status;
+      out.push(`  ${formatReplyHeader(output)}`);
+      out.push(`  ${style.muted(`[${meta}]`)}`);
+    }
+    return out;
+  }
+
+  if (!turns.length) {
+    const summaryText = String(loaded.summaryPreview || '').trim();
+    if (!summaryText) return '';
+    const tail = renderReplyLines(summaryText, Math.min(10, Math.max(4, maxLines)));
+    if (!tail.length) return '';
+    return [headerDivider('Previous session (summary)'), ...tail].join('\n');
+  }
+
+  const latest = turns[turns.length - 1];
+  const latestReplyBudget = Math.max(6, maxLines - 4);
+  const latestLines = renderTurn(latest, { maxPromptLines: 3, maxReplyLines: latestReplyBudget });
+
+  const body = [];
+  if (turns.length >= 2) {
+    const remaining = maxLines - latestLines.length - 1;
+    if (remaining >= 4) {
+      const prev = turns[turns.length - 2];
+      const prevLines = renderTurn(prev, {
+        maxPromptLines: 2,
+        maxReplyLines: Math.min(5, Math.max(2, remaining - 2)),
+      });
+      if (prevLines.length) {
+        body.push(...prevLines, '');
+      }
+    }
+  }
+  body.push(...latestLines);
+  if (!body.length) return '';
+  return [headerDivider('Previous session'), ...body].join('\n');
+}
+
 export function formatThoughtSummary({ durationMs = 0, thoughtTokens = null, style = ui } = {}) {
   const secs = Math.max(0, Number(durationMs) || 0) / 1000;
   let dur;

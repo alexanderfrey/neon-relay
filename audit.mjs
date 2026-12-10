@@ -2947,6 +2947,9 @@ export async function loadAuditSessionContext(target = 'latest', {
   let hasSummary = false;
   let inheritedTurns = 0;
   let inheritedLastPrompt = '';
+  let inheritedLastReply = '';
+  let inheritedRecentTurns = [];
+  let inheritedSummaryPreview = '';
 
   // If this segment began with a mid-session /resume and was not later compacted, chain-restore parent context (bounded depth).
   if (!summaryText && midResumedFrom?.filePath && visited.size < 4) {
@@ -2963,6 +2966,9 @@ export async function loadAuditSessionContext(target = 'latest', {
         hasSummary = Boolean(parent.hadSummary);
         inheritedTurns = parent.turnsRestored || 0;
         inheritedLastPrompt = parent.lastPrompt || '';
+        inheritedLastReply = parent.lastReply || '';
+        if (Array.isArray(parent.recentTurns)) inheritedRecentTurns = parent.recentTurns;
+        if (parent.summaryPreview) inheritedSummaryPreview = parent.summaryPreview;
         if (!restoredPlan.length && parent.plan?.length) restoredPlan = parent.plan;
         if (!restoredReviewerThreadId && parent.reviewerThreadId) restoredReviewerThreadId = parent.reviewerThreadId;
       }
@@ -3030,6 +3036,8 @@ export async function loadAuditSessionContext(target = 'latest', {
 
   let turnsRestored = inheritedTurns;
   let lastPrompt = inheritedLastPrompt;
+  let lastReply = inheritedLastReply;
+  const recentTurns = [...inheritedRecentTurns];
   for (let idx = 0; idx < turnOrder.length; idx++) {
     const turn = turnOrder[idx];
     if (!turn.userText) continue;
@@ -3053,7 +3061,16 @@ export async function loadAuditSessionContext(target = 'latest', {
     contents.push({ role: 'model', parts: [{ text: replyBlocks.join('\n\n') }] });
     turnsRestored++;
     lastPrompt = turn.userText.replace(/\s+/g, ' ').trim().slice(0, 140);
+    if (turn.reply) lastReply = turn.reply;
+    recentTurns.push({
+      userText: turn.userText,
+      reply: turn.reply || '',
+      status: turn.status,
+      actionCount: turn.actions.length,
+    });
   }
+  const trimmedRecentTurns = recentTurns.slice(-3);
+  const summaryPreview = summaryText || inheritedSummaryPreview;
 
   if (restoredPlan.length && restoredPlan.every(item => item.status === 'done')) {
     restoredPlan = [];
@@ -3080,6 +3097,9 @@ export async function loadAuditSessionContext(target = 'latest', {
     startedAt: sessionStart?.ts || events[0]?.ts || null,
     updatedAt: events.at(-1)?.ts || sessionStart?.ts || null,
     lastPrompt,
+    lastReply,
+    recentTurns: trimmedRecentTurns,
+    summaryPreview,
     context: {
       contents,
       tokens: estTokens,

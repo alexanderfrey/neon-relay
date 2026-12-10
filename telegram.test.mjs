@@ -1699,6 +1699,8 @@ test('relay supports /resume text list, numbered /resume <n>, and /resume <idPre
   assert.equal(reviewerResetCount, 1);
   assert.equal(restoredThreadId, 'thr_dark_99');
   assert.match(api.sent.at(-1).text, /Resumed session.*abcd1234/s);
+  assert.match(api.sent.at(-1).text, /Last reply:/);
+  assert.match(api.sent.at(-1).text, /Implemented dark mode\./);
 
   // 3. Direct /resume <idPrefix> works too
   resumedPayload = null;
