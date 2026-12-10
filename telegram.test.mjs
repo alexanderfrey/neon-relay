@@ -1972,3 +1972,78 @@ test('relay auto-starts planRunner when a turn triggers start_plan and supports 
   assert.ok(api.sent.some(m => m.text.includes('Auto-plan started:') && m.text.includes('Auto Improvements')));
   assert.ok(api.sent.some(m => m.text.includes('Plan Complete: Auto Improvements')));
 });
+
+test('relay drives hybrid createTaskPanel live activity updates and collapses cleanly on completion', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const { PassThrough } = await import('node:stream');
+  const { createActivityPanel, terminal } = await import('./terminal.mjs');
+  const api = createFakeTelegramApi();
+  const plain = terminal(new PassThrough());
+  const snapshots = [];
+  let committed = null;
+  const mockLive = {
+    canLiveRender: true,
+    setLiveBlock(lines) { snapshots.push(lines.map(stripVTControlCharacters)); },
+    commitLiveBlock(lines) { committed = lines.map(stripVTControlCharacters); },
+    clearLiveBlock() {},
+  };
+
+  const session = {
+    getModel: () => 'gemini-4-neon',
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => ({ contents: [], tokens: 120 }),
+    getUsage: () => ({ inputTokens: 100, outputTokens: 20, totalTokens: 120, calls: 1 }),
+    bgCompactor: { awaitPending: async () => {} },
+    async turn(_parts, _signal, _meta, hooks) {
+      hooks.onRoundStart?.({ round: 1, context: { contents: [], tokens: 120 } });
+      hooks.onBatchStart?.({ items: [{ index: 0 }] }, 1, { contents: [], tokens: 120 });
+      hooks.onToolEvent?.({ phase: 'start', tool: 'shell', command: 'pytest -q', callIndex: 0 });
+      hooks.onToolEvent?.({ phase: 'output', tool: 'shell', command: 'pytest -q', line: '3 passed', callIndex: 0 });
+      hooks.onToolEvent?.({ phase: 'done', tool: 'shell', command: 'pytest -q', exitCode: 0, durationMs: 420, filesChanged: 1, callIndex: 0 });
+      hooks.onRoundStart?.({ round: 2, context: { contents: [], tokens: 200 } });
+      hooks.onToolEvent?.({ phase: 'start', tool: 'background_job', action: 'wait', jobId: 'bg-18', matchRegex: 'Epoch 5', callIndex: 1 });
+      hooks.onToolEvent?.({ phase: 'done', tool: 'background_job', action: 'wait', jobId: 'bg-18', durationMs: 3100, callIndex: 1 });
+      hooks.onReceiving?.({ round: 2 });
+      return {
+        turnId: 56,
+        replyText: 'All checks passed.',
+        rounds: 2,
+        toolCalls: 2,
+        shellCommands: 1,
+        durationMs: 4200,
+        context: { contents: [], tokens: 240 },
+        usage: session.getUsage(),
+      };
+    },
+  };
+
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+    createTaskPanel: item => createActivityPanel({
+      live: mockLive,
+      output: { columns: 100 },
+      style: plain,
+      taskId: item.id,
+      label: item.label,
+      source: 'telegram',
+      animate: true,
+      updateThrottleMs: 0,
+    }),
+  });
+
+  await relay.handleUpdate({ update_id: 950, message: { chat: { id: 42 }, from: { id: 42 }, text: 'run tests and monitor bg-18' } });
+  await relay.turnQueue.waitForIdle();
+
+  const allText = snapshots.map(lines => lines.join('\n'));
+  assert.ok(allText.some(s => s.includes('#1 · ➤ tg · Thinking')), 'expected Telegram badge in live activity panel header');
+  assert.ok(allText.some(s => s.includes('▸ Shell · pytest -q (3 passed)')), 'expected live shell output in panel');
+  assert.ok(allText.some(s => s.includes('▸ Bg · wait bg-18 (/Epoch 5/)')), 'expected in-flight background_job wait in panel');
+  assert.ok(allText.some(s => s.includes('Receiving · r2')), 'expected receiving phase update in panel');
+  assert.ok(committed && committed.length === 1 && /✓ 2 steps/.test(committed[0]), `expected collapsed summary, got: ${JSON.stringify(committed)}`);
+});

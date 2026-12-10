@@ -3261,6 +3261,17 @@ export function createAgentSession({
     }
     if (name === 'background_job') {
       const action = String(args?.action ?? '').trim().toLowerCase();
+      if (action === 'list' || action === 'logs' || action === 'wait' || action === 'stop') {
+        hooks?.onToolEvent?.({
+          phase: 'start',
+          tool: name,
+          action,
+          jobId: args?.jobId || null,
+          timeoutSeconds: args?.timeoutSeconds ?? null,
+          matchRegex: args?.matchRegex || null,
+          ...eventMeta,
+        });
+      }
       let payload;
       if (action === 'list') {
         const jobs = bgManager.list({ includeFinished: true }).map(j => ({

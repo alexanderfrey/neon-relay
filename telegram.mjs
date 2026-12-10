@@ -692,6 +692,7 @@ export function createTelegramRelay({
   externalQueue = null,
   planRunner: externalPlanRunner = null,
   onPhase = null,
+  createTaskPanel = null,
   auditDirs = null,
   pricing = null,
 } = {}) {
@@ -1017,6 +1018,10 @@ export function createTelegramRelay({
       log(`  ${ui.telegram('➤')} ${ui.muted(`#${item.id}`)}${label ? '  ' + ui.muted(label) : ''}`);
     }
 
+    const panel = createTaskPanel?.(item) || null;
+    const activeToolKeys = new Map();
+    panel?.setPhase('Thinking', { round: 1 });
+
     let statusMessageId = null;
     let statusHeader = `⏳ Task #${item.id} started…`;
     let statusActive = true;
@@ -1074,10 +1079,32 @@ export function createTelegramRelay({
         signal,
         { taskId: item.id, label: item.label, inputSource: item.inputSource },
         {
+          onCompactStart(current) {
+            onPhase?.('Checking context', current, session.getUsage?.());
+            panel?.setPhase('Checking context');
+          },
+          onCompactSummarizing(current) {
+            onPhase?.('Compressing', current, session.getUsage?.());
+            panel?.setPhase('Compressing context');
+          },
           onRoundStart({ round, context: pending }) {
             statusHeader = round > 1 ? `⏳ Task #${item.id} · Round ${round}…` : `⏳ Task #${item.id} · Thinking…`;
             onPhase?.(round > 1 ? `Thinking · r${round}` : 'Thinking', pending, session.getUsage?.());
+            panel?.setPhase(round > 1 ? `Thinking · round ${round}` : 'Thinking', { round });
             flushStatus(false).catch(() => {});
+          },
+          onReceiving({ round }) {
+            onPhase?.('Receiving', null, session.getUsage?.());
+            panel?.setPhase('Receiving', { round });
+          },
+          onBatchStart(batch, total, pending) {
+            const first = batch.items[0].index + 1;
+            const last = batch.items.at(-1).index + 1;
+            const batchLabel = batch.items.length > 1
+              ? 'Tools ' + first + '-' + last + '/' + total
+              : 'Tool ' + first + '/' + total;
+            onPhase?.(batchLabel, pending, session.getUsage?.());
+            panel?.setPhase(batch.items.length > 1 ? `Running ${batch.items.length} tools` : 'Running tool');
           },
           onUsage(liveContext, _showedReply, liveUsage) {
             onPhase?.(null, liveContext, liveUsage);
@@ -1085,6 +1112,7 @@ export function createTelegramRelay({
           onRetry(msg, meta = {}) {
             statusHeader = `⏳ Task #${item.id} · ${msg}`;
             onPhase?.(meta?.offline ? 'Offline' : 'Retrying', null, session.getUsage?.());
+            panel?.setPhase(msg);
             flushStatus(false).catch(() => {});
           },
           onReconnect({ elapsedMs = 0, round } = {}) {
@@ -1092,14 +1120,33 @@ export function createTelegramRelay({
               ? `⏳ Task #${item.id} · Reconnected (${formatOfflineDuration(elapsedMs)}) · continuing…`
               : (round > 1 ? `⏳ Task #${item.id} · Round ${round}…` : `⏳ Task #${item.id} · Thinking…`);
             onPhase?.(round > 1 ? `Thinking · r${round}` : 'Thinking', null, session.getUsage?.());
+            panel?.setPhase(round > 1 ? `Thinking · round ${round}` : 'Thinking', { round });
             flushStatus(false).catch(() => {});
           },
           onToolEvent(event) {
+            const keyId = `${event.tool}:${event.callIndex ?? 0}`;
             const isFileMutation = event.tool === 'edit_file' || event.tool === 'multi_edit' || event.tool === 'write_file' || event.tool === 'delete_file' || event.tool === 'move_file';
             if ((event.tool === 'shell' || isFileMutation) && event.phase === 'approval_requested') {
               onPhase?.('Approval', null, session.getUsage?.());
+              panel?.setPhase('Awaiting Telegram approval');
             } else if (event.tool === 'ask_user' && event.phase === 'question_requested') {
               onPhase?.('Question', null, session.getUsage?.());
+              panel?.setPhase('Awaiting Telegram answer');
+            } else if (event.phase === 'start') {
+              const tKey = panel?.startTool(event) ?? null;
+              if (tKey !== null) activeToolKeys.set(keyId, tKey);
+            } else if (event.phase === 'output') {
+              const pKey = activeToolKeys.get(keyId) ?? null;
+              if (pKey !== null) panel?.updateTool(pKey, { outputLine: event.line });
+            } else if (event.phase === 'declined' || event.phase === 'cancelled' || event.phase === 'done' || event.phase === 'error') {
+              const pKey = activeToolKeys.get(keyId) ?? null;
+              activeToolKeys.delete(keyId);
+              if (panel) {
+                const status = event.phase === 'done'
+                  ? (event.tool === 'shell' && event.exitCode !== 0 ? 'error' : 'ok')
+                  : event.phase;
+                panel.finishTool(pKey, { ...event, status });
+              }
             }
             if (isFileMutation && event.phase === 'done' && event.path) {
               editedFiles.add(event.path);
@@ -1137,11 +1184,24 @@ export function createTelegramRelay({
           onSteerApplied(notes) {
             for (const note of notes) {
               stepLines.push(`• 🧭 Steered: ${escapeHtml(truncateLabel(display(note), 64))}`);
+              if (panel) log('  ' + ui.accent('🧭 Steering applied') + '  ' + ui.muted(truncateLabel(display(note), 90)));
             }
             flushStatus(false).catch(() => {});
           },
-          onToolError(error, call) {
+          onToolError(error, call, index) {
             failedSteps++;
+            const keyId = `${call.name}:${index ?? 0}`;
+            const pKey = activeToolKeys.get(keyId) ?? null;
+            activeToolKeys.delete(keyId);
+            panel?.finishTool(pKey, {
+              tool: call.name,
+              status: 'error',
+              path: call.args?.path || call.args?.to || '',
+              query: call.args?.query || '',
+              pattern: call.args?.pattern || '*',
+              command: call.args?.command || '',
+              error: error.message,
+            });
             stepLines.push(`• ! <code>${escapeHtml(call.name)}</code> failed: ${escapeHtml(truncateLabel(display(redact(error.message)), 80))}`);
             flushStatus(false).catch(() => {});
           },
@@ -1202,6 +1262,8 @@ export function createTelegramRelay({
           : {}),
       };
       await api.sendMessage(chatId, replyText, replyExtra);
+      activeToolKeys.clear();
+      panel?.collapse({ status: 'ok' });
       const usageInfo = formatUsageStats(result.usage ?? session.getUsage?.());
       const summaryMeta = [
         `${result.rounds} ${result.rounds === 1 ? 'round' : 'rounds'}`,
@@ -1218,6 +1280,8 @@ export function createTelegramRelay({
         clearTimeout(pendingEditTimer);
         pendingEditTimer = null;
       }
+      activeToolKeys.clear();
+      panel?.collapse({ status: isCancelled(error, signal) ? 'cancelled' : 'error' });
       statusActive = false;
       if (isCancelled(error, signal)) {
         statusHeader = `⛔ Task #${item.id} cancelled.`;
@@ -1230,6 +1294,8 @@ export function createTelegramRelay({
     } finally {
       if (typingTimer) clearInterval(typingTimer);
       if (pendingEditTimer) clearTimeout(pendingEditTimer);
+      activeToolKeys.clear();
+      if (panel && !panel.collapsed) panel.collapse({ status: 'ok' });
     }
   }
 

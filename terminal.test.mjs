@@ -1887,3 +1887,258 @@ test('completeSlashCommand and formatSlashSuggestionsLine autocomplete commands,
   assert.match(bar, /\/review · \/resume/);
   assert.match(bar, /\(Tab\)/);
 });
+
+test('inputBackgroundCode picks subtle theme-aware backgrounds by color level and COLORFGBG', async () => {
+  const { inputBackgroundCode } = await import('./terminal.mjs');
+  const fakeTty = { isTTY: true };
+
+  assert.equal(inputBackgroundCode(fakeTty, { colorLevel: 3, env: {} }), '\x1b[48;2;42;48;60m');
+  assert.equal(inputBackgroundCode(fakeTty, { colorLevel: 2, env: {} }), '\x1b[48;5;236m');
+  assert.equal(inputBackgroundCode(fakeTty, { colorLevel: 1, env: {} }), '');
+  assert.equal(inputBackgroundCode(fakeTty, { colorLevel: 0, env: {} }), '');
+
+  // Light terminal themes via COLORFGBG (bg 7 or 15)
+  assert.equal(inputBackgroundCode(fakeTty, { colorLevel: 3, env: { COLORFGBG: '0;15' } }), '\x1b[48;2;238;242;247m');
+  assert.equal(inputBackgroundCode(fakeTty, { colorLevel: 2, env: { COLORFGBG: '0;7' } }), '\x1b[48;5;254m');
+  assert.equal(inputBackgroundCode(fakeTty, { colorLevel: 3, env: { COLORFGBG: '15;0' } }), '\x1b[48;2;42;48;60m');
+});
+
+test('createChatInput paints full-width subtle input background without bleeding into screen, live blocks, or status bar', async t => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { createChatInput, createLiveTerminal } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const COLS = 20;
+  const ROWS = 10;
+  const BG = '48;2;42;48;60';
+  const BG_SEQ = `\x1b[${BG}m`;
+
+  // Cell + background-attribute virtual terminal emulator (including BCE and pending-wrap semantics)
+  const makeRow = () => Array.from({ length: COLS }, () => ({ ch: ' ', bg: '' }));
+  const grid = Array.from({ length: ROWS }, makeRow);
+  let row = 0;
+  let col = 0;
+  let pendingWrap = false;
+  let activeBg = '';
+  let saved = { row: 0, col: 0, bg: '' };
+
+  const applySgr = params => {
+    const parts = params === '' ? ['0'] : params.split(';');
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i] === '' ? 0 : Number(parts[i]);
+      if (p === 0 || p === 49) activeBg = '';
+      else if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107)) activeBg = String(p);
+      else if (p === 38) {
+        const mode = Number(parts[i + 1]);
+        i += mode === 2 ? 4 : mode === 5 ? 2 : 0;
+      } else if (p === 48) {
+        const mode = Number(parts[i + 1]);
+        if (mode === 5) { activeBg = `48;5;${parts[i + 2]}`; i += 2; }
+        else if (mode === 2) { activeBg = `48;2;${parts[i + 2]};${parts[i + 3]};${parts[i + 4]}`; i += 4; }
+      }
+    }
+  };
+  const ensureRow = r => { while (grid.length <= r) grid.push(makeRow()); };
+  const feed = chunk => {
+    const s = String(chunk);
+    for (let i = 0; i < s.length; ) {
+      if (s[i] === '\x1b') {
+        if (s[i + 1] === '7') { saved = { row, col, bg: activeBg }; i += 2; continue; }
+        if (s[i + 1] === '8') { row = saved.row; col = saved.col; activeBg = saved.bg; pendingWrap = false; i += 2; continue; }
+        if (s[i + 1] === 'D') { row = Math.min(ROWS - 1, row + 1); pendingWrap = false; i += 2; continue; }
+        const csi = s.slice(i).match(/^\x1b\[([?>=<]?)([0-9;]*)([A-Za-z~])/);
+        if (csi) {
+          const [, priv, params, cmd] = csi;
+          const n = Number(params.split(';')[0]) || 0;
+          if (!priv) {
+            if (cmd === 'm') { applySgr(params); }
+            else if (cmd === 'A') { row = Math.max(0, row - (n || 1)); pendingWrap = false; }
+            else if (cmd === 'B') { row = Math.min(ROWS - 1, row + (n || 1)); pendingWrap = false; }
+            else if (cmd === 'C') { col = Math.min(COLS - 1, col + (n || 1)); pendingWrap = false; }
+            else if (cmd === 'D') { col = Math.max(0, col - (n || 1)); pendingWrap = false; }
+            else if (cmd === 'G') { col = Math.max(0, Math.min(COLS - 1, (n || 1) - 1)); pendingWrap = false; }
+            else if (cmd === 'H') {
+              const [rStr, cStr] = params.split(';');
+              row = Math.max(0, Math.min(ROWS - 1, (Number(rStr) || 1) - 1));
+              col = Math.max(0, Math.min(COLS - 1, (Number(cStr) || 1) - 1));
+              pendingWrap = false;
+            } else if (cmd === 'K') {
+              ensureRow(row);
+              const start = n === 2 ? 0 : col;
+              // Exact VT100/xterm BCE behavior: EL 0 at pendingWrap erases column COLS-1!
+              for (let c = start; c < COLS; c++) grid[row][c] = { ch: ' ', bg: activeBg };
+              pendingWrap = false;
+            } else if (cmd === 'J') {
+              ensureRow(row);
+              if (n === 0) {
+                for (let c = col; c < COLS; c++) grid[row][c] = { ch: ' ', bg: activeBg };
+                for (let r = row + 1; r < ROWS; r++) {
+                  for (let c = 0; c < COLS; c++) grid[r][c] = { ch: ' ', bg: activeBg };
+                }
+              }
+              pendingWrap = false;
+            }
+          }
+          i += csi[0].length;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (s[i] === '\r') { col = 0; pendingWrap = false; i++; continue; }
+      if (s[i] === '\n') { row = Math.min(ROWS - 1, row + 1); col = 0; pendingWrap = false; i++; continue; }
+      if (pendingWrap) { row = Math.min(ROWS - 1, row + 1); col = 0; pendingWrap = false; }
+      ensureRow(row);
+      grid[row][col] = { ch: s[i], bg: activeBg };
+      if (col === COLS - 1) pendingWrap = true;
+      else col++;
+      i++;
+    }
+  };
+  const rowText = r => grid[r].map(cell => cell.ch).join('').trimEnd();
+  const rowAllBg = (r, expected) => grid[r].every(cell => cell.bg === expected);
+
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  const tty = Object.assign(new Writable({
+    decodeStrings: false,
+    write(chunk, _enc, done) { feed(chunk); done(); },
+  }), { isTTY: true, rows: ROWS, columns: COLS });
+
+  const footer = createStatusBar(tty, { tokens: 100 }, { model: 'neon', handleSigint: false });
+  const rl = createChatInput(input, tty, {
+    editorOutput: footer.editorOutput,
+    inputBackground: BG_SEQ,
+    escapeCodeTimeout: 20,
+  });
+  const live = createLiveTerminal({ stdout: tty, stderr: tty, footer, rl });
+  t.after(() => { live.close(); rl.close(); footer.close(); });
+
+  assert.equal(rl.inputBackground, BG_SEQ);
+
+  // 1. Prompt with an embedded \x1b[0m and an RGB fg containing 0 & 49 still tints the entire row
+  const q1 = rl.question('\x1b[38;2;0;49;255m›\x1b[0m ');
+  live.setPromptVisible(true);
+  assert.equal(activeBg, '', 'terminal bg must reset immediately after prompt render');
+  assert.equal(rowText(0), '›');
+  assert.equal(rowAllBg(0, BG), true, 'prompt row should be tinted full-width');
+  assert.equal(rowAllBg(1, ''), true, 'rows below prompt must stay default background');
+  assert.equal(rowAllBg(ROWS - 1, ''), true, 'pinned status bar must stay default background');
+
+  // 2. Typing across exact column boundary (20 chars total) preserves col 20 char & tints wrapped row
+  input.write('123456789012345678'); // "› " (2) + 18 = 20 exact!
+  await delay(15);
+  assert.equal(activeBg, '');
+  assert.equal(rowText(0), '› 123456789012345678', 'exact-column char at col 20 must not be erased by EL');
+  assert.equal(rowAllBg(0, BG), true);
+  assert.equal(rowAllBg(1, BG), true, 'wrapped continuation row should be tinted full-width');
+  assert.equal(rowAllBg(2, ''), true);
+
+  // Continue typing on row 2 (fast path)
+  input.write('xy');
+  await delay(15);
+  assert.equal(activeBg, '');
+  assert.equal(rowText(1), 'xy');
+  assert.equal(rowAllBg(1, BG), true);
+
+  // 3. Live block rendered above prompt has default bg, prompt below remains tinted, no bleed
+  live.setLiveBlock(['  working...']);
+  assert.equal(activeBg, '');
+  assert.equal(rowText(0), '  working...');
+  assert.equal(rowAllBg(0, ''), true, 'live block must stay default background');
+  assert.equal(rowText(1), '› 123456789012345678');
+  assert.equal(rowAllBg(1, BG), true);
+  assert.equal(rowText(2), 'xy');
+  assert.equal(rowAllBg(2, BG), true);
+  assert.equal(rowAllBg(3, ''), true);
+
+  // 4. Submit while live block is active: lifted submitted prompt keeps subtle bg, live block stays default bg
+  input.write('\r');
+  const submitted1 = await q1;
+  assert.equal(submitted1, '123456789012345678xy');
+  live.onPromptSubmitted(submitted1);
+  assert.equal(activeBg, '');
+  assert.equal(rowText(0), '› 123456789012345678');
+  assert.equal(rowAllBg(0, BG), true);
+  assert.equal(rowText(1), 'xy');
+  assert.equal(rowAllBg(1, BG), true);
+  assert.equal(rowText(2), '  working...');
+  assert.equal(rowAllBg(2, ''), true);
+
+  // 5. Clear prompt wipes tinted row cleanly back to default background
+  live.clearLiveBlock();
+  const ac = new AbortController();
+  const q2 = rl.question('› ', { signal: ac.signal }).catch(() => {});
+  live.setPromptVisible(true);
+  input.write('alpha\x1b[13;2ubeta'); // Shift+Enter multiline
+  await delay(15);
+  assert.equal(rowText(2), '› alpha');
+  assert.equal(rowAllBg(2, BG), true);
+  assert.equal(rowText(3), 'beta');
+  assert.equal(rowAllBg(3, BG), true);
+
+  live.clearPrompt();
+  assert.equal(activeBg, '');
+  assert.equal(rowAllBg(2, ''), true, 'cleared prompt row 1 must return to default background');
+  assert.equal(rowAllBg(3, ''), true, 'cleared prompt row 2 must return to default background');
+  ac.abort('done');
+  await q2;
+});
+
+test('createChatInput respects inputBackground: false opt-out', async t => {
+  const { createChatInput } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  let out = '';
+  const output = Object.assign(new Writable({
+    decodeStrings: false,
+    write(chunk, _enc, done) { out += chunk; done(); },
+  }), { isTTY: true, rows: 24, columns: 80 });
+
+  const rl = createChatInput(input, output, { inputBackground: false });
+  t.after(() => rl.close());
+  assert.equal(rl.inputBackground, '');
+  const q = rl.question('› ');
+  input.write('hello\r');
+  assert.equal(await q, 'hello');
+  assert.ok(!out.includes('\x1b[48;'), 'disabled inputBackground must not emit background SGR codes');
+});
+
+test('createActivityPanel shows Telegram source badge and in-flight background_job wait status', async () => {
+  const plain = terminal(new PassThrough());
+  const snapshots = [];
+  const stored = [];
+  const panel = createActivityPanel({
+    live: {
+      canLiveRender: true,
+      setLiveBlock(lines) { snapshots.push(lines.map(stripVTControlCharacters)); },
+      commitLiveBlock() {},
+      clearLiveBlock() {},
+    },
+    output: { columns: 100 },
+    style: plain,
+    taskId: 56,
+    label: 'yes',
+    source: 'telegram',
+    animate: true,
+    rememberCollapsed(title, content) {
+      stored.push({ title, content });
+      return stored.length;
+    },
+  });
+
+  panel.setPhase('Thinking · round 21', { round: 21 });
+  assert.ok(snapshots.at(-1)[0].includes('#56 · ➤ tg · Thinking · round 21'));
+
+  const bgKey = panel.startTool({ tool: 'background_job', action: 'wait', jobId: 'bg-18', matchRegex: 'done' });
+  assert.ok(snapshots.at(-1).some(l => l.includes('▸ Bg · wait bg-18 (/done/)')));
+  panel.finishTool(bgKey, { tool: 'background_job', status: 'ok', action: 'wait', jobId: 'bg-18', durationMs: 75000 });
+  panel.collapse({ status: 'ok' });
+
+  assert.equal(stored.length, 1);
+  assert.match(stored[0].content, /1\. \[bg: wait bg-18\] \(1m 15s\)/);
+});

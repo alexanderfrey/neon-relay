@@ -113,6 +113,72 @@ export function detectColorLevel(output) {
   return 1;
 }
 
+const RESET_INPUT_BG = '\x1b[49m';
+
+function isLightTerminal(env = process.env) {
+  const fgbg = String(env?.COLORFGBG || '').trim();
+  if (!fgbg) return false;
+  const bg = Number(fgbg.split(';').at(-1));
+  return bg === 7 || bg === 15;
+}
+
+export function inputBackgroundCode(output = process.stderr, { env = process.env, colorLevel = null } = {}) {
+  const level = colorLevel !== null ? colorLevel : detectColorLevel(output);
+  if (level < 2) return '';
+  if (isLightTerminal(env)) {
+    return level >= 3 ? '\x1b[48;2;238;242;247m' : '\x1b[48;5;254m';
+  }
+  return level >= 3 ? '\x1b[48;2;42;48;60m' : '\x1b[48;5;236m';
+}
+
+function sgrResetsBackground(codeStr) {
+  if (!codeStr) return true;
+  const parts = codeStr.split(';');
+  let resets = false;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i] === '' ? 0 : Number(parts[i]);
+    if (Number.isNaN(p)) continue;
+    if (p === 38 || p === 48) {
+      const mode = Number(parts[i + 1]);
+      if (mode === 5) i += 2;
+      else if (mode === 2) i += 4;
+      if (p === 48) resets = false;
+      continue;
+    }
+    if (p === 0 || p === 49) {
+      resets = true;
+    } else if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107)) {
+      resets = false;
+    }
+  }
+  return resets;
+}
+
+function preserveInputBackground(text, inputBg) {
+  if (!inputBg || !text || !text.includes('\x1b[')) return text;
+  return text.replace(/\x1b\[([0-9;]*)m/g, (match, codes) => (
+    sgrResetsBackground(codes) ? match + inputBg : match
+  ));
+}
+
+function formatStyledInputSegment(seg, columns, inputBg) {
+  const body = preserveInputBackground(seg, inputBg);
+  const w = displayWidth(seg);
+  const exactMultiple = columns > 0 && w > 0 && w % columns === 0;
+  return `${inputBg}${body}${exactMultiple ? '' : '\x1b[K'}${RESET_INPUT_BG}`;
+}
+
+function formatStyledInputLines(lines, columns, inputBg) {
+  let out = '';
+  for (const line of lines) {
+    const segs = String(line).replace(/\r\n/g, '\n').split('\n');
+    for (const seg of segs) {
+      out += formatStyledInputSegment(seg, columns, inputBg) + '\n';
+    }
+  }
+  return out;
+}
+
 export function terminal(output) {
   const c = new Chalk({ level: detectColorLevel(output) });
   return {
@@ -659,7 +725,7 @@ export function createStatusBar(output, initialContext, options = {}) {
       return style.muted(seg);
     }
     if (phase && (seg === phase || phase.includes(seg))) {
-      return style.amber(seg);
+      return style.attention(seg);
     }
     if (index === 0 && workspace) {
       return style.slate(seg);
@@ -757,7 +823,7 @@ export function createStatusBar(output, initialContext, options = {}) {
       const cacheKey = `${reviewerActive ? '1' : '0'}:${reviewer}:${telegramActive ? '1' : '0'}:${telegram}:${planKey}:${line}`;
       if (force || cacheKey !== rendered) {
         rendered = cacheKey;
-        return `\x1b7\x1b[${rows};1H\x1b[2K` + styleBarLine(line) + '\x1b8';
+        return `\x1b7\x1b[${rows};1H\x1b[0m\x1b[2K` + styleBarLine(line) + '\x1b8';
       }
       return '';
     }
@@ -799,7 +865,7 @@ export function createStatusBar(output, initialContext, options = {}) {
     const startRow = rows - reservedRows + 1;
     let frameSeq = '\x1b7';
     for (let i = 0; i < bgLines.length && startRow + i <= rows; i++) {
-      frameSeq += `\x1b[${startRow + i};1H\x1b[2K${bgLines[i]}`;
+      frameSeq += `\x1b[${startRow + i};1H\x1b[0m\x1b[2K${bgLines[i]}`;
     }
     frameSeq += '\x1b8';
     const cacheKey = `${reservedRows}:${frameSeq}`;
@@ -1380,6 +1446,7 @@ export function formatSlashSuggestionsLine(candidates, activeIndex = -1, { width
 
 export function createChatInput(input, output, {
   editorOutput = output,
+  inputBackground = undefined,
   onEscape = null,
   onBgWatch = null,
   onTab = null,
@@ -1394,10 +1461,93 @@ export function createChatInput(input, output, {
     return createInterface({ input, output, history, historySize });
   }
 
+  const resolvedInputBg = inputBackground === false
+    ? ''
+    : typeof inputBackground === 'string'
+      ? inputBackground
+      : inputBackgroundCode(output);
+
+  let rl = null;
+  let rlOutput = editorOutput;
+  let onEditorResize = null;
+  if (resolvedInputBg) {
+    let expectRefreshBody = false;
+    let expectWrapSpace = false;
+    const styledOutput = new Writable({
+      decodeStrings: false,
+      write(chunk, _encoding, done) {
+        const str = String(chunk);
+        if (!str) {
+          editorOutput.write(str);
+          done();
+          return;
+        }
+        // Readline _refreshLine emits \x1b[0J right before printing "<prompt><line>".
+        // Background is always reset between chunks, so \x1b[0J clears with default background.
+        if (/^(?:\x1b\[[0-9;?]*[A-Za-z])*?\x1b\[0?J$/.test(str)) {
+          expectRefreshBody = true;
+          expectWrapSpace = false;
+          editorOutput.write(str);
+          done();
+          return;
+        }
+        // Readline emits a single " " right after an exact-column-width refresh to force wrapping.
+        if (expectWrapSpace && str === ' ') {
+          expectWrapSpace = false;
+          editorOutput.write(`${resolvedInputBg} \x1b[K${RESET_INPUT_BG}`);
+          done();
+          return;
+        }
+        const hasPrintable = stripVTControlCharacters(str).replace(/[\r\n\x00-\x1f\x7f]/g, '').length > 0;
+        if (!hasPrintable) {
+          if (expectRefreshBody && /^\x1b\[\d+G$/.test(str) && !rl?.line && !(rl?.getPrompt?.())) {
+            expectRefreshBody = false;
+            editorOutput.write(`${resolvedInputBg}\x1b[K${RESET_INPUT_BG}${str}`);
+            done();
+            return;
+          }
+          if (str.includes('\n') || str.includes('\r')) {
+            expectRefreshBody = false;
+          }
+          expectWrapSpace = false;
+          editorOutput.write(str);
+          done();
+          return;
+        }
+        if (expectRefreshBody) {
+          expectRefreshBody = false;
+          const cols = editorOutput.columns || output.columns || 80;
+          const segs = str.split('\n');
+          const styled = segs.map(seg => formatStyledInputSegment(seg, cols, resolvedInputBg)).join('\n');
+          const lastW = displayWidth(segs[segs.length - 1]);
+          expectWrapSpace = cols > 0 && lastW > 0 && lastW % cols === 0;
+          editorOutput.write(styled);
+          done();
+          return;
+        }
+        // Fast-path character echo at end of line (row already tinted by _refreshLine).
+        expectWrapSpace = false;
+        if (str.includes('\n')) {
+          const cols = editorOutput.columns || output.columns || 80;
+          const segs = str.split('\n');
+          editorOutput.write(segs.map(seg => formatStyledInputSegment(seg, cols, resolvedInputBg)).join('\n'));
+        } else {
+          editorOutput.write(`${resolvedInputBg}${preserveInputBackground(str, resolvedInputBg)}${RESET_INPUT_BG}`);
+        }
+        done();
+      },
+    });
+    Object.defineProperty(styledOutput, 'columns', { get: () => editorOutput.columns || output.columns });
+    onEditorResize = () => styledOutput.emit('resize');
+    editorOutput.on?.('resize', onEditorResize);
+    rlOutput = styledOutput;
+  }
+
   // Route keystrokes to readline only after normalizing extended keys and distinguishing pastes.
   const editorInput = new PassThrough();
   editorInput.setRawMode = mode => input.setRawMode?.(mode);
-  const rl = createInterface({ input: editorInput, output: editorOutput, terminal: true, history, historySize });
+  rl = createInterface({ input: editorInput, output: rlOutput, terminal: true, history, historySize });
+  rl.inputBackground = resolvedInputBg;
   const decodedInput = new PassThrough();
   const normalizer = createExtendedKeyNormalizer({
     timeoutMs: Math.min(50, escapeCodeTimeout),
@@ -1513,6 +1663,7 @@ export function createChatInput(input, output, {
     normalizer.reset();
     disableInputModes();
     process.off('exit', disableInputModes);
+    if (onEditorResize) editorOutput.off?.('resize', onEditorResize);
     input.off('data', onData);
     decodedInput.off('keypress', onKey);
     input.off('end', close);
@@ -1532,6 +1683,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   let liveLines = [];
   let liveRows = 0;
   let lastPromptTotalRows = 0;
+  let lastVisiblePrompt = '';
   let suspended = false;
   const deferredWrites = [];
 
@@ -1694,14 +1846,18 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       });
       // Replace readline's \x1b[0J (which wipes the pinned footer!) with \x1b[K (clear to EOL);
       // any shrunken leftover rows below the prompt are cleared explicitly right after.
-      const safePrompt = captured
-        .replace(/\x1b\[0?J/g, '\x1b[K')
-        .replace(/\n/g, '\x1b[K\n\x1b[K')
-        .replace(/(?=(?:\x1b\[\d+[GA])+$)/, '\x1b[K');
+      // When inputBackground styling is active, every styled segment already includes \x1b[K before \x1b[49m.
+      const safePrompt = rl.inputBackground
+        ? captured.replace(/\x1b\[0?J/g, '\x1b[K')
+        : captured
+            .replace(/\x1b\[0?J/g, '\x1b[K')
+            .replace(/\n/g, '\x1b[K\n\x1b[K')
+            .replace(/(?=(?:\x1b\[\d+[GA])+$)/, '\x1b[K');
       buf += safePrompt;
       newPromptCursorRow = rl.prevRows || 0;
       newPromptTotal = measurePromptTotalRows(cols);
       lastPromptTotalRows = newPromptTotal;
+      if (typeof rl.getPrompt === 'function') lastVisiblePrompt = rl.getPrompt();
     } else if (drawPrompt && canRedraw && promptVisible) {
       // Fallback when rl doesn't write through footer.editorOutput
       if (buf) {
@@ -1712,6 +1868,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       newPromptCursorRow = rl.prevRows || 0;
       newPromptTotal = measurePromptTotalRows(cols);
       lastPromptTotalRows = newPromptTotal;
+      if (typeof rl.getPrompt === 'function') lastVisiblePrompt = rl.getPrompt();
     } else {
       lastPromptTotalRows = 0;
     }
@@ -1859,13 +2016,16 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       partialRows = 0;
     }
     promptVisible = next;
+    if (promptVisible && canRedraw && typeof rl.getPrompt === 'function') {
+      lastVisiblePrompt = rl.getPrompt();
+    }
     lastPromptTotalRows = promptVisible ? measurePromptTotalRows(stderr.columns || 80) : 0;
   }
 
   function onPromptSubmitted(submittedText = '') {
     const wasVisible = promptVisible;
     const cols = stderr.columns || 80;
-    const promptStr = (canRedraw && typeof rl.getPrompt === 'function') ? rl.getPrompt() : '';
+    const promptStr = lastVisiblePrompt || ((canRedraw && typeof rl.getPrompt === 'function') ? rl.getPrompt() : '');
     const submitted = String(submittedText ?? '');
     const submittedLines = submitted.replace(/\r\n/g, '\n').split('\n');
     const submittedWithPrompt = submittedLines.map((seg, i) => (i === 0 ? promptStr + seg : seg));
@@ -1879,7 +2039,9 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       if (up > 0) buf += `\x1b[${up}A\r`;
       let writtenRows = 0;
       if (submitted.trim()) {
-        buf += formatOverwriteLines(submittedWithPrompt);
+        buf += rl.inputBackground
+          ? formatStyledInputLines(submittedWithPrompt, cols, rl.inputBackground)
+          : formatOverwriteLines(submittedWithPrompt);
         writtenRows += submittedRows;
       }
       if (liveLines.length) {
@@ -2923,7 +3085,14 @@ function summarizeNames(items, maxShown = 3) {
 function formatDurationShort(ms) {
   const secs = Math.max(0, Number(ms) || 0) / 1000;
   if (secs < 10) return secs.toFixed(1) + 's';
-  return Math.round(secs) + 's';
+  const total = Math.round(secs);
+  if (total < 60) return total + 's';
+  const mins = Math.floor(total / 60);
+  const rem = total % 60;
+  if (mins < 60) return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
 export function formatDiffPreview(diff, { maxLines = 24, output = process.stderr } = {}) {
@@ -2948,6 +3117,7 @@ export function createActivityPanel({
   rememberCollapsed = null,
   taskId = null,
   label = '',
+  source = '',
   plan = [],
   animate = null,
   tickMs = null,
@@ -3051,6 +3221,10 @@ export function createActivityPanel({
       const chars = step.chars !== undefined ? ` · ${step.chars.toLocaleString('en-US')} chars` : '';
       return `[fetch]  ${step.url || ''}${code}${chars}${dur}`;
     }
+    if (step.tool === 'background_job') {
+      const target = [step.action || 'list', step.jobId || ''].filter(Boolean).join(' ');
+      return `[bg: ${target}]${dur}`;
+    }
     return `[${step.tool || 'tool'}: ${step.status}]  ${step.error || step.detail || ''}`;
   }
 
@@ -3100,6 +3274,7 @@ export function createActivityPanel({
     const elapsed = formatDurationShort(performance.now() - startedAt);
     const headerParts = [
       taskId !== null ? `#${taskId}` : '',
+      source === 'telegram' ? '➤ tg' : '',
       phase,
       round > 1 && !/round/i.test(phase) ? `r${round}` : '',
       elapsed,
@@ -3111,10 +3286,11 @@ export function createActivityPanel({
     const titleLabel = (label && labelRoom >= 12) ? ` · ${fitPlain(label, labelRoom)}` : '';
     const headerText = fitPlain(`${baseHeader}${titleLabel}`, maxHeaderWidth);
     const topFill = Math.max(1, width - displayWidth(headerText) - 5);
-    const topLine = `  ${style.muted('╭─ ')}${style.accent(headerText)}${style.muted(' ' + '─'.repeat(topFill) + '╮')}`;
+    const frameBorder = style.sky || style.muted;
+    const topLine = `  ${frameBorder('╭─ ')}${style.accent(headerText)}${frameBorder(' ' + '─'.repeat(topFill) + '╮')}`;
 
     function frameRow(content) {
-      return `  ${style.muted('│')} ${padRight(content, innerWidth)} ${style.muted('│')}`;
+      return `  ${frameBorder('│')} ${padRight(content, innerWidth)} ${frameBorder('│')}`;
     }
 
     const stats = aggregateStats();
@@ -3200,8 +3376,16 @@ export function createActivityPanel({
     const activeList = [...activeTools.values()];
     if (activeList.length === 1) {
       const item = activeList[0];
+      const toolElapsedMs = item.startedAt ? (performance.now() - item.startedAt) : 0;
+      const toolDur = toolElapsedMs >= 2000 ? ` · ${formatDurationShort(toolElapsedMs)}` : '';
+      const bgLabel = () => {
+        const base = ['Bg', [item.action || 'list', item.jobId || ''].filter(Boolean).join(' ')].join(' · ');
+        return item.matchRegex ? `${base} (/${item.matchRegex}/)` : base;
+      };
       const activeLabel = item.tool === 'shell'
-        ? `Shell · ${item.command}${item.outputLine ? `  (${item.outputLine})` : ''}`
+        ? `Shell · ${item.command}${toolDur}${item.outputLine ? `  (${item.outputLine})` : ''}`
+        : item.tool === 'background_job'
+          ? `${bgLabel()}${toolDur}`
         : item.tool === 'edit_file' || item.tool === 'multi_edit'
           ? `Edit · ${item.path || ''}`
         : item.tool === 'write_file'
@@ -3219,19 +3403,19 @@ export function createActivityPanel({
             : item.tool === 'list_directory'
               ? `List · ${item.path || '.'}`
             : item.tool === 'delegate_explore'
-              ? `Explore · ${item.question || ''}`
+              ? `Explore · ${item.question || ''}${toolDur}`
             : item.tool === 'web_fetch'
-              ? `Fetch · ${item.url || ''}`
+              ? `Fetch · ${item.url || ''}${toolDur}`
             : item.tool === 'start_plan'
               ? `Plan · ${item.title || ''}`
-              : item.tool;
+              : `${item.tool}${toolDur}`;
       rows.push(frameRow(`${style.accent('▸')} ${fitPlain(activeLabel, innerWidth - 2)}`));
     } else if (activeList.length > 1) {
-      const names = activeList.map(i => i.path || i.query || i.command || i.tool);
+      const names = activeList.map(i => i.path || i.query || i.command || i.jobId || i.tool);
       rows.push(frameRow(`${style.accent('▸')} ${fitPlain(`Running ${activeList.length} tools (${summarizeNames(names, 3)})`, innerWidth - 2)}`));
     }
 
-    const bottomLine = `  ${style.muted('╰' + '─'.repeat(Math.max(1, width - 2)) + '╯')}`;
+    const bottomLine = `  ${frameBorder('╰' + '─'.repeat(Math.max(1, width - 2)) + '╯')}`;
     const out = [topLine, ...rows.slice(-4), bottomLine];
     if (planSteps.length > 0) {
       const done = planSteps.filter(s => s.status === 'done').length;

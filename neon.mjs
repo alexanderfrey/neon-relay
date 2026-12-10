@@ -2004,6 +2004,22 @@ async function main() {
         if (usage) statusUsage = usage;
         refreshFooter(statusContext, phaseLabel || currentPhase, statusUsage);
       },
+      createTaskPanel: (process.stderr.isTTY && process.env.TERM !== 'dumb')
+        ? item => {
+            const existingPlan = session.getPlan?.() ?? [];
+            const activePlan = existingPlan.some(step => step.status !== 'done') ? existingPlan : [];
+            return createActivityPanel({
+              live,
+              output: process.stderr,
+              style: ui,
+              rememberCollapsed: chat ? rememberCollapsed : null,
+              taskId: item.id,
+              label: truncateLabel(display(item.label || ''), 60),
+              source: 'telegram',
+              plan: activePlan,
+            });
+          }
+        : null,
     });
     telegramController = new AbortController();
   }
