@@ -1967,15 +1967,16 @@ test('createChatInput paints full-width subtle input background without bleeding
             } else if (cmd === 'K') {
               ensureRow(row);
               const start = n === 2 ? 0 : col;
-              // Exact VT100/xterm BCE behavior: EL 0 at pendingWrap erases column COLS-1!
-              for (let c = start; c < COLS; c++) grid[row][c] = { ch: ' ', bg: activeBg };
+              // Simulate a NON-BCE terminal (Apple Terminal / tmux / screen): EL always uses default bg ''.
+              // Input rows must still paint full window width via explicit padded spaces!
+              for (let c = start; c < COLS; c++) grid[row][c] = { ch: ' ', bg: '' };
               pendingWrap = false;
             } else if (cmd === 'J') {
               ensureRow(row);
               if (n === 0) {
-                for (let c = col; c < COLS; c++) grid[row][c] = { ch: ' ', bg: activeBg };
+                for (let c = col; c < COLS; c++) grid[row][c] = { ch: ' ', bg: '' };
                 for (let r = row + 1; r < ROWS; r++) {
-                  for (let c = 0; c < COLS; c++) grid[r][c] = { ch: ' ', bg: activeBg };
+                  for (let c = 0; c < COLS; c++) grid[r][c] = { ch: ' ', bg: '' };
                 }
               }
               pendingWrap = false;

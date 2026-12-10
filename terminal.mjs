@@ -161,11 +161,29 @@ function preserveInputBackground(text, inputBg) {
   ));
 }
 
-function formatStyledInputSegment(seg, columns, inputBg) {
+function formatStyledInputSegment(seg, columns, inputBg, { restoreCursor = false } = {}) {
   const body = preserveInputBackground(seg, inputBg);
   const w = displayWidth(seg);
-  const exactMultiple = columns > 0 && w > 0 && w % columns === 0;
-  return `${inputBg}${body}${exactMultiple ? '' : '\x1b[K'}${RESET_INPUT_BG}`;
+  const rem = columns > 0
+    ? (w === 0 ? columns : (columns - (w % columns)) % columns)
+    : 0;
+  if (rem === 0) {
+    return `${inputBg}${body}${RESET_INPUT_BG}`;
+  }
+  const pad = ' '.repeat(rem);
+  return restoreCursor
+    ? `${inputBg}${body}\x1b7${pad}\x1b8${RESET_INPUT_BG}`
+    : `${inputBg}${body}${pad}${RESET_INPUT_BG}`;
+}
+
+function formatStyledInputBody(text, columns, inputBg) {
+  const segs = String(text).split('\n');
+  if (segs.length === 1) {
+    return formatStyledInputSegment(segs[0], columns, inputBg, { restoreCursor: true });
+  }
+  return segs
+    .map((seg, idx) => formatStyledInputSegment(seg, columns, inputBg, { restoreCursor: idx === segs.length - 1 }))
+    .join('\r\n');
 }
 
 function formatStyledInputLines(lines, columns, inputBg) {
@@ -173,7 +191,7 @@ function formatStyledInputLines(lines, columns, inputBg) {
   for (const line of lines) {
     const segs = String(line).replace(/\r\n/g, '\n').split('\n');
     for (const seg of segs) {
-      out += formatStyledInputSegment(seg, columns, inputBg) + '\n';
+      out += formatStyledInputSegment(seg, columns, inputBg) + '\r\n';
     }
   }
   return out;
@@ -1482,19 +1500,36 @@ export function createChatInput(input, output, {
           done();
           return;
         }
-        // Readline _refreshLine emits \x1b[0J right before printing "<prompt><line>".
-        // Background is always reset between chunks, so \x1b[0J clears with default background.
-        if (/^(?:\x1b\[[0-9;?]*[A-Za-z])*?\x1b\[0?J$/.test(str)) {
-          expectRefreshBody = true;
-          expectWrapSpace = false;
-          editorOutput.write(str);
+        const cols = editorOutput.columns || output.columns || 80;
+        // Readline _refreshLine emits \x1b[0J (or \x1b[2K/\x1b[K) right before printing "<prompt><line>".
+        // Handle both separate writes (Node.js) and combined single-chunk writes (e.g. Bun).
+        const eraseMatch = str.match(/^((?:\x1b\[[0-9;?]*[A-Za-z]|\r)*?\x1b\[(?:0?J|[02]?K))([\s\S]*)$/);
+        if (eraseMatch) {
+          const [, prefix, rest] = eraseMatch;
+          if (!rest) {
+            expectRefreshBody = true;
+            expectWrapSpace = false;
+            editorOutput.write(prefix);
+            done();
+            return;
+          }
+          expectRefreshBody = false;
+          const tailMatch = rest.match(/^([\s\S]*?)((?:\x1b\[\d+[GABCD])+)$/);
+          const bodyRaw = tailMatch ? tailMatch[1] : rest;
+          const suffix = tailMatch ? tailMatch[2] : '';
+          const styled = formatStyledInputBody(bodyRaw, cols, resolvedInputBg);
+          const lastSeg = bodyRaw.split('\n').at(-1) || '';
+          const lastW = displayWidth(lastSeg);
+          expectWrapSpace = !suffix && cols > 0 && lastW > 0 && lastW % cols === 0;
+          editorOutput.write(prefix + styled + suffix);
           done();
           return;
         }
         // Readline emits a single " " right after an exact-column-width refresh to force wrapping.
         if (expectWrapSpace && str === ' ') {
           expectWrapSpace = false;
-          editorOutput.write(`${resolvedInputBg} \x1b[K${RESET_INPUT_BG}`);
+          const restPad = cols > 1 ? `\x1b7${' '.repeat(cols - 1)}\x1b8` : '';
+          editorOutput.write(`${resolvedInputBg} ${restPad}${RESET_INPUT_BG}`);
           done();
           return;
         }
@@ -1502,7 +1537,7 @@ export function createChatInput(input, output, {
         if (!hasPrintable) {
           if (expectRefreshBody && /^\x1b\[\d+G$/.test(str) && !rl?.line && !(rl?.getPrompt?.())) {
             expectRefreshBody = false;
-            editorOutput.write(`${resolvedInputBg}\x1b[K${RESET_INPUT_BG}${str}`);
+            editorOutput.write(`${formatStyledInputSegment('', cols, resolvedInputBg, { restoreCursor: true })}${str}`);
             done();
             return;
           }
@@ -1516,21 +1551,24 @@ export function createChatInput(input, output, {
         }
         if (expectRefreshBody) {
           expectRefreshBody = false;
-          const cols = editorOutput.columns || output.columns || 80;
           const segs = str.split('\n');
-          const styled = segs.map(seg => formatStyledInputSegment(seg, cols, resolvedInputBg)).join('\n');
+          const styled = formatStyledInputBody(str, cols, resolvedInputBg);
           const lastW = displayWidth(segs[segs.length - 1]);
           expectWrapSpace = cols > 0 && lastW > 0 && lastW % cols === 0;
           editorOutput.write(styled);
           done();
           return;
         }
-        // Fast-path character echo at end of line (row already tinted by _refreshLine).
+        // Direct initial prompt write (without a preceding erase sequence) still fills full window width.
         expectWrapSpace = false;
+        if (!rl?.line && str === rl?.getPrompt?.()) {
+          editorOutput.write(formatStyledInputBody(str, cols, resolvedInputBg));
+          done();
+          return;
+        }
+        // Fast-path character echo at end of line (row already padded full-width by _refreshLine).
         if (str.includes('\n')) {
-          const cols = editorOutput.columns || output.columns || 80;
-          const segs = str.split('\n');
-          editorOutput.write(segs.map(seg => formatStyledInputSegment(seg, cols, resolvedInputBg)).join('\n'));
+          editorOutput.write(formatStyledInputBody(str, cols, resolvedInputBg));
         } else {
           editorOutput.write(`${resolvedInputBg}${preserveInputBackground(str, resolvedInputBg)}${RESET_INPUT_BG}`);
         }
