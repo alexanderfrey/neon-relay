@@ -631,6 +631,10 @@ function formatToolStepLine(event) {
   }
   if (event.phase === 'done') {
     if (event.tool === 'read_file') {
+      if (event.media) {
+        const dims = event.width && event.height ? ` · ${event.width}x${event.height}` : '';
+        return `• Read <code>${escapeHtml(display(event.path))}</code> (${escapeHtml(event.mimeType || 'media')}${dims} · ${event.bytes.toLocaleString('en-US')} B)`;
+      }
       const range = event.outline ? ':outline' : (event.partial && event.startLine !== null ? `:${event.startLine}-${event.endLine}` : '');
       return `• Read <code>${escapeHtml(display(event.path) + range)}</code> (${event.bytes.toLocaleString('en-US')} B)`;
     }
@@ -644,6 +648,7 @@ function formatToolStepLine(event) {
         : `• Auto-plan skipped (${escapeHtml(event.reason || 'declined')})`;
     }
     if (event.tool === 'delegate_explore') return `• Explore <i>${escapeHtml(truncateLabel(display(event.question || ''), 48))}</i> (${event.rounds ?? 0} rounds)`;
+    if (event.tool === 'web_fetch') return `• Fetch <code>${escapeHtml(truncateLabel(display(event.url || ''), 56))}</code> (${event.httpStatus ?? 200} · ${(event.chars ?? 0).toLocaleString('en-US')} chars)`;
   }
   return null;
 }
@@ -1303,6 +1308,9 @@ export function createTelegramRelay({
       const lines = [
         `<b>Model:</b> <code>${escapeHtml(session.model)}</code>${session.provider && session.provider !== 'gemini' ? ` (${escapeHtml(session.provider)})` : ''} · <b>Effort:</b> <code>${escapeHtml(session.getEffort())}</code>`,
         `<b>Workspace:</b> <code>${escapeHtml(display(session.workspace))}</code>`,
+        ...(session.getExtraDirs?.().length
+          ? [`<b>Read-only dirs:</b> ${session.getExtraDirs().map(d => `<code>${escapeHtml(display(d))}</code>`).join(', ')}`]
+          : []),
         `<b>Context:</b> <code>${bar}</code> ${ctxPct}%`,
         ...(session.getUsage ? [`<b>Usage:</b> ${escapeHtml(formatUsageDetail(session.getUsage()))}`] : []),
         '',

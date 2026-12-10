@@ -477,3 +477,27 @@ test('readOpenAiStream deduplicates OpenRouter reasoning fields, handles indexle
     /stream ended before the response was complete/i,
   );
 });
+
+test('toOpenAiMessages preserves multimodal inlineData attached alongside functionResponse parts', () => {
+  const contents = [
+    { role: 'user', parts: [{ text: 'Look at plot.png' }] },
+    { role: 'model', parts: [{ functionCall: { id: 'call_plot', name: 'read_file', args: { path: 'plot.png' } } }] },
+    {
+      role: 'user',
+      parts: [
+        { functionResponse: { id: 'call_plot', name: 'read_file', response: { media: true, path: 'plot.png', mimeType: 'image/png' } } },
+        { text: '[Attached media from read_file: plot.png (image/png, 24 bytes)]' },
+        { inlineData: { mimeType: 'image/png', data: 'QUJD' } },
+      ],
+    },
+  ];
+  const messages = toOpenAiMessages(contents, 'Sys');
+  assert.equal(messages[3].role, 'tool');
+  assert.equal(messages[3].tool_call_id, 'call_plot');
+  assert.equal(messages[4].role, 'user');
+  assert.ok(Array.isArray(messages[4].content));
+  assert.equal(messages[4].content[0].type, 'text');
+  assert.equal(messages[4].content[1].type, 'image_url');
+  assert.equal(messages[4].content[1].image_url.url, 'data:image/png;base64,QUJD');
+});
+

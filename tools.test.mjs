@@ -8,11 +8,15 @@ import {
   deleteWorkspaceFile,
   editWorkspaceFile,
   executeToolCalls,
+  fetchWebPage,
   findFiles,
   globToRegExp,
   groupToolCalls,
+  htmlToReadableText,
+  listDirectory,
   moveWorkspaceFile,
   multiEditWorkspaceFile,
+  normalizeExtraDirs,
   planEditWorkspaceFile,
   readWorkspaceFile,
   resolveWorkspaceDirectory,
@@ -688,3 +692,190 @@ test('deleteWorkspaceFile unlinks a workspace symlink without deleting its targe
   // Invalid character class range throws a clean glob error
   assert.throws(() => globToRegExp('[z-a].js'), /Invalid glob pattern/);
 });
+
+test('readWorkspaceFile reads local images (PNG/GIF/JPEG/WebP), PDFs, and audio as multimodal inlineData with dimensions', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-tools-media-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // Minimal valid PNG header with IHDR chunk (320x240)
+  const png = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+  png.writeUInt32BE(13, 8);
+  png.write('IHDR', 12, 'ascii');
+  png.writeUInt32BE(320, 16);
+  png.writeUInt32BE(240, 20);
+  await writeFile(join(dir, 'loss.png'), png);
+
+  // Extensionless file with PNG magic bytes
+  await writeFile(join(dir, 'chart_blob'), png);
+
+  // Minimal GIF89a header (640x480)
+  const gif = Buffer.alloc(10);
+  gif.write('GIF89a', 0, 'ascii');
+  gif.writeUInt16LE(640, 6);
+  gif.writeUInt16LE(480, 8);
+  await writeFile(join(dir, 'anim.gif'), gif);
+
+  // Minimal PDF header
+  const pdf = Buffer.from('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n');
+  await writeFile(join(dir, 'paper.pdf'), pdf);
+
+  // Plain UTF-8 text starting with "BM" must NOT be misidentified as BMP
+  await writeFile(join(dir, 'notes.txt'), 'BM25 retrieval score = 0.88\n');
+
+  // Unsupported random binary file still throws a clear error
+  await writeFile(join(dir, 'weights.bin'), Buffer.from([0xff, 0xfe, 0x00, 0x01, 0x80, 0x81]));
+
+  const pngRes = await readWorkspaceFile(dir, 'loss.png');
+  assert.equal(pngRes.media, true);
+  assert.equal(pngRes.mimeType, 'image/png');
+  assert.equal(pngRes.width, 320);
+  assert.equal(pngRes.height, 240);
+  assert.equal(pngRes.bytes, png.length);
+  assert.equal(pngRes.inlineData.mimeType, 'image/png');
+  assert.equal(pngRes.inlineData.data, png.toString('base64'));
+  assert.equal(pngRes.note, undefined);
+
+  // Passing outline/startLine on media ignores them gracefully with a note
+  const pngWithRange = await readWorkspaceFile(dir, 'loss.png', { startLine: 1, endLine: 10 });
+  assert.equal(pngWithRange.media, true);
+  assert.match(pngWithRange.note, /ignored startLine\/endLine/i);
+
+  // Extensionless PNG sniffed via magic bytes
+  const sniffedRes = await readWorkspaceFile(dir, 'chart_blob');
+  assert.equal(sniffedRes.media, true);
+  assert.equal(sniffedRes.mimeType, 'image/png');
+  assert.equal(sniffedRes.width, 320);
+
+  // GIF dimensions
+  const gifRes = await readWorkspaceFile(dir, 'anim.gif');
+  assert.equal(gifRes.media, true);
+  assert.equal(gifRes.mimeType, 'image/gif');
+  assert.equal(gifRes.width, 640);
+  assert.equal(gifRes.height, 480);
+
+  // PDF media
+  const pdfRes = await readWorkspaceFile(dir, 'paper.pdf');
+  assert.equal(pdfRes.media, true);
+  assert.equal(pdfRes.mimeType, 'application/pdf');
+  assert.equal(pdfRes.inlineData.data, pdf.toString('base64'));
+
+  // "BM25..." text file remains normal UTF-8 text
+  const bmText = await readWorkspaceFile(dir, 'notes.txt');
+  assert.equal(bmText.media, undefined);
+  assert.match(bmText.text, /BM25/);
+
+  // Unsupported binary rejects cleanly
+  await assert.rejects(() => readWorkspaceFile(dir, 'weights.bin'), /not valid UTF-8 text or a supported media format/i);
+});
+
+test('extraDirs (--add-dir) enables read-only access via list/read/find/search while blocking writes and protected files', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'neon-ws-main-'));
+  const ext = await mkdtemp(join(tmpdir(), 'neon-ws-ext-'));
+  t.after(() => Promise.all([
+    rm(ws, { recursive: true, force: true }),
+    rm(ext, { recursive: true, force: true }),
+  ]));
+
+  await writeFile(join(ws, 'app.js'), 'console.log("main");\n');
+  await mkdir(join(ext, 'runs'), { recursive: true });
+  await writeFile(join(ext, 'runs', 'train.log'), 'epoch 1 loss=1.42\nepoch 2 OOM detected\n');
+  await writeFile(join(ext, '.env'), 'SECRET=topsecret\n');
+
+  const extraDirs = await normalizeExtraDirs([ext, ext, ws], ws);
+  assert.equal(extraDirs.length, 1);
+
+  // Without extraDirs, external read is rejected
+  await assert.rejects(() => readWorkspaceFile(ws, join(ext, 'runs', 'train.log')), /outside the workspace/i);
+
+  // With extraDirs, list/read/find/search all work on external absolute paths
+  const listed = await listDirectory(ws, ext, { extraDirs });
+  assert.ok(listed.entries.includes('runs/'));
+  assert.equal(listed.entries.includes('.env'), false);
+
+  const readRes = await readWorkspaceFile(ws, join(ext, 'runs', 'train.log'), { extraDirs });
+  assert.match(readRes.text, /OOM detected/);
+
+  const found = await findFiles(ws, { path: ext, pattern: '*.log' }, { extraDirs });
+  assert.equal(found.totalMatches, 1);
+  assert.ok(found.files[0].endsWith('/runs/train.log'));
+
+  const searched = await searchFiles(ws, { path: ext, query: 'OOM' }, { extraDirs });
+  assert.equal(searched.totalMatches, 1);
+  assert.ok(searched.matches[0].path.endsWith('/runs/train.log'));
+
+  // Protected files inside extraDirs are still blocked
+  await assert.rejects(() => readWorkspaceFile(ws, join(ext, '.env'), { extraDirs }), /protected/i);
+
+  // Writes to extraDirs remain strictly blocked (read-only mount)
+  await assert.rejects(() => writeWorkspaceFile(ws, join(ext, 'runs', 'new.txt'), 'nope'), /outside the workspace/i);
+  await assert.rejects(() => editWorkspaceFile(ws, join(ext, 'runs', 'train.log'), { oldText: 'OOM', newText: 'OK' }), /outside the workspace/i);
+});
+
+test('fetchWebPage converts HTML to readable text, pretty-prints JSON, follows public redirects, and blocks private/SSRF targets', async () => {
+  const htmlParsed = htmlToReadableText(
+    '<html><head><title>PyTorch &amp; Docs</title><style>body{color:red}</style></head>' +
+    '<body><h1>Overview</h1><script>alert(1)</script><p>Use <code>torch.compile()</code> via <a href="https://pytorch.org/docs">the docs</a>.</p>' +
+    '<ul><li>Fast</li><li>Clean</li></ul><pre>x = 1 &lt; 2</pre></body></html>',
+  );
+  assert.equal(htmlParsed.title, 'PyTorch & Docs');
+  assert.match(htmlParsed.text, /# Overview/);
+  assert.match(htmlParsed.text, /`torch\.compile\(\)`/);
+  assert.match(htmlParsed.text, /the docs \(https:\/\/pytorch\.org\/docs\)/);
+  assert.match(htmlParsed.text, /- Fast/);
+  assert.match(htmlParsed.text, /x = 1 < 2/);
+  assert.equal(htmlParsed.text.includes('alert(1)'), false);
+  assert.equal(htmlParsed.text.includes('color:red'), false);
+
+  // Redirect + HTML conversion + maxChars truncation
+  const seenUrls = [];
+  const mockFetch = async url => {
+    seenUrls.push(url);
+    if (url === 'https://example.com/start') {
+      return new Response('', { status: 302, headers: { location: '/docs/page' } });
+    }
+    if (url === 'https://example.com/docs/page') {
+      return new Response('<html><head><title>API Guide</title></head><body><h2>Intro</h2><p>' + 'hello '.repeat(400) + '</p></body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+    if (url === 'https://example.com/data.json') {
+      return new Response('{"version":"1.2.3","ok":true}', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (url === 'https://example.com/redir-ssrf') {
+      return new Response('', { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } });
+    }
+    if (url === 'https://example.com/archive.zip') {
+      return new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
+        status: 200,
+        headers: { 'content-type': 'application/zip' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const page = await fetchWebPage('https://example.com/start', { maxChars: 1000, fetchImpl: mockFetch });
+  assert.deepEqual(seenUrls, ['https://example.com/start', 'https://example.com/docs/page']);
+  assert.equal(page.status, 200);
+  assert.equal(page.title, 'API Guide');
+  assert.equal(page.truncated, true);
+  assert.equal(page.chars, 1000);
+  assert.match(page.content, /## Intro/);
+
+  const jsonRes = await fetchWebPage('https://example.com/data.json', { fetchImpl: mockFetch });
+  assert.match(jsonRes.content, /"version": "1\.2\.3"/);
+
+  // SSRF & scheme guards
+  await assert.rejects(() => fetchWebPage('file:///etc/passwd', { fetchImpl: mockFetch }), /Only http: and https:/i);
+  await assert.rejects(() => fetchWebPage('http://localhost:8080/secret', { fetchImpl: mockFetch }), /Blocked private\/local host/i);
+  await assert.rejects(() => fetchWebPage('http://127.0.0.1:9000/', { fetchImpl: mockFetch }), /Blocked private\/local IP/i);
+  await assert.rejects(() => fetchWebPage('http://169.254.169.254/latest', { fetchImpl: mockFetch }), /Blocked private\/local IP/i);
+  await assert.rejects(() => fetchWebPage('https://example.com/redir-ssrf', { fetchImpl: mockFetch }), /Blocked private\/local IP/i);
+  await assert.rejects(() => fetchWebPage('https://example.com/archive.zip', { fetchImpl: mockFetch }), /Unsupported content-type/i);
+});
+
+

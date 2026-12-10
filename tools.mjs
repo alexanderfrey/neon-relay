@@ -1,9 +1,12 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
 import { lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
-export const parallelTools = new Set(['list_directory', 'read_file', 'search_files', 'find_files']);
+export const parallelTools = new Set(['list_directory', 'read_file', 'search_files', 'find_files', 'web_fetch']);
 export const writeTools = new Set(['edit_file', 'multi_edit', 'write_file', 'delete_file', 'move_file']);
 export const defaultIgnoredDirs = new Set([
   'node_modules', '.next', 'dist', 'build', 'coverage',
@@ -34,8 +37,76 @@ export async function resolveWorkspaceDirectory(workspace, input = '.') {
   return { root, target, local };
 }
 
-export async function listDirectory(workspace, inputPath) {
-  const { target, local } = await resolveWorkspacePath(workspace, inputPath);
+function expandHomePath(p) {
+  const s = String(p || '').trim();
+  if (!s) return s;
+  if (s === '~') return homedir();
+  if (s.startsWith('~/') || s.startsWith('~\\')) return join(homedir(), s.slice(2));
+  return s;
+}
+
+export async function normalizeExtraDirs(dirs = [], workspace = process.cwd()) {
+  const list = Array.isArray(dirs) ? dirs : [dirs];
+  const rootReal = await realpath(workspace).catch(() => resolve(workspace));
+  const out = [];
+  const seen = new Set([rootReal]);
+  for (const raw of list) {
+    const trimmed = expandHomePath(raw);
+    if (!trimmed) continue;
+    if (trimmed.includes('\0') || protectedPath(trimmed)) {
+      throw Error(`Invalid or protected --add-dir path: ${raw}`);
+    }
+    const candidate = resolve(rootReal, trimmed);
+    let real;
+    try {
+      real = await realpath(candidate);
+    } catch (err) {
+      throw Error(`Cannot access --add-dir "${raw}": ${err.message}`);
+    }
+    const info = await stat(real);
+    if (!info.isDirectory()) {
+      throw Error(`--add-dir path is not a directory: ${raw}`);
+    }
+    if (!seen.has(real)) {
+      seen.add(real);
+      out.push(real);
+    }
+  }
+  return out;
+}
+
+export async function resolveReadPath(workspace, input, extraDirs = []) {
+  if (typeof input !== 'string' || !input.trim() || input.includes('\0') || protectedPath(input)) {
+    throw Error('Invalid or protected path.');
+  }
+  const expanded = expandHomePath(input);
+  const [root, target] = await Promise.all([realpath(workspace), realpath(resolve(workspace, expanded))]);
+  const local = relative(root, target);
+  if (!isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep) && !protectedPath(local)) {
+    return { root, target, local: local || '.', relFromRoot: local || '.', external: false };
+  }
+  if (Array.isArray(extraDirs) && extraDirs.length > 0) {
+    for (const dir of extraDirs) {
+      if (!dir) continue;
+      const extraRoot = await realpath(dir).catch(() => null);
+      if (!extraRoot) continue;
+      const extraRel = relative(extraRoot, target);
+      if (!isAbsolute(extraRel) && extraRel !== '..' && !extraRel.startsWith('..' + sep) && !protectedPath(extraRel)) {
+        return {
+          root: extraRoot,
+          target,
+          local: target,
+          relFromRoot: extraRel || '.',
+          external: true,
+        };
+      }
+    }
+  }
+  throw Error('Path outside the workspace or protected.');
+}
+
+export async function listDirectory(workspace, inputPath, { extraDirs = [] } = {}) {
+  const { target, local } = await resolveReadPath(workspace, inputPath, extraDirs);
   const items = (await readdir(target, { withFileTypes: true })).filter(e => !protectedPath(e.name));
   return {
     path: local,
@@ -113,7 +184,134 @@ export function extractFileOutline(text, filePath = '', { maxEntries = 200 } = {
   };
 }
 
-export async function readWorkspaceFile(workspace, inputPath, { startLine, endLine, lineNumbers = false, outline = false, signal } = {}) {
+const mediaMimeByExt = new Map([
+  ['png', 'image/png'],
+  ['jpg', 'image/jpeg'],
+  ['jpeg', 'image/jpeg'],
+  ['webp', 'image/webp'],
+  ['gif', 'image/gif'],
+  ['bmp', 'image/bmp'],
+  ['avif', 'image/avif'],
+  ['pdf', 'application/pdf'],
+  ['wav', 'audio/wav'],
+  ['mp3', 'audio/mpeg'],
+  ['ogg', 'audio/ogg'],
+  ['flac', 'audio/flac'],
+  ['m4a', 'audio/mp4'],
+]);
+
+function sniffMediaMimeFromBytes(data) {
+  if (!Buffer.isBuffer(data) || data.length < 4) return null;
+  if (
+    data.length >= 8 &&
+    data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 &&
+    data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (data.length >= 6) {
+    const head6 = data.subarray(0, 6).toString('ascii');
+    if (head6 === 'GIF87a' || head6 === 'GIF89a') return 'image/gif';
+  }
+  if (
+    data.length >= 12 &&
+    data.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    data.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  if (data.length >= 5 && data.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return 'application/pdf';
+  }
+  if (
+    data.length >= 26 &&
+    data[0] === 0x42 && data[1] === 0x4d &&
+    data.readUInt32LE(2) === data.length
+  ) {
+    return 'image/bmp';
+  }
+  return null;
+}
+
+export function detectReadableMediaMime(filePath, data) {
+  const sniffed = sniffMediaMimeFromBytes(data);
+  if (sniffed) return sniffed;
+  const ext = (String(filePath || '').match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
+  return mediaMimeByExt.get(ext) || null;
+}
+
+export function readImageDimensions(data, mimeType) {
+  if (!Buffer.isBuffer(data) || !mimeType || !mimeType.startsWith('image/')) return null;
+  try {
+    if (mimeType === 'image/png' && data.length >= 24 && data.subarray(12, 16).toString('ascii') === 'IHDR') {
+      const width = data.readUInt32BE(16);
+      const height = data.readUInt32BE(20);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (mimeType === 'image/gif' && data.length >= 10) {
+      const width = data.readUInt16LE(6);
+      const height = data.readUInt16LE(8);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (mimeType === 'image/bmp' && data.length >= 26) {
+      const width = data.readInt32LE(18);
+      const height = Math.abs(data.readInt32LE(22));
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    if (mimeType === 'image/webp' && data.length >= 30) {
+      const chunk = data.subarray(12, 16).toString('ascii');
+      if (chunk === 'VP8X' && data.length >= 30) {
+        const width = 1 + (data[24] | (data[25] << 8) | (data[26] << 16));
+        const height = 1 + (data[27] | (data[28] << 8) | (data[29] << 16));
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      if (chunk === 'VP8 ' && data.length >= 30) {
+        const width = data.readUInt16LE(26) & 0x3fff;
+        const height = data.readUInt16LE(28) & 0x3fff;
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      if (chunk === 'VP8L' && data.length >= 25 && data[20] === 0x2f) {
+        const bits = data.readUInt32LE(21);
+        const width = (bits & 0x3fff) + 1;
+        const height = ((bits >> 14) & 0x3fff) + 1;
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+    }
+    if (mimeType === 'image/jpeg' && data.length >= 4 && data[0] === 0xff && data[1] === 0xd8) {
+      let offset = 2;
+      while (offset + 4 < data.length) {
+        while (offset < data.length && data[offset] !== 0xff) offset++;
+        while (offset < data.length && data[offset] === 0xff) offset++;
+        if (offset >= data.length) break;
+        const marker = data[offset++];
+        if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+        if (marker >= 0xd0 && marker <= 0xd8) continue; // standalone markers
+        if (offset + 2 > data.length) break;
+        const segLen = data.readUInt16BE(offset);
+        if (segLen < 2 || offset + segLen > data.length) break;
+        const isSof =
+          (marker >= 0xc0 && marker <= 0xc3) ||
+          (marker >= 0xc5 && marker <= 0xc7) ||
+          (marker >= 0xc9 && marker <= 0xcb) ||
+          (marker >= 0xcd && marker <= 0xcf);
+        if (isSof && segLen >= 7) {
+          const height = data.readUInt16BE(offset + 3);
+          const width = data.readUInt16BE(offset + 5);
+          return width > 0 && height > 0 ? { width, height } : null;
+        }
+        offset += segLen;
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function readWorkspaceFile(workspace, inputPath, { startLine, endLine, lineNumbers = false, outline = false, extraDirs = [], signal } = {}) {
   if (typeof lineNumbers !== 'boolean') {
     throw Error('lineNumbers must be a boolean.');
   }
@@ -128,7 +326,7 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
     [reqStart, reqEnd] = [reqEnd, reqStart];
   }
   const hasRange = reqStart !== null || reqEnd !== null;
-  const { target, local } = await resolveWorkspacePath(workspace, inputPath);
+  const { target, local } = await resolveReadPath(workspace, inputPath, extraDirs);
   const info = await stat(target);
   if (!info.isFile()) {
     throw Error('Expected a regular file.');
@@ -137,8 +335,43 @@ export async function readWorkspaceFile(workspace, inputPath, { startLine, endLi
     throw Error('File exceeds 10 MiB limit for read_file. Propose a targeted shell command.');
   }
   const data = await readFile(target, signal ? { signal } : undefined);
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
   const fileState = { mtimeMs: info.mtimeMs, sha256: sha256Hex(data), bytes: data.length };
+
+  const mediaMime = detectReadableMediaMime(local, data);
+  if (mediaMime) {
+    const dims = readImageDimensions(data, mediaMime);
+    const ignoredOpts = [];
+    if (outline) ignoredOpts.push('outline');
+    if (hasRange) ignoredOpts.push('startLine/endLine');
+    const note = ignoredOpts.length
+      ? `Binary media file (${mediaMime}); ignored ${ignoredOpts.join(' and ')} and attached full media for inspection.`
+      : null;
+    return {
+      path: local,
+      media: true,
+      mimeType: mediaMime,
+      bytes: data.length,
+      fileBytes: data.length,
+      ...(dims ? { width: dims.width, height: dims.height } : {}),
+      startLine: null,
+      endLine: null,
+      totalLines: null,
+      partial: false,
+      inlineData: {
+        mimeType: mediaMime,
+        data: data.toString('base64'),
+      },
+      ...(note ? { note } : {}),
+      fileState,
+    };
+  }
+
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+  } catch {
+    throw Error(`File "${local}" is not valid UTF-8 text or a supported media format (PNG, JPEG, WebP, GIF, BMP, AVIF, PDF, WAV, MP3, OGG, FLAC, M4A).`);
+  }
 
   if (outline) {
     const out = extractFileOutline(text, local);
@@ -708,7 +941,7 @@ async function searchFilesWithRipgrep(root, target, local, {
   });
 }
 
-export async function findFiles(workspace, args = {}, { signal } = {}) {
+export async function findFiles(workspace, args = {}, { extraDirs = [], signal } = {}) {
   const pattern = args?.pattern === undefined || args.pattern === '' ? '*' : args.pattern;
   if (typeof pattern !== 'string' || !pattern.trim() || pattern.length > 300) {
     throw Error('Expected a non-empty file glob pattern up to 300 characters.');
@@ -719,24 +952,25 @@ export async function findFiles(workspace, args = {}, { signal } = {}) {
     throw Error('maxResults must be an integer between 1 and 500.');
   }
   const matcher = globToRegExp(pattern);
-  const { root, target, local } = await resolveWorkspacePath(workspace, inputPath);
+  const { root, target, local, relFromRoot, external } = await resolveReadPath(workspace, inputPath, extraDirs);
+  const relLocal = relFromRoot || '.';
 
   let walked = null;
   if (await hasRipgrep()) {
-    walked = await listFilesWithRipgrep(root, target, local, { maxFiles: 10000, signal }).catch(err => {
+    walked = await listFilesWithRipgrep(root, target, relLocal, { maxFiles: 10000, signal }).catch(err => {
       if (signal?.aborted) throw err;
       return null;
     });
   }
   if (!walked) {
-    walked = await walkWorkspaceFiles(root, target, local, { maxFiles: 10000, signal });
+    walked = await walkWorkspaceFiles(root, target, relLocal, { maxFiles: 10000, signal });
   }
   const { files, filesTruncated } = walked;
   const matched = [];
   for (const item of files) {
-    const scopeRel = local === '.' ? item.relPath : relative(local, item.relPath);
+    const scopeRel = relLocal === '.' ? item.relPath : relative(relLocal, item.relPath);
     if (matcher.test(item.relPath) || (scopeRel && matcher.test(scopeRel))) {
-      matched.push(item.relPath);
+      matched.push(external ? join(root, item.relPath) : item.relPath);
     }
   }
   matched.sort((a, b) => a.localeCompare(b));
@@ -751,7 +985,7 @@ export async function findFiles(workspace, args = {}, { signal } = {}) {
   };
 }
 
-export async function searchFiles(workspace, args, { signal } = {}) {
+export async function searchFiles(workspace, args, { extraDirs = [], signal } = {}) {
   const query = args?.query;
   if (typeof query !== 'string' || !query.length || query.length > 500) {
     throw Error('Expected a non-empty search query up to 500 characters.');
@@ -794,14 +1028,16 @@ export async function searchFiles(workspace, args, { signal } = {}) {
 
   const fileGlob = globPattern ? globToRegExp(globPattern) : null;
   const inputPath = args?.path === undefined || args.path === '' ? '.' : args.path;
-  const { root, target, local } = await resolveWorkspacePath(workspace, inputPath);
+  const { root, target, local, relFromRoot, external } = await resolveReadPath(workspace, inputPath, extraDirs);
+  const relLocal = relFromRoot || '.';
+  const formatOutputPath = relPath => (external ? join(root, relPath) : relPath);
   const maxFileBytes = 256 * 1024;
   const concurrency = 16;
   const collectTarget = offset + maxMatches;
 
   // Fast path: ripgrep (respects .gitignore, skips binaries, C/Rust speed).
   if (await hasRipgrep()) {
-    const rgRes = await searchFilesWithRipgrep(root, target, local, {
+    const rgRes = await searchFilesWithRipgrep(root, target, relLocal, {
       query,
       useRegex,
       caseSensitive,
@@ -815,13 +1051,21 @@ export async function searchFiles(workspace, args, { signal } = {}) {
       if (signal?.aborted) throw err;
       return null;
     });
-    if (rgRes) return rgRes;
+    if (rgRes) {
+      if (!external) return rgRes;
+      return {
+        ...rgRes,
+        path: local,
+        ...(rgRes.files ? { files: rgRes.files.map(formatOutputPath) } : {}),
+        ...(rgRes.matches ? { matches: rgRes.matches.map(m => ({ ...m, path: formatOutputPath(m.path) })) } : {}),
+      };
+    }
   }
 
-  const { files: walkedFiles, filesTruncated } = await walkWorkspaceFiles(root, target, local, { maxFiles: 4000, signal });
+  const { files: walkedFiles, filesTruncated } = await walkWorkspaceFiles(root, target, relLocal, { maxFiles: 4000, signal });
   const files = (fileGlob
     ? walkedFiles.filter(item => {
-        const scopeRel = local === '.' ? item.relPath : relative(local, item.relPath);
+        const scopeRel = relLocal === '.' ? item.relPath : relative(relLocal, item.relPath);
         return fileGlob.test(item.relPath) || (scopeRel && fileGlob.test(scopeRel));
       })
     : walkedFiles
@@ -870,11 +1114,11 @@ export async function searchFiles(workspace, args, { signal } = {}) {
       for (let i = 0; i < lines.length; i++) {
         if (lineMatcher(lines[i])) {
           if (filesOnly) {
-            matchedFileSet.add(item.relPath);
+            matchedFileSet.add(formatOutputPath(item.relPath));
             if (matchedFileSet.size >= collectTarget) earlyStopped = true;
             break;
           }
-          const entry = { path: item.relPath, line: i + 1, text: capLine(lines[i]) };
+          const entry = { path: formatOutputPath(item.relPath), line: i + 1, text: capLine(lines[i]) };
           if (contextLines > 0) {
             entry.before = lines.slice(Math.max(0, i - contextLines), i).map(capLine);
             entry.after = lines.slice(i + 1, Math.min(lines.length, i + 1 + contextLines)).map(capLine);
@@ -1724,4 +1968,291 @@ export async function executeToolCalls(calls, runOne, { signal, onBatchStart, on
     if (cancelledError) throw cancelledError;
   }
   return results;
+}
+
+const maxWebFetchBytes = 2 * 1024 * 1024;
+const maxWebFetchRedirects = 5;
+
+function isPrivateOrLocalIp(ip) {
+  const raw = String(ip || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!raw) return true;
+  if (raw.startsWith('::ffff:')) {
+    return isPrivateOrLocalIp(raw.slice(7));
+  }
+  const family = isIP(raw);
+  if (family === 4) {
+    const parts = raw.split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (family === 6) {
+    if (raw === '::1' || raw === '::') return true;
+    if (raw.startsWith('fc') || raw.startsWith('fd')) return true;
+    if (/^fe[89ab]/.test(raw)) return true;
+    return false;
+  }
+  return false;
+}
+
+async function assertSafeFetchUrl(rawUrl, { allowPrivate = false, checkDns = true } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw Error('Invalid URL. Expected an http:// or https:// URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw Error(`Unsupported URL scheme "${parsed.protocol}". Only http: and https: are allowed.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw Error('URLs with embedded credentials are not allowed.');
+  }
+  if (!allowPrivate) {
+    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+      throw Error(`Blocked private/local host "${host}" in web_fetch.`);
+    }
+    if (isIP(host)) {
+      if (isPrivateOrLocalIp(host)) {
+        throw Error(`Blocked private/local IP "${host}" in web_fetch.`);
+      }
+    } else if (checkDns) {
+      let resolved;
+      try {
+        resolved = await lookup(host, { all: true });
+      } catch (err) {
+        throw Error(`DNS lookup failed for "${host}": ${err.message}`);
+      }
+      for (const entry of resolved) {
+        if (isPrivateOrLocalIp(entry.address)) {
+          throw Error(`Blocked private/local address (${entry.address}) resolved for "${host}".`);
+        }
+      }
+    }
+  }
+  return parsed;
+}
+
+function decodeHtmlEntities(str) {
+  const named = {
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'",
+    nbsp: ' ',
+    mdash: '—',
+    ndash: '–',
+    hellip: '…',
+    copy: '©',
+    middot: '·',
+  };
+  return String(str || '').replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (match, body) => {
+    const lower = body.toLowerCase();
+    if (named[lower] !== undefined) return named[lower];
+    if (lower.startsWith('#x')) {
+      const cp = Number.parseInt(lower.slice(2), 16);
+      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
+        try { return String.fromCodePoint(cp); } catch { return match; }
+      }
+    } else if (lower.startsWith('#')) {
+      const cp = Number.parseInt(lower.slice(1), 10);
+      if (Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff) {
+        try { return String.fromCodePoint(cp); } catch { return match; }
+      }
+    }
+    return match;
+  });
+}
+
+export function htmlToReadableText(html) {
+  const raw = String(html || '');
+  const titleMatch = raw.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? decodeHtmlEntities(titleMatch[1]).replace(/\s+/g, ' ').trim() : '';
+
+  // Remove non-content blocks first.
+  let body = raw
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|svg|template|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+
+  // Preserve <pre> code blocks cleanly.
+  const preBlocks = [];
+  body = body.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_m, inner) => {
+    const code = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')).replace(/\r\n?/g, '\n').trim();
+    const token = `\n@@PRE_BLOCK_${preBlocks.length}@@\n`;
+    preBlocks.push(code ? `\n\`\`\`\n${code}\n\`\`\`\n` : '');
+    return token;
+  });
+
+  // Inline code, links, headings, lists, and block breaks.
+  body = body
+    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner) => {
+      const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+      return text ? `\`${text}\`` : '';
+    })
+    .replace(/<a\b[^>]*href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)<\/a>/gi, (_m, h1, h2, h3, inner) => {
+      const href = decodeHtmlEntities(h1 || h2 || h3 || '').trim();
+      const label = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+      if (!label) return '';
+      if (!href || href.startsWith('#') || href.startsWith('javascript:') || href === label) return label;
+      return `${label} (${href})`;
+    })
+    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl, inner) => {
+      const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+      return text ? `\n\n${'#'.repeat(Number(lvl))} ${text}\n` : '';
+    })
+    .replace(/<li\b[^>]*>/gi, '\n- ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|section|article|header|footer|main|nav|aside|tr|blockquote|ul|ol|dl|dt|dd|table|figure|figcaption)>/gi, '\n')
+    .replace(/<\/(?:td|th)>/gi, ' | ')
+    .replace(/<[^>]+>/g, ' ');
+
+  let text = decodeHtmlEntities(body)
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t\f\v]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  for (let i = 0; i < preBlocks.length; i++) {
+    text = text.replace(`@@PRE_BLOCK_${i}@@`, preBlocks[i]);
+  }
+  text = text.replace(/\n{3,}/g, '\n\n').trim();
+  return { title, text };
+}
+
+async function readBoundedResponseBuffer(res, maxBytes, signal) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    return { buffer: buf.subarray(0, maxBytes), bytesTruncated: buf.length > maxBytes };
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let bytesTruncated = false;
+  try {
+    for (;;) {
+      throwIfAborted(signal);
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, remaining));
+        total += remaining;
+        bytesTruncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      total += value.byteLength;
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  return { buffer: Buffer.concat(chunks, total), bytesTruncated };
+}
+
+export async function fetchWebPage(urlInput, {
+  maxChars = 24000,
+  timeoutSeconds = 20,
+  fetchImpl = fetch,
+  signal,
+  allowPrivate = false,
+} = {}) {
+  if (typeof urlInput !== 'string' || !urlInput.trim()) {
+    throw Error('Expected a non-empty http:// or https:// URL.');
+  }
+  const cappedChars = typeof maxChars === 'number' && Number.isFinite(maxChars)
+    ? Math.max(1000, Math.min(60000, Math.trunc(maxChars)))
+    : 24000;
+  const timeoutMs = typeof timeoutSeconds === 'number' && Number.isFinite(timeoutSeconds)
+    ? Math.max(1000, Math.min(60000, Math.trunc(timeoutSeconds * 1000)))
+    : 20000;
+  const checkDns = fetchImpl === fetch;
+
+  let currentUrl = await assertSafeFetchUrl(urlInput, { allowPrivate, checkDns });
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+  let res = null;
+  for (let hop = 0; hop <= maxWebFetchRedirects; hop++) {
+    throwIfAborted(signal);
+    res = await fetchImpl(currentUrl.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: combinedSignal,
+      headers: {
+        'user-agent': 'neon-relay/web-fetch',
+        accept: 'text/markdown, text/html;q=0.9, application/json;q=0.8, text/plain;q=0.7, */*;q=0.1',
+      },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers?.get?.('location');
+      if (!location) break;
+      if (hop === maxWebFetchRedirects) {
+        throw Error(`Too many redirects (>${maxWebFetchRedirects}).`);
+      }
+      try { await res.body?.cancel?.(); } catch {}
+      const nextUrl = new URL(location, currentUrl);
+      currentUrl = await assertSafeFetchUrl(nextUrl.toString(), { allowPrivate, checkDns });
+      continue;
+    }
+    break;
+  }
+
+  const contentTypeRaw = res.headers?.get?.('content-type') || 'text/plain';
+  const contentType = contentTypeRaw.split(';')[0].trim().toLowerCase();
+  const isTextLike =
+    contentType.startsWith('text/') ||
+    contentType === 'application/json' ||
+    contentType.endsWith('+json') ||
+    contentType === 'application/xhtml+xml' ||
+    contentType === 'application/xml' ||
+    contentType.endsWith('+xml') ||
+    contentType === 'application/javascript' ||
+    contentType === 'text/javascript';
+  if (!isTextLike) {
+    try { await res.body?.cancel?.(); } catch {}
+    throw Error(`Unsupported content-type "${contentType}" for web_fetch (expected HTML, Markdown, JSON, or plain text).`);
+  }
+
+  const { buffer, bytesTruncated } = await readBoundedResponseBuffer(res, maxWebFetchBytes, combinedSignal);
+  const rawText = new TextDecoder('utf-8', { fatal: false }).decode(buffer);
+
+  let title = '';
+  let readable = rawText;
+  if (contentType === 'text/html' || contentType === 'application/xhtml+xml') {
+    const parsed = htmlToReadableText(rawText);
+    title = parsed.title;
+    readable = parsed.text;
+  } else if (contentType === 'application/json' || contentType.endsWith('+json')) {
+    try {
+      readable = JSON.stringify(JSON.parse(rawText), null, 2);
+    } catch {
+      readable = rawText;
+    }
+  }
+
+  const totalChars = readable.length;
+  const truncated = bytesTruncated || totalChars > cappedChars;
+  const content = totalChars > cappedChars ? readable.slice(0, cappedChars) : readable;
+
+  return {
+    url: currentUrl.toString(),
+    status: res.status,
+    ok: res.status >= 200 && res.status < 300,
+    contentType,
+    ...(title ? { title } : {}),
+    content,
+    chars: content.length,
+    totalChars,
+    truncated,
+  };
 }

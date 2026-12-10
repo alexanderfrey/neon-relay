@@ -350,6 +350,7 @@ Slash commands execute immediately—even while a background task is running:
 | `--api-key <key>` | `GEMINI_API_KEY` / `OPENROUTER_API_KEY` / `VLLM_API_KEY` / `OPENAI_API_KEY` | — | Backend API key (optional for unauthenticated local vLLM) |
 | `--context-limit <n>` | `NEON_CONTEXT_LIMIT` | `400000` / `128000` / vLLM `max_model_len` | Context compaction threshold in tokens |
 | `-C, --workspace <dir>` | — | `.` | Target workspace directory |
+| `--add-dir <dir>` | `NEON_ADD_DIRS` | — | Mount extra read-only directory (repeatable; accessible to `read_file`, `list_directory`, `find_files`, `search_files`) |
 | `--effort <level>` | `NEON_EFFORT` | `default` | Thinking effort: `default`, `minimal`, `low`, `medium`, `high` |
 | `-y, --yes` | `NEON_AUTO_APPROVE=1` | enabled | Auto-approve shell commands without prompting |
 | `--confirm` | `NEON_AUTO_APPROVE=0` | — | Prompt before running each shell command (`y`/`N`/`a`/`v` in CLI, inline buttons in Telegram) |
@@ -396,7 +397,7 @@ Slash commands execute immediately—even while a background task is running:
 | `telegram.mjs` | Telegram Bot API long-polling relay, HTML/table/expandable formatting, media handling, inline buttons & pickers |
 | `terminal.mjs` | Chalk Truecolor theme, streaming Markdown/code/diff/table renderer, pinned status bar, live prompt redraw engine |
 | `audit.mjs` | Append-only JSONL audit logger, secret/blob sanitization, OS/Git environment capture, offline dataset exporter |
-| `tools.mjs` | Workspace-sandboxed `list_directory`, `find_files`, `read_file`, `search_files`, `edit_file`, `multi_edit`, `write_file`, `delete_file`, `move_file`, ripgrep acceleration, protected-path filtering, parallel batch scheduler |
+| `tools.mjs` | Workspace-sandboxed `list_directory`, `find_files`, `read_file` (UTF-8 + multimodal PNG/JPEG/WebP/GIF/BMP/AVIF/PDF/audio), `search_files`, `web_fetch` (HTML→text/JSON with SSRF guard), `--add-dir` read-only mounts, `edit_file`, `multi_edit`, `write_file`, `delete_file`, `move_file`, ripgrep acceleration, protected-path filtering, parallel batch scheduler |
 | `context.mjs` | Token accounting, dynamic-threshold context compaction, transcript serialization, background compactor |
 | `queue.mjs` | Non-blocking FIFO turn queue with per-task `AbortController` cancellation |
 | `reviewer.mjs` | Persistent read-only Codex CLI reviewer (`codex exec` / `codex exec resume`), verdict parsing, audit integration |

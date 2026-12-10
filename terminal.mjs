@@ -2080,8 +2080,8 @@ export function helpText(output) {
     ['/exit', 'End the session'],
     ['/help', 'Show commands'],
   ];
-  return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--compact-model MODEL] [--base-url URL] [--workspace DIR] [--effort LEVEL] [--reviewer codex|api] [--resume [latest|FILE]] [--confirm] ["prompt"]\n' +
-    '  neon --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--telegram-user ID] [--confirm]\n' +
+  return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--compact-model MODEL] [--base-url URL] [--workspace DIR] [--add-dir DIR]... [--effort LEVEL] [--reviewer codex|api] [--resume [latest|FILE]] [--confirm] ["prompt"]\n' +
+    '  neon --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--add-dir DIR]... [--telegram-user ID] [--confirm]\n' +
     '  neon --export-audit PATH [--export-format trajectories|shell] [--export-out FILE]\n\n' +
     'Type or paste a message, then press Enter (Shift+Enter / Alt+Enter for a newline). While a task is running, Enter steers it live (Tab + Enter queues a follow-up); press Esc to cancel.\n' +
     commands.map(([key, description]) => output.columns && output.columns < 52
@@ -2980,6 +2980,12 @@ export function createActivityPanel({
   function formatStepTranscript(step) {
     const dur = step.durationMs !== undefined ? ` (${formatDurationShort(step.durationMs)})` : '';
     if (step.tool === 'read_file') {
+      if (step.media) {
+        const dims = step.width && step.height ? ` ${step.width}x${step.height}` : '';
+        const mime = step.mimeType ? ` · ${step.mimeType}${dims}` : '';
+        const bytes = step.bytes !== undefined ? ` · ${step.bytes.toLocaleString('en-US')} B` : '';
+        return `[read]  ${step.path}${mime}${bytes}${dur}`;
+      }
       const range = step.partial && step.startLine !== null ? `:${step.startLine}-${step.endLine}` : '';
       const bytes = step.bytes !== undefined ? ` · ${step.bytes.toLocaleString('en-US')} B` : '';
       return `[read]  ${step.path}${range}${bytes}${dur}`;
@@ -3040,6 +3046,11 @@ export function createActivityPanel({
     if (step.tool === 'ask_user') {
       return `[question]  ${step.question} -> ${step.answer || step.status}`;
     }
+    if (step.tool === 'web_fetch') {
+      const code = step.httpStatus !== undefined ? ` · ${step.httpStatus}` : '';
+      const chars = step.chars !== undefined ? ` · ${step.chars.toLocaleString('en-US')} chars` : '';
+      return `[fetch]  ${step.url || ''}${code}${chars}${dur}`;
+    }
     return `[${step.tool || 'tool'}: ${step.status}]  ${step.error || step.detail || ''}`;
   }
 
@@ -3067,6 +3078,8 @@ export function createActivityPanel({
         lists.push(step.pattern || '*');
       } else if (step.tool === 'list_directory') {
         lists.push(step.path || '.');
+      } else if (step.tool === 'web_fetch') {
+        reads.push(step.url || 'web');
       } else if (step.tool === 'edit_file' || step.tool === 'multi_edit' || step.tool === 'write_file' || step.tool === 'delete_file' || step.tool === 'move_file') {
         edits.push(step);
       } else if (step.tool === 'shell') {
@@ -3207,6 +3220,8 @@ export function createActivityPanel({
               ? `List · ${item.path || '.'}`
             : item.tool === 'delegate_explore'
               ? `Explore · ${item.question || ''}`
+            : item.tool === 'web_fetch'
+              ? `Fetch · ${item.url || ''}`
             : item.tool === 'start_plan'
               ? `Plan · ${item.title || ''}`
               : item.tool;

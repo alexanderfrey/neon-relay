@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { delimiter, dirname } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { text as readStreamText } from 'node:stream/consumers';
 import { parseArgs } from 'node:util';
@@ -34,6 +34,7 @@ import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageCha
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
 import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
+import { normalizeExtraDirs } from './tools.mjs';
 
 const rawArgv = process.argv.slice(2);
 const normalizedArgv = [];
@@ -53,6 +54,7 @@ const { values, positionals } = parseArgs({
   args: normalizedArgv,
   options: {
     workspace: { type: 'string', short: 'C' },
+    'add-dir': { type: 'string', multiple: true },
     provider: { type: 'string' },
     model: { type: 'string', short: 'm' },
     'compact-model': { type: 'string' },
@@ -340,7 +342,13 @@ async function main() {
     });
   }
 
-  const workspaceContext = await loadWorkspaceContext(workspace);
+  const envAddDirsRaw = getConfigValue(['NEON_ADD_DIRS'], process.env, localEnv) || '';
+  const envAddDirs = envAddDirsRaw
+    ? envAddDirsRaw.split(delimiter).map(s => s.trim()).filter(Boolean)
+    : [];
+  const extraDirs = await normalizeExtraDirs([...envAddDirs, ...(values['add-dir'] || [])], workspace);
+
+  const workspaceContext = await loadWorkspaceContext(workspace, { extraDirs });
   const systemInstruction = buildWorkspaceSystemInstruction(defaultSystemInstruction, workspaceContext);
   const instructionsBanner = workspaceContext.instructionFiles.length
     ? workspaceContext.instructionFiles.map(f => `${f.path} (${(f.bytes / 1024).toFixed(1)} KB${f.truncated ? ', truncated' : ''})`).join(', ')
@@ -401,6 +409,7 @@ async function main() {
     let reviewer = null;
     const session = createAgentSession({
       workspace,
+      extraDirs,
       systemInstruction,
       key,
       secrets: [key, telegramToken],
@@ -805,6 +814,7 @@ async function main() {
 
   session = createAgentSession({
     workspace,
+    extraDirs,
     systemInstruction,
     key,
     secrets: redactSecrets,
@@ -2259,6 +2269,7 @@ async function main() {
         log('  ' + ui.accent('Session') + '  ' + ui.muted(`${activeModel}${provider !== 'gemini' ? ` (${provider})` : ''} · effort: ${session.getEffort()} · auto-approve: ${session.getAutoApprove() ? 'on' : 'off'}`));
         if (baseUrl) log('  ' + ui.muted(`Backend: ${display(baseUrl)}`));
         log('  ' + ui.muted(`Workspace: ${display(workspace)}`));
+        if (extraDirs.length) log('  ' + ui.muted(`Read-only dirs: ${extraDirs.map(display).join(', ')}`));
         if (telegramEnabled) log('  ' + ui.telegram('➤ Telegram') + ui.muted(`: ${telegramBanner}`));
         const rs = reviewer.status();
         const autoTag = rs.autoApply ? `auto-apply ≤${rs.maxAutoRounds}` : 'manual apply';

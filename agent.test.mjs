@@ -390,3 +390,167 @@ test('start_plan writes .neon/plan.md, returns autoPlanStarted, respects on/ask/
     assert.equal(seenToolResults[0].reason, 'already_in_plan_turn');
   }
 });
+
+test('createAgentSession attaches multimodal inlineData from read_file without leaking base64 into tool JSON or audit', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agent-media-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const png = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+  png.writeUInt32BE(13, 8);
+  png.write('IHDR', 12, 'ascii');
+  png.writeUInt32BE(800, 16);
+  png.writeUInt32BE(600, 20);
+  await writeFile(join(dir, 'loss.png'), png);
+
+  const seenBodies = [];
+  let reqIdx = 0;
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    seenBodies.push(body);
+    reqIdx++;
+    if (reqIdx === 1) {
+      return makeOpenAiSse([
+        {
+          choices: [{
+            delta: {
+              tool_calls: [{ index: 0, id: 'call_img', function: { name: 'read_file', arguments: '{"path":"loss.png"}' } }],
+            },
+            finish_reason: 'tool_calls',
+          }],
+        },
+        { usage: { prompt_tokens: 100, completion_tokens: 15 } },
+        '[DONE]',
+      ]);
+    }
+    return makeOpenAiSse([
+      { choices: [{ delta: { content: 'The 800x600 plot looks smooth.' }, finish_reason: 'stop' }] },
+      { usage: { prompt_tokens: 1100, completion_tokens: 12 } },
+      '[DONE]',
+    ]);
+  };
+
+  const audited = [];
+  const toolEvents = [];
+  const session = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    key: 'sk-test',
+    audit: { record: (type, data) => audited.push({ type, data }) },
+    fetchImpl,
+  });
+
+  const res = await session.turn([{ text: 'Inspect loss.png' }], undefined, {}, {
+    onToolEvent: ev => toolEvents.push(ev),
+  });
+  assert.match(res.replyText, /800x600/);
+  assert.equal(seenBodies.length, 2);
+
+  // Second request has role:'tool' with metadata JSON (no base64) followed by role:'user' with image_url
+  const msgs = seenBodies[1].messages;
+  const toolMsg = msgs.find(m => m.role === 'tool' && m.tool_call_id === 'call_img');
+  assert.ok(toolMsg);
+  const toolJson = JSON.parse(toolMsg.content);
+  assert.equal(toolJson.media, true);
+  assert.equal(toolJson.mimeType, 'image/png');
+  assert.equal(toolJson.width, 800);
+  assert.equal(toolJson.height, 600);
+  assert.equal('inlineData' in toolJson, false);
+
+  const followUser = msgs[msgs.indexOf(toolMsg) + 1];
+  assert.equal(followUser.role, 'user');
+  assert.ok(Array.isArray(followUser.content));
+  assert.equal(followUser.content[0].type, 'text');
+  assert.match(followUser.content[0].text, /loss\.png.*image\/png.*800x600/);
+  assert.equal(followUser.content[1].type, 'image_url');
+  assert.equal(followUser.content[1].image_url.url, `data:image/png;base64,${png.toString('base64')}`);
+
+  // Audit tool.result never contains raw base64
+  const auditedTool = audited.find(e => e.type === 'tool.result' && e.data?.tool === 'read_file');
+  assert.ok(auditedTool);
+  assert.equal(auditedTool.data.media, true);
+  assert.equal(JSON.stringify(auditedTool).includes(png.toString('base64')), false);
+
+  // onToolEvent reports media + dimensions
+  const doneEv = toolEvents.find(e => e.phase === 'done' && e.tool === 'read_file');
+  assert.equal(doneEv.media, true);
+  assert.equal(doneEv.width, 800);
+  assert.equal(doneEv.height, 600);
+});
+
+test('createAgentSession supports web_fetch and extraDirs (--add-dir) read-only access in parallel', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'neon-agent-ws-'));
+  const ext = await mkdtemp(join(tmpdir(), 'neon-agent-ext-'));
+  t.after(() => Promise.all([
+    rm(ws, { recursive: true, force: true }),
+    rm(ext, { recursive: true, force: true }),
+  ]));
+
+  const extFile = join(ext, 'metrics.txt');
+  await writeFile(extFile, 'val_loss=1.18\n');
+
+  const wsCtx = await loadWorkspaceContext(ws, { extraDirs: [ext] });
+  assert.equal(wsCtx.extraDirs.length, 1);
+  const sysInstr = buildWorkspaceSystemInstruction('Base', wsCtx);
+  assert.match(sysInstr, /Additional read-only directories/);
+
+  let llmCall = 0;
+  let capturedToolResults = [];
+  const fetchImpl = async (url, init) => {
+    if (url === 'https://docs.example.org/spec') {
+      return new Response('<html><head><title>Spec</title></head><body><h1>API v2</h1><p>Use batch_size=32.</p></body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    const body = JSON.parse(init.body);
+    llmCall++;
+    if (llmCall === 1) {
+      return makeOpenAiSse([
+        {
+          choices: [{
+            delta: {
+              tool_calls: [
+                { index: 0, id: 'c_ext', function: { name: 'read_file', arguments: JSON.stringify({ path: extFile }) } },
+                { index: 1, id: 'c_web', function: { name: 'web_fetch', arguments: JSON.stringify({ url: 'https://docs.example.org/spec' }) } },
+              ],
+            },
+            finish_reason: 'tool_calls',
+          }],
+        },
+        '[DONE]',
+      ]);
+    }
+    capturedToolResults = body.messages.filter(m => m.role === 'tool').map(m => ({ id: m.tool_call_id, data: JSON.parse(m.content) }));
+    return makeOpenAiSse([
+      { choices: [{ delta: { content: 'Read external metrics and fetched API v2 spec.' }, finish_reason: 'stop' }] },
+      '[DONE]',
+    ]);
+  };
+
+  const session = createAgentSession({
+    workspace: ws,
+    extraDirs: wsCtx.extraDirs,
+    systemInstruction: sysInstr,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    key: 'sk-test',
+    fetchImpl,
+  });
+  assert.deepEqual(session.getExtraDirs(), wsCtx.extraDirs);
+
+  const res = await session.turn([{ text: 'Check metrics and docs' }]);
+  assert.match(res.replyText, /API v2/);
+  const extTool = capturedToolResults.find(r => r.id === 'c_ext');
+  const webTool = capturedToolResults.find(r => r.id === 'c_web');
+  assert.match(extTool.data.text, /val_loss=1\.18/);
+  assert.equal(webTool.data.status, 200);
+  assert.equal(webTool.data.title, 'Spec');
+  assert.match(webTool.data.content, /# API v2/);
+  assert.match(webTool.data.content, /batch_size=32/);
+});
+
+

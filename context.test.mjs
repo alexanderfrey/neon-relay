@@ -240,3 +240,45 @@ test('reportedTokens guards nullish input and compactNow handles histories witho
   assert.equal(res.context.hasSummary, true);
   assert.ok(res.context.contents.every(Boolean));
 });
+
+test('appendMessage estimates inlineData tokens realistically and pruneStaleToolOutputs drops old tool media', () => {
+  const hugePngBase64 = Buffer.alloc(600_000, 0x41).toString('base64'); // ~800 KB base64
+  let ctx = emptyContext();
+  ctx = appendMessage(ctx, user('inspect chart'));
+  ctx = appendMessage(ctx, { role: 'model', parts: [{ functionCall: { id: 'c_img', name: 'read_file', args: { path: 'chart.png' } } }] });
+  ctx = appendMessage(ctx, {
+    role: 'user',
+    parts: [
+      { functionResponse: { id: 'c_img', name: 'read_file', response: { media: true, path: 'chart.png', mimeType: 'image/png' } } },
+      { text: '[Attached media from read_file: chart.png (image/png)]' },
+      { inlineData: { mimeType: 'image/png', data: hugePngBase64 } },
+    ],
+  });
+  // Token estimate for 600 KB PNG must be realistic (~1k), not ~200k from base64 length
+  assert.ok(ctx.tokens < 5000, `Expected realistic media token estimate, got ${ctx.tokens}`);
+
+  // Add 4 more recent tool turns so the old media falls outside keepRecentToolTurns
+  for (let i = 1; i <= 4; i++) {
+    ctx = appendMessage(ctx, { role: 'model', parts: [{ functionCall: { id: `c${i}`, name: 'read_file', args: { path: `f${i}.js` } } }] });
+    ctx = appendMessage(ctx, { role: 'user', parts: [{ functionResponse: { id: `c${i}`, name: 'read_file', response: { text: 'ok' } } }] });
+  }
+
+  const { context: pruned, prunedCount } = pruneStaleToolOutputs(ctx, { keepRecentToolTurns: 4 });
+  assert.equal(prunedCount, 1);
+  assert.equal(pruned.contents[2].parts[2].inlineData, undefined);
+  assert.match(pruned.contents[2].parts[2].text, /pruned \(older turn\): inline media image\/png/);
+
+  // Older bulky web_fetch content is also pruned
+  let wctx = emptyContext();
+  wctx = appendMessage(wctx, user('fetch docs'));
+  wctx = appendMessage(wctx, { role: 'model', parts: [{ functionCall: { id: 'cw1', name: 'web_fetch', args: { url: 'https://example.com/docs' } } }] });
+  wctx = appendMessage(wctx, { role: 'user', parts: [{ functionResponse: { id: 'cw1', name: 'web_fetch', response: { url: 'https://example.com/docs', status: 200, content: 'doc '.repeat(1200) } } }] });
+  for (let i = 1; i <= 4; i++) {
+    wctx = appendMessage(wctx, { role: 'model', parts: [{ functionCall: { id: `r${i}`, name: 'read_file', args: { path: `a${i}.js` } } }] });
+    wctx = appendMessage(wctx, { role: 'user', parts: [{ functionResponse: { id: `r${i}`, name: 'read_file', response: { text: 'ok' } } }] });
+  }
+  const webPruned = pruneStaleToolOutputs(wctx, { keepRecentToolTurns: 4 });
+  assert.equal(webPruned.prunedCount, 1);
+  assert.match(webPruned.context.contents[2].parts[0].functionResponse.response.content, /pruned \(older turn\): web_fetch https:\/\/example\.com\/docs/);
+});
+

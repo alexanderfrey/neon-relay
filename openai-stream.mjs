@@ -78,6 +78,39 @@ function inferAudioFormat(mimeType = '') {
   return 'ogg';
 }
 
+function buildOpenAiContentParts(parts = []) {
+  const contentParts = [];
+  for (const part of parts) {
+    if (typeof part?.text === 'string' && part.text) {
+      contentParts.push({ type: 'text', text: part.text });
+    } else if (part?.inlineData?.data) {
+      const mime = String(part.inlineData.mimeType || 'application/octet-stream');
+      const data = part.inlineData.data;
+      if (mime.startsWith('image/')) {
+        contentParts.push({
+          type: 'image_url',
+          image_url: { url: `data:${mime};base64,${data}` },
+        });
+      } else if (mime.startsWith('audio/')) {
+        contentParts.push({
+          type: 'input_audio',
+          input_audio: { data, format: inferAudioFormat(mime) },
+        });
+      } else {
+        const ext = mime === 'application/pdf' ? 'pdf' : 'bin';
+        contentParts.push({
+          type: 'file',
+          file: {
+            filename: `attachment.${ext}`,
+            file_data: `data:${mime};base64,${data}`,
+          },
+        });
+      }
+    }
+  }
+  return contentParts;
+}
+
 export function toOpenAiMessages(contents = [], systemInstruction = '', { cacheControl = false } = {}) {
   const messages = [];
   if (systemInstruction) {
@@ -143,13 +176,23 @@ export function toOpenAiMessages(contents = [], systemInstruction = '', { cacheC
           content: JSON.stringify(fr.response ?? {}),
         });
       }
-      // Preserve any trailing user text (e.g. mid-turn steering) attached alongside tool responses.
-      const extraText = entry.parts
-        .filter(p => !p?.functionResponse && typeof p?.text === 'string' && p.text)
-        .map(p => p.text)
-        .join('\n');
-      if (extraText) {
-        messages.push({ role: 'user', content: extraText });
+      // Preserve any trailing user text (e.g. mid-turn steering) and/or inline media (e.g. multimodal read_file)
+      // attached alongside tool responses by emitting a follow-up user message after the tool results.
+      const trailingParts = entry.parts.filter(p => !p?.functionResponse);
+      const trailingHasInline = trailingParts.some(p => p?.inlineData?.data);
+      if (trailingHasInline) {
+        const contentParts = buildOpenAiContentParts(trailingParts);
+        if (contentParts.length) {
+          messages.push({ role: 'user', content: contentParts });
+        }
+      } else {
+        const extraText = trailingParts
+          .filter(p => typeof p?.text === 'string' && p.text)
+          .map(p => p.text)
+          .join('\n');
+        if (extraText) {
+          messages.push({ role: 'user', content: extraText });
+        }
       }
       continue;
     }
@@ -164,35 +207,7 @@ export function toOpenAiMessages(contents = [], systemInstruction = '', { cacheC
       continue;
     }
 
-    const contentParts = [];
-    for (const part of entry.parts) {
-      if (typeof part?.text === 'string' && part.text) {
-        contentParts.push({ type: 'text', text: part.text });
-      } else if (part?.inlineData?.data) {
-        const mime = String(part.inlineData.mimeType || 'application/octet-stream');
-        const data = part.inlineData.data;
-        if (mime.startsWith('image/')) {
-          contentParts.push({
-            type: 'image_url',
-            image_url: { url: `data:${mime};base64,${data}` },
-          });
-        } else if (mime.startsWith('audio/')) {
-          contentParts.push({
-            type: 'input_audio',
-            input_audio: { data, format: inferAudioFormat(mime) },
-          });
-        } else {
-          const ext = mime === 'application/pdf' ? 'pdf' : 'bin';
-          contentParts.push({
-            type: 'file',
-            file: {
-              filename: `attachment.${ext}`,
-              file_data: `data:${mime};base64,${data}`,
-            },
-          });
-        }
-      }
-    }
+    const contentParts = buildOpenAiContentParts(entry.parts);
     messages.push({ role: 'user', content: contentParts });
   }
 

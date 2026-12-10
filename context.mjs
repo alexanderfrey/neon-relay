@@ -70,6 +70,17 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
     let msgChanged = false;
 
     const nextParts = msg.parts.map(part => {
+      if (part?.inlineData?.data) {
+        const mime = String(part.inlineData.mimeType || 'application/octet-stream');
+        const rawBytes = Buffer.byteLength(part.inlineData.data, 'base64');
+        const stub = `[pruned (older turn): inline media ${mime} (${rawBytes.toLocaleString('en-US')} bytes) — re-read with read_file if needed]`;
+        const estBefore = mime === 'application/pdf' ? 8000 : 4000;
+        const saved = Math.max(0, estBefore - Buffer.byteLength(stub, 'utf8'));
+        bytesSaved += saved;
+        prunedCount++;
+        msgChanged = true;
+        return { text: stub };
+      }
       const fr = part?.functionResponse;
       if (!fr || !fr.response || typeof fr.response !== 'object') return part;
       const callInfo = (fr.id && callArgsById.get(fr.id)) || prevCalls[callCursor++] || null;
@@ -97,6 +108,28 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
               functionResponse: {
                 ...fr,
                 response: { ...resp, text: stub, _pruned: true },
+              },
+            };
+          }
+        }
+        return part;
+      }
+
+      if (name === 'web_fetch' && typeof resp.content === 'string') {
+        const contentBytes = Buffer.byteLength(resp.content, 'utf8');
+        if (contentBytes >= minPruneBytes) {
+          const urlLabel = resp.url || callInfo?.args?.url || 'url';
+          const stub = `[pruned (older turn): web_fetch ${urlLabel} (${contentBytes.toLocaleString('en-US')} bytes) — fetch again if needed]`;
+          const saved = Math.max(0, contentBytes - Buffer.byteLength(stub, 'utf8'));
+          if (saved > 0) {
+            bytesSaved += saved;
+            prunedCount++;
+            msgChanged = true;
+            return {
+              ...part,
+              functionResponse: {
+                ...fr,
+                response: { ...resp, content: stub, _pruned: true },
               },
             };
           }
@@ -188,15 +221,41 @@ export function reportedTokens(usage) {
   return Number.isSafeInteger(reported) && reported >= 0 ? reported : null;
 }
 
+function estimateMessageSize(message) {
+  if (!message || !Array.isArray(message.parts) || !message.parts.some(p => p?.inlineData?.data)) {
+    const bytes = Buffer.byteLength(JSON.stringify(message));
+    return { tokens: Math.ceil(bytes / 4), upperBound: bytes };
+  }
+  let textBytes = 0;
+  let mediaTokens = 0;
+  for (const part of message.parts) {
+    if (part?.inlineData?.data) {
+      const mime = String(part.inlineData.mimeType || '').toLowerCase();
+      mediaTokens += mime === 'application/pdf' ? 2000 : 1000;
+    } else {
+      textBytes += Buffer.byteLength(JSON.stringify(part));
+    }
+  }
+  return {
+    tokens: Math.ceil(textBytes / 4) + mediaTokens,
+    upperBound: textBytes + mediaTokens * 4,
+  };
+}
+
 export function appendMessage(context, message, usage = {}) {
   const contents = [...context.contents, message];
   const reported = reportedTokens(usage);
   if (reported !== null) {
     return { ...context, contents, tokens: reported, upperBound: reported, estimated: false };
   }
-  const bytes = Buffer.byteLength(JSON.stringify(message));
-  return { ...context, contents, tokens: context.tokens + Math.ceil(bytes / 4),
-    upperBound: context.upperBound + bytes, estimated: true };
+  const est = estimateMessageSize(message);
+  return {
+    ...context,
+    contents,
+    tokens: context.tokens + est.tokens,
+    upperBound: context.upperBound + est.upperBound,
+    estimated: true,
+  };
 }
 
 export function contextBar({ tokens }, columns = 80, threshold = compressionThreshold) {
