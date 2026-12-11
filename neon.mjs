@@ -629,6 +629,7 @@ async function main() {
     }
     if (approvalActive || turnQueue?.snapshot().busy) {
       lastIdleInterrupt = 0;
+      session?.clearSteer?.();
       turnQueue.cancelActive({ clearQueue: false });
       reviewer?.cancel();
       return;
@@ -772,6 +773,29 @@ async function main() {
     };
   }
 
+  function queuedStatusMeta() {
+    const items = [];
+    const steers = session?.getPendingSteers?.() ?? [];
+    for (const note of steers) {
+      items.push({
+        kind: 'steer',
+        label: display(note),
+        source: 'local',
+      });
+    }
+    const pending = turnQueue?.snapshot?.().pending ?? [];
+    for (const item of pending) {
+      const isTg = item.chatId !== undefined || String(item.inputSource || '').startsWith('telegram');
+      items.push({
+        kind: 'queue',
+        id: item.id,
+        label: display(item.label),
+        source: isTg ? 'telegram' : (item.inputSource || 'local'),
+      });
+    }
+    return { queuedItems: items };
+  }
+
   function idlePhase() {
     const parts = ['Ready'];
     if (session?.getAutoApprove()) parts.push('auto');
@@ -801,6 +825,7 @@ async function main() {
       ...reviewerStatusMeta(),
       ...telegramStatusMeta(basePhase),
       ...planStatusMeta(),
+      ...queuedStatusMeta(),
     });
   }
 
@@ -871,6 +896,7 @@ async function main() {
           ...reviewerStatusMeta(),
           ...telegramStatusMeta(currentPhase),
           ...planStatusMeta(),
+          ...queuedStatusMeta(),
         });
       }
     },
@@ -887,6 +913,7 @@ async function main() {
         ...reviewerStatusMeta(),
         ...telegramStatusMeta(),
         ...planStatusMeta(),
+        ...queuedStatusMeta(),
         contextLimit,
         handleSigint: false,
         onClose: () => rl?.close(),
@@ -1849,6 +1876,8 @@ async function main() {
         footer?.update(statusContext, formatPhase(currentPhase), {
           effort: session.getEffort(),
           usage: statusUsage,
+          ...telegramStatusMeta(currentPhase),
+          ...queuedStatusMeta(),
         });
       }
       if (state.busy !== lastBusyPromptState) {
@@ -1860,12 +1889,14 @@ async function main() {
       if (fromTg) {
         telegramRelay?.onTaskQueued(item, position);
       }
-      log(taskNotice('queued', {
-        id: item.id,
-        label: truncateLabel(display(item.label)),
-        position,
-        source: fromTg ? 'telegram' : 'local',
-      }));
+      if (!footer?.canShowQueuedTray) {
+        log(taskNotice('queued', {
+          id: item.id,
+          label: truncateLabel(display(item.label)),
+          position,
+          source: fromTg ? 'telegram' : 'local',
+        }));
+      }
     },
     onStart(item, wasQueued) {
       const fromTg = item.chatId !== undefined;
@@ -2047,6 +2078,7 @@ async function main() {
     }
     if (approvalActive) {
       lastIdleInterrupt = 0;
+      session?.clearSteer?.();
       turnQueue.cancelActive({ clearQueue: true });
       return;
     }
@@ -2058,6 +2090,7 @@ async function main() {
     }
     if (turnQueue.snapshot().busy || reviewer?.running) {
       lastIdleInterrupt = 0;
+      session?.clearSteer?.();
       const { clearedQueued } = turnQueue.cancelActive({ clearQueue: true });
       reviewer?.cancel();
       if (clearedQueued) {
@@ -2222,7 +2255,17 @@ async function main() {
           rl.prompt(true);
         }
         rawLine = await questionPromise;
-        live.onPromptSubmitted(rawLine);
+        const trimmedPreview = rawLine.trim();
+        const queuesToBottomTray = Boolean(
+          footer?.canShowQueuedTray &&
+          turnQueue?.snapshot?.().busy &&
+          trimmedPreview && (
+            !trimmedPreview.startsWith('/') ||
+            /^\/queue\s+(?!clear$)[\s\S]*\S/i.test(trimmedPreview) ||
+            /^\/steer\s+[\s\S]*\S/i.test(trimmedPreview)
+          ),
+        );
+        live.onPromptSubmitted(rawLine, { echo: !queuesToBottomTray });
       } catch (error) {
         const reason = promptController.signal.aborted ? promptController.signal.reason : null;
         promptController = null;
@@ -2338,6 +2381,7 @@ async function main() {
         continue;
       }
       if (lineLower === '/cancel') {
+        session?.clearSteer?.();
         const { cancelledActive, clearedQueued } = turnQueue.cancelActive({ clearQueue: true });
         const cancelledReview = Boolean(reviewer?.cancel());
         if (!cancelledActive && !clearedQueued && !cancelledReview) {
@@ -2899,7 +2943,9 @@ async function main() {
           continue;
         }
         session.steer(note);
-        log('  ' + ui.accent('🧭 Steering queued') + '  ' + ui.muted(truncateLabel(display(note), 90)));
+        if (!footer?.canShowQueuedTray) {
+          log('  ' + ui.accent('🧭 Steering queued') + '  ' + ui.muted(truncateLabel(display(note), 90)));
+        }
         continue;
       }
       if (/^\/undo$/i.test(line)) {
@@ -3122,7 +3168,9 @@ async function main() {
       reviewer?.notifyUserActivity();
       if (turnQueue.snapshot().busy && busyInputMode === 'steer') {
         session.steer(line);
-        log('  ' + ui.accent('🧭 Steering queued') + '  ' + ui.muted(truncateLabel(display(line), 80) + '  · Tab + Enter to queue instead'));
+        if (!footer?.canShowQueuedTray) {
+          log('  ' + ui.accent('🧭 Steering queued') + '  ' + ui.muted(truncateLabel(display(line), 80) + '  · Tab + Enter to queue instead'));
+        }
         continue;
       }
       busyInputMode = 'steer';

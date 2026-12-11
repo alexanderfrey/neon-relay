@@ -25,7 +25,12 @@ export function createTurnQueue({
             ...(active.chatId !== undefined ? { chatId: active.chatId } : {}),
           }
         : null,
-      pending: pending.map(item => ({ id: item.id, label: item.label })),
+      pending: pending.map(item => ({
+        id: item.id,
+        label: item.label,
+        ...(item.inputSource ? { inputSource: item.inputSource } : {}),
+        ...(item.chatId !== undefined ? { chatId: item.chatId } : {}),
+      })),
       pendingCount: pending.length,
     };
   }

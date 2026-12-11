@@ -4354,6 +4354,7 @@ export function createAgentSession({
           // If the user sent a mid-turn steering note right before the model tried to finish, honor it now!
           if (!reachedRoundCap && pendingSteers.length > 0 && !signal?.aborted) {
             const notes = pendingSteers.splice(0, pendingSteers.length);
+            onStateChange?.();
             const steerText = notes.map(n => `[Mid-turn user steering]: ${n}`).join('\n');
             audit?.record('turn.steer', { notes }, roundMeta);
             hooks?.onSteerApplied?.(notes, { turnId, round: rounds });
@@ -4597,6 +4598,7 @@ export function createAgentSession({
         }
         if (pendingSteers.length > 0 && !signal?.aborted) {
           const notes = pendingSteers.splice(0, pendingSteers.length);
+          onStateChange?.();
           const steerText = notes.map(n => `[Mid-turn user steering]: ${n}`).join('\n');
           audit?.record('turn.steer', { notes }, roundMeta);
           hooks?.onSteerApplied?.(notes, { turnId, round: rounds });
@@ -4607,6 +4609,10 @@ export function createAgentSession({
       }
     } catch (error) {
       const cancelled = isCancelled(error, signal);
+      if (pendingSteers.length) {
+        pendingSteers.length = 0;
+        onStateChange?.();
+      }
       await finalizeTurnCheckpointAndPatch().catch(() => {});
       // Preserve completed tool rounds so files already modified on disk aren't forgotten by the agent.
       if (lastCompletedToolRoundContext) {
@@ -4704,14 +4710,18 @@ export function createAgentSession({
       onStateChange?.();
       return context;
     },
+    getPendingSteers: () => [...pendingSteers],
     steer(message) {
       const text = String(message ?? '').trim();
       if (!text) return 0;
       pendingSteers.push(text);
+      onStateChange?.();
       return pendingSteers.length;
     },
     clearSteer() {
-      return pendingSteers.splice(0, pendingSteers.length).length;
+      const cleared = pendingSteers.splice(0, pendingSteers.length).length;
+      if (cleared) onStateChange?.();
+      return cleared;
     },
     async compactNow({ focus = '', signal } = {}) {
       bgCompactor.cancel();

@@ -469,6 +469,33 @@ export function formatBackgroundJobLine(job, { width = 80, style = ui, now = Dat
   return `  ${dot} ${idStyled ? idStyled + ' ' : ''}${style.muted(clock)} ${cmdStyled}${' '.repeat(gap)}${statusStyled}`;
 }
 
+export function formatQueuedItemLine(item, { width = 80, style = ui, position = 0 } = {}) {
+  const cols = Math.max(16, Number(width) || 80);
+  const kind = item?.kind === 'steer' ? 'steer' : 'queue';
+  const isTg = item?.source === 'telegram';
+  const rawLabel = String(item?.label || '').replace(/^\[tg\]\s*/i, '').replace(/\s+/g, ' ').trim();
+  const labelText = rawLabel || (item?.source === 'voice' ? 'Voice message' : '(message)');
+
+  let prefixStyled;
+  if (kind === 'steer') {
+    const icon = style.accent ? style.accent('↳') : '↳';
+    const tag = style.accent ? style.accent('steer') : 'steer';
+    const tgTag = isTg ? ' ' + (style.telegramSoft ? style.telegramSoft('➤') : '➤') : '';
+    prefixStyled = `  ${icon} ${tag}${tgTag}  `;
+  } else {
+    const icon = style.amber ? style.amber('◌') : style.muted('◌');
+    const idTag = item?.id != null
+      ? (style.amber ? style.amber(`#${item.id}`) : `#${item.id}`)
+      : (position > 0 ? style.muted(`#${position}`) : '');
+    const tgTag = isTg ? ' ' + (style.telegramSoft ? style.telegramSoft('➤') : '➤') : '';
+    prefixStyled = `  ${icon}${idTag ? ' ' + idTag : ''}${tgTag}  `;
+  }
+  const prefixWidth = displayWidth(prefixStyled);
+  const labelBudget = Math.max(4, cols - prefixWidth);
+  const fitted = fitPlain(labelText, labelBudget);
+  return prefixStyled + fitted;
+}
+
 const SPARK_CHARS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 export function renderSparkline(values, maxWidth = 14) {
@@ -748,6 +775,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   let contextLimit = options.contextLimit;
   let backgroundJobs = Array.isArray(options.backgroundJobs) ? options.backgroundJobs : [];
   let pinnedBgOutput = options.pinnedBgOutput || null;
+  let queuedItems = Array.isArray(options.queuedItems) ? options.queuedItems : [];
   let rows = 0;
   let reservedRows = 0;
   let rendered;
@@ -823,14 +851,81 @@ export function createStatusBar(output, initialContext, options = {}) {
     };
   }
 
+  function visibleQueuedItems(maxTrayRows) {
+    if (!queuedItems.length || maxTrayRows < 2) {
+      return { shown: [], hiddenCount: queuedItems.length, steerCount: 0, queueCount: 0, rowCount: 0 };
+    }
+    let steerCount = 0;
+    let queueCount = 0;
+    for (const item of queuedItems) {
+      if (item?.kind === 'steer') steerCount++;
+      else queueCount++;
+    }
+    const maxItemLines = Math.min(6, maxTrayRows - 1);
+    let shown;
+    let hiddenCount = 0;
+    if (queuedItems.length <= maxItemLines) {
+      shown = queuedItems;
+    } else if (maxItemLines === 1) {
+      shown = queuedItems.slice(0, 1);
+    } else {
+      shown = queuedItems.slice(0, maxItemLines - 1);
+      hiddenCount = queuedItems.length - shown.length;
+    }
+    const rowCount = 1 + shown.length + (hiddenCount > 0 ? 1 : 0);
+    return { shown, hiddenCount, steerCount, queueCount, rowCount };
+  }
+
+  function computeTrayLayout(termRows, now = Date.now()) {
+    if (displaySuspended || termRows < 3 || output.columns < 2) {
+      return {
+        queued: { shown: [], hiddenCount: 0, steerCount: 0, queueCount: 0, rowCount: 0 },
+        pinned: null,
+        bg: { shown: [], hiddenCount: 0, runningCount: 0, finishedCount: 0, rowCount: 0 },
+        reserved: 0,
+      };
+    }
+    const totalTrayBudget = Math.max(0, termRows - 7);
+    let queued = { shown: [], hiddenCount: 0, steerCount: 0, queueCount: 0, rowCount: 0 };
+    if (queuedItems.length && totalTrayBudget >= 2) {
+      const hasPinned = Boolean(pinnedBgOutput?.job);
+      const hasActiveBg = !hasPinned && backgroundJobs.some(
+        j => j.status === 'running' || (j.endedAt && now - j.endedAt < recentFinishedTtlMs),
+      );
+      let minBgRows = 0;
+      if (hasPinned) {
+        const otherCount = backgroundJobs.filter(j => j.id !== pinnedBgOutput.job.id).length;
+        minBgRows = 2 + (otherCount > 0 ? 1 : 0);
+      } else if (hasActiveBg) {
+        minBgRows = 2;
+      }
+      const queuedBudget = minBgRows > 0 && totalTrayBudget >= 2 + minBgRows
+        ? Math.min(7, totalTrayBudget - minBgRows)
+        : Math.min(7, totalTrayBudget);
+      queued = visibleQueuedItems(queuedBudget);
+    }
+    const effectiveTermRows = termRows - queued.rowCount;
+    const pinned = visiblePinnedLayout(effectiveTermRows);
+    if (pinned) {
+      return {
+        queued,
+        pinned,
+        bg: { shown: [], hiddenCount: 0, runningCount: 0, finishedCount: 0, rowCount: 0 },
+        reserved: queued.rowCount + pinned.reserved,
+      };
+    }
+    const bg = visibleBgJobs(effectiveTermRows, now);
+    const bgReserved = bg.shown.length ? 2 + bg.rowCount : 1;
+    return {
+      queued,
+      pinned: null,
+      bg,
+      reserved: queued.rowCount + bgReserved,
+    };
+  }
+
   function desiredReservedRows(termRows, now = Date.now()) {
-    if (displaySuspended || termRows < 3 || output.columns < 2) return 0;
-    const pinned = visiblePinnedLayout(termRows);
-    if (pinned) return pinned.reserved;
-    const { shown, rowCount } = visibleBgJobs(termRows, now);
-    if (!shown.length) return 1;
-    // 1 top divider + shown job/sparkline rows + optional overflow line + 1 status bar row
-    return 2 + rowCount;
+    return computeTrayLayout(termRows, now).reserved;
   }
 
   function syncBgTicker() {
@@ -993,6 +1088,20 @@ export function createStatusBar(output, initialContext, options = {}) {
     return `${leftStyled} ${style.muted('─'.repeat(fill))}${rightStyled}`;
   }
 
+  function formatQueuedTrayDivider(width, { steerCount = 0, queueCount = 0 } = {}) {
+    const parts = [];
+    if (steerCount > 0) parts.push(style.accent(`${steerCount} steer`));
+    if (queueCount > 0) parts.push((style.amber ? style.amber : style.attention)(`${queueCount} waiting`));
+    const hint = queueCount > 0
+      ? (width >= 56 ? ' (/queue clear)' : (width >= 42 ? ' (/queue)' : ''))
+      : '';
+    const title = `${style.muted('──')} ${style.slate ? style.slate('queued') : style.muted('queued')}${parts.length ? style.muted(' · ') + parts.join(style.muted(' · ')) : ''}${hint ? style.muted(hint) : ''}`;
+    const titleW = displayWidth(title);
+    if (titleW + 2 >= width) return style.muted('─'.repeat(Math.max(1, width)));
+    const fill = Math.max(1, width - titleW - 1);
+    return `${title} ${style.muted('─'.repeat(fill))}`;
+  }
+
   function formatBgTrayDivider(width, { runningCount = 0, finishedCount = 0 } = {}) {
     const parts = [];
     if (runningCount > 0) parts.push(style.success(`${runningCount} running`));
@@ -1008,9 +1117,9 @@ export function createStatusBar(output, initialContext, options = {}) {
   function buildFrame(force = false) {
     if (!rows || displaySuspended) return '';
     const now = Date.now();
-    const nextReserved = desiredReservedRows(rows, now);
-    if (nextReserved !== reservedRows) {
-      updateScrollRegion(nextReserved);
+    const tray = computeTrayLayout(rows, now);
+    if (tray.reserved !== reservedRows) {
+      updateScrollRegion(tray.reserved);
     }
     const width = Math.max(0, output.columns - 1);
     const line = statusLine(context, { phase, model, effort, usage, reviewer, telegram, plan: planProgress, workspace, contextLimit, width });
@@ -1025,48 +1134,60 @@ export function createStatusBar(output, initialContext, options = {}) {
       return '';
     }
 
-    const pinned = visiblePinnedLayout(rows);
-    const bgLines = [];
-    if (pinned) {
-      bgLines.push(formatPinnedDivider(pinned.job, width, now));
+    const trayLines = [];
+    if (tray.queued.shown.length) {
+      trayLines.push(formatQueuedTrayDivider(width, tray.queued));
+      let queuePos = 0;
+      for (const item of tray.queued.shown) {
+        if (item?.kind !== 'steer') queuePos++;
+        trayLines.push(formatQueuedItemLine(item, { width, style, position: queuePos }));
+      }
+      if (tray.queued.hiddenCount > 0) {
+        const overflowText = `… +${tray.queued.hiddenCount} more queued (/queue)`;
+        trayLines.push('  ' + style.muted(fitPlain(overflowText, Math.max(8, width - 2))));
+      }
+    }
+
+    if (tray.pinned) {
+      const pinned = tray.pinned;
+      trayLines.push(formatPinnedDivider(pinned.job, width, now));
       const contentWidth = Math.max(8, width - 2);
       if (pinned.shownLines.length) {
         for (const outLine of pinned.shownLines) {
           const wrapped = wrapAnsiLine(String(outLine), contentWidth);
           const first = wrapped[0] ?? '';
           const clipped = wrapped.length > 1 ? fitPlain(stripVTControlCharacters(String(outLine)), contentWidth) : first;
-          bgLines.push('  ' + clipped + '\x1b[0m');
+          trayLines.push('  ' + clipped + '\x1b[0m');
         }
       } else {
         const emptyText = pinned.job.status === 'running'
           ? 'Waiting for terminal output…'
           : '(no output captured)';
-        bgLines.push('  ' + style.muted(fitPlain(emptyText, contentWidth)));
+        trayLines.push('  ' + style.muted(fitPlain(emptyText, contentWidth)));
       }
       if (pinned.otherJobsCount > 0) {
-        bgLines.push('  ' + style.muted(`… +${pinned.otherJobsCount} other background ${pinned.otherJobsCount === 1 ? 'process' : 'processes'} (/bg · Ctrl+O)`));
+        trayLines.push('  ' + style.muted(`… +${pinned.otherJobsCount} other background ${pinned.otherJobsCount === 1 ? 'process' : 'processes'} (/bg · Ctrl+O)`));
       }
-      bgLines.push(styleBarLine(line));
-    } else {
-      const { shown, hiddenCount, runningCount, finishedCount } = visibleBgJobs(rows, now);
-      bgLines.push(formatBgTrayDivider(width, { runningCount, finishedCount }));
+    } else if (tray.bg.shown.length) {
+      const { shown, hiddenCount, runningCount, finishedCount } = tray.bg;
+      trayLines.push(formatBgTrayDivider(width, { runningCount, finishedCount }));
       for (const { job, showChart } of shown) {
-        bgLines.push(formatBackgroundJobLine(job, { width, style, now }));
+        trayLines.push(formatBackgroundJobLine(job, { width, style, now }));
         if (showChart) {
           const chartLine = formatTrainingSparklineLine(job.training, { width, style });
-          if (chartLine) bgLines.push(chartLine);
+          if (chartLine) trayLines.push(chartLine);
         }
       }
       if (hiddenCount > 0) {
-        bgLines.push('  ' + style.muted(`… +${hiddenCount} more active background ${hiddenCount === 1 ? 'process' : 'processes'} (/bg)`));
+        trayLines.push('  ' + style.muted(`… +${hiddenCount} more active background ${hiddenCount === 1 ? 'process' : 'processes'} (/bg)`));
       }
-      bgLines.push(styleBarLine(line));
     }
+    trayLines.push(styleBarLine(line));
 
     const startRow = rows - reservedRows + 1;
     let frameSeq = '\x1b7';
-    for (let i = 0; i < bgLines.length && startRow + i <= rows; i++) {
-      frameSeq += `\x1b[${startRow + i};1H\x1b[0m\x1b[2K${bgLines[i]}`;
+    for (let i = 0; i < trayLines.length && startRow + i <= rows; i++) {
+      frameSeq += `\x1b[${startRow + i};1H\x1b[0m\x1b[2K${trayLines[i]}`;
     }
     frameSeq += '\x1b8';
     const cacheKey = `${reservedRows}:${frameSeq}`;
@@ -1198,6 +1319,7 @@ export function createStatusBar(output, initialContext, options = {}) {
     resumeDisplay,
     repaint() { if (!displaySuspended) draw(true); },
     get pinned() { return rows > 0 && !displaySuspended; },
+    get canShowQueuedTray() { return rows >= 9 && !displaySuspended; },
     get reservedRows() { return reservedRows; },
     update(nextContext, nextPhase = phase, nextMeta = {}) {
       context = nextContext;
@@ -1219,6 +1341,9 @@ export function createStatusBar(output, initialContext, options = {}) {
       if (nextMeta.pinnedBgOutput !== undefined) {
         pinnedBgOutput = nextMeta.pinnedBgOutput || null;
         syncBgTicker();
+      }
+      if (nextMeta.queuedItems !== undefined) {
+        queuedItems = Array.isArray(nextMeta.queuedItems) ? nextMeta.queuedItems : [];
       }
       if (!displaySuspended) draw();
     },
@@ -2243,7 +2368,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     lastPromptTotalRows = promptVisible ? measurePromptTotalRows(stderr.columns || 80) : 0;
   }
 
-  function onPromptSubmitted(submittedText = '') {
+  function onPromptSubmitted(submittedText = '', { echo = true } = {}) {
     const wasVisible = promptVisible;
     const cols = stderr.columns || 80;
     const promptStr = lastVisiblePrompt || ((canRedraw && typeof rl.getPrompt === 'function') ? rl.getPrompt() : '');
@@ -2259,7 +2384,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       let buf = '\x1b[?2026h';
       if (up > 0) buf += `\x1b[${up}A\r`;
       let writtenRows = 0;
-      if (submitted.trim()) {
+      if (echo && submitted.trim()) {
         buf += rl.inputBackground
           ? formatStyledInputLines(submittedWithPrompt, cols, rl.inputBackground)
           : formatOverwriteLines(submittedWithPrompt);
@@ -2298,6 +2423,15 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       promptVisible = false;
       lastPromptTotalRows = 0;
       return;
+    }
+
+    const maxScrollRows = Math.max(1, (stderr.rows || 24) - (footer?.reservedRows || 0));
+    if (!echo && canRedraw && wasVisible && !suspended && submittedRows < maxScrollRows) {
+      let buf = '\x1b[?2026h';
+      buf += `\x1b[${submittedRows}A\r`;
+      buf += clearExtraRowsSeq(submittedRows, 0);
+      buf += '\x1b[?2026l';
+      stderr.write(buf);
     }
 
     promptVisible = false;

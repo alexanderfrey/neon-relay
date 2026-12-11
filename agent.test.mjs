@@ -630,4 +630,29 @@ test('parseTrainingMetricsLine, createTrainingMetricsTracker, and createBackgrou
   assert.equal(job.training.progress.total, 10);
 });
 
+test('createAgentSession tracks pending steers via getPendingSteers and notifies onStateChange', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-steer-state-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const snapshots = [];
+  let session;
+  session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    onStateChange: () => snapshots.push(session.getPendingSteers()),
+  });
+
+  assert.deepEqual(session.getPendingSteers(), []);
+  assert.equal(session.steer('First steer'), 1);
+  assert.equal(session.steer('Second steer'), 2);
+  assert.deepEqual(session.getPendingSteers(), ['First steer', 'Second steer']);
+  assert.equal(session.clearSteer(), 2);
+  assert.deepEqual(session.getPendingSteers(), []);
+  assert.deepEqual(snapshots, [
+    ['First steer'],
+    ['First steer', 'Second steer'],
+    [],
+  ]);
+});
+
 

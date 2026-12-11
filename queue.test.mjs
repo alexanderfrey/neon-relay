@@ -170,3 +170,25 @@ test('errors thrown inside onError or onCancel callbacks do not halt draining su
   await queue.waitForIdle();
   assert.deepEqual(completed, ['next']);
 });
+
+test('snapshot preserves optional inputSource and chatId metadata on pending items', async () => {
+  const gate = Promise.withResolvers();
+  const queue = createTurnQueue({
+    async run(item) {
+      if (item.id === 1) await gate.promise;
+    },
+  });
+
+  queue.enqueue({ label: 'active', parts: [], inputSource: 'interactive' });
+  queue.enqueue({ label: 'local follow-up', parts: [], inputSource: 'interactive' });
+  queue.enqueue({ label: 'telegram follow-up', parts: [], inputSource: 'telegram', chatId: 42 });
+
+  const snap = queue.snapshot();
+  assert.deepEqual(snap.pending, [
+    { id: 2, label: 'local follow-up', inputSource: 'interactive' },
+    { id: 3, label: 'telegram follow-up', inputSource: 'telegram', chatId: 42 },
+  ]);
+
+  gate.resolve();
+  await queue.waitForIdle();
+});

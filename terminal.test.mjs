@@ -2271,3 +2271,145 @@ test('renderSparkline, formatTrainingSparklineLine, and createStatusBar activate
   assert.match(plainFrame, /loss 1\.423 ↓/);
   assert.match(plainFrame, /420\/1000/);
 });
+
+test('formatQueuedItemLine and createStatusBar pile queued and steer messages at the bottom alongside background trays', async t => {
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const { stripVTControlCharacters } = await import('node:util');
+  const { formatQueuedItemLine, createLiveTerminal, createChatInput } = await import('./terminal.mjs');
+  const plain = terminal(new PassThrough());
+
+  // 1. formatQueuedItemLine handles queue, telegram, steer, multiline collapsing, and width truncation
+  const qLine = stripVTControlCharacters(formatQueuedItemLine({
+    kind: 'queue',
+    id: 2,
+    label: 'Add unit tests\nfor queued tray',
+    source: 'local',
+  }, { width: 60, style: plain }));
+  assert.equal(qLine, '  ◌ #2  Add unit tests for queued tray');
+
+  const tgLine = stripVTControlCharacters(formatQueuedItemLine({
+    kind: 'queue',
+    id: 3,
+    label: '[tg] Check deploy logs on staging server right now please',
+    source: 'telegram',
+  }, { width: 34, style: plain }));
+  assert.ok(tgLine.startsWith('  ◌ #3 ➤  Check deploy'));
+  assert.ok(tgLine.endsWith('…'));
+  assert.ok(tgLine.length <= 34);
+
+  const steerLine = stripVTControlCharacters(formatQueuedItemLine({
+    kind: 'steer',
+    label: 'Focus on edge cases first',
+  }, { width: 60, style: plain }));
+  assert.equal(steerLine, '  ↳ steer  Focus on edge cases first');
+
+  // 2. createStatusBar piles queued & steer items at the bottom and expands/shrinks reservedRows
+  let written = '';
+  const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 90 });
+  tty.on('data', chunk => { written += chunk.toString('utf8'); });
+  const bar = createStatusBar(tty, { tokens: 1000, estimated: false }, { model: 'gemini-4-neon', handleSigint: false });
+  t.after(() => bar.close());
+
+  assert.equal(bar.reservedRows, 1);
+  assert.equal(bar.canShowQueuedTray, true);
+
+  written = '';
+  bar.update({ tokens: 1000, estimated: false }, '#1 · Thinking · 2 queued', {
+    queuedItems: [
+      { kind: 'steer', label: 'Keep diff minimal' },
+      { kind: 'queue', id: 2, label: 'Add unit tests' },
+      { kind: 'queue', id: 3, label: 'Update README', source: 'telegram' },
+    ],
+  });
+  // 1 queued divider + 3 item rows + 1 status bar = 5 reserved rows -> scroll region 1..19
+  assert.equal(bar.reservedRows, 5);
+  assert.ok(written.includes('\x1b[1;19r'));
+  const cleanPile = stripVTControlCharacters(written);
+  assert.ok(cleanPile.includes('queued · 1 steer · 2 waiting (/queue clear)'));
+  assert.ok(cleanPile.includes('↳ steer  Keep diff minimal'));
+  assert.ok(cleanPile.includes('◌ #2  Add unit tests'));
+  assert.ok(cleanPile.includes('◌ #3 ➤  Update README'));
+  // Ensure FIFO piling order: steer above #2 above #3
+  assert.ok(cleanPile.indexOf('Keep diff minimal') < cleanPile.indexOf('Add unit tests'));
+  assert.ok(cleanPile.indexOf('Add unit tests') < cleanPile.indexOf('Update README'));
+
+  // 3. Coexists cleanly with active background jobs without shrinking scrolling pane below 6 rows
+  const now = Date.now();
+  written = '';
+  bar.update({ tokens: 1000, estimated: false }, '#1 · Thinking · 2 queued', {
+    backgroundJobs: [
+      { id: 'bg-1', pid: 101, command: 'python train.py', startedAt: now - 30000, status: 'running' },
+    ],
+    queuedItems: [
+      { kind: 'queue', id: 2, label: 'Add unit tests' },
+      { kind: 'queue', id: 3, label: 'Update README' },
+    ],
+  });
+  // queued (1 divider + 2 rows = 3) + bg (1 divider + 1 job = 2) + status bar (1) = 6 reserved rows
+  assert.equal(bar.reservedRows, 6);
+  assert.ok(written.includes('\x1b[1;18r'));
+  const cleanBoth = stripVTControlCharacters(written);
+  assert.ok(cleanBoth.includes('queued · 2 waiting (/queue clear)'));
+  assert.ok(cleanBoth.includes('background · 1 running'));
+  // Queued tray renders above background tray
+  assert.ok(cleanBoth.indexOf('Add unit tests') < cleanBoth.indexOf('bg-1'));
+
+  // 4. Overflow indicator when > 6 items are queued
+  written = '';
+  bar.update({ tokens: 1000, estimated: false }, '#1 · Thinking · 8 queued', {
+    backgroundJobs: [],
+    queuedItems: Array.from({ length: 8 }, (_, i) => ({ kind: 'queue', id: i + 2, label: `Follow-up ${i + 1}` })),
+  });
+  // 1 divider + 5 shown items + 1 overflow row + 1 status bar = 8 reserved rows
+  assert.equal(bar.reservedRows, 8);
+  const cleanOverflow = stripVTControlCharacters(written);
+  assert.ok(cleanOverflow.includes('Follow-up 1'));
+  assert.ok(cleanOverflow.includes('Follow-up 5'));
+  assert.equal(cleanOverflow.includes('Follow-up 6'), false);
+  assert.ok(cleanOverflow.includes('… +3 more queued (/queue)'));
+
+  // 5. Draining the queue collapses back to 1 status bar row
+  written = '';
+  bar.update({ tokens: 1000, estimated: false }, 'Ready', { queuedItems: [] });
+  assert.equal(bar.reservedRows, 1);
+  assert.ok(written.includes('\x1b[1;23r'));
+
+  // 6. Small terminal (rows = 8) disables queued tray cleanly to preserve >= 6 scrolling rows
+  const tinyTty = Object.assign(new PassThrough(), { isTTY: true, rows: 8, columns: 80 });
+  const tinyBar = createStatusBar(tinyTty, { tokens: 100 }, {
+    model: 'neon',
+    handleSigint: false,
+    queuedItems: [{ kind: 'queue', id: 2, label: 'Queued on tiny screen' }],
+  });
+  t.after(() => tinyBar.close());
+  assert.equal(tinyBar.canShowQueuedTray, false);
+  assert.equal(tinyBar.reservedRows, 1);
+
+  // 7. createLiveTerminal.onPromptSubmitted({ echo: false }) clears submitted queued prompt without echoing above live block
+  let liveWritten = '';
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  const liveTty = Object.assign(new Writable({
+    decodeStrings: false,
+    write(chunk, _enc, done) { liveWritten += chunk; done(); },
+  }), { isTTY: true, rows: 24, columns: 80 });
+  const liveFooter = createStatusBar(liveTty, { tokens: 100 }, { model: 'neon', handleSigint: false });
+  const rl = createChatInput(input, liveTty, { editorOutput: liveFooter.editorOutput, inputBackground: false, escapeCodeTimeout: 20 });
+  const live = createLiveTerminal({ stdout: liveTty, stderr: liveTty, footer: liveFooter, rl });
+  t.after(() => { live.close(); rl.close(); liveFooter.close(); });
+
+  const q = rl.question('▎ queue › ');
+  live.setPromptVisible(true);
+  live.setLiveBlock(['  ╭─ Working ─╮', '  ╰───────────╯']);
+  liveWritten = '';
+  input.write('queued follow-up\r');
+  const submitted = await q;
+  assert.equal(submitted, 'queued follow-up');
+  liveWritten = '';
+  live.onPromptSubmitted(submitted, { echo: false });
+  const afterSubmit = stripVTControlCharacters(liveWritten);
+  assert.equal(afterSubmit.includes('queued follow-up'), false, 'suppressed echo should not lift queued prompt above live block');
+  assert.ok(afterSubmit.includes('Working'), 'live block should remain intact');
+});
