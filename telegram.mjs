@@ -7,7 +7,7 @@ import { compressionThreshold, contextBar } from './context.mjs';
 import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { collectUsageStats, parseStatsArgs, renderTelegramUsageStats } from './stats.mjs';
-import { formatElapsedClock, summarizeBackgroundCommand, ui } from './terminal.mjs';
+import { formatElapsedClock, formatTrainingSparklineLine, summarizeBackgroundCommand, terminal, ui } from './terminal.mjs';
 import { checkForUpdate, detectInstallMode, formatUpdateSource, readLocalVersion } from './update.mjs';
 
 function formatCompactTok(n) {
@@ -1711,11 +1711,17 @@ export function createTelegramRelay({
         const finished = jobs.filter(j => j.status !== 'running');
         const shownFinished = finished.slice(0, 5);
         const hiddenFinished = finished.length - shownFinished.length;
+        const plainStyle = terminal(null);
         const formatRow = j => {
           const clock = formatElapsedClock(((j.status === 'running' ? now : (j.endedAt || now)) - j.startedAt));
           const dot = j.status === 'running' ? '🟢' : j.status === 'exited' ? '✅' : j.status === 'failed' ? '🔴' : '⏹';
           const summary = summarizeBackgroundCommand(j.command);
-          return `${dot} <b>${escapeHtml(j.id)}</b> [${clock}] (${escapeHtml(j.status)}) · <code>${escapeHtml(truncateLabel(display(summary), 64))}</code>`;
+          const base = `${dot} <b>${escapeHtml(j.id)}</b> [${clock}] (${escapeHtml(j.status)}) · <code>${escapeHtml(truncateLabel(display(summary), 64))}</code>`;
+          if (j.training?.active) {
+            const spark = formatTrainingSparklineLine(j.training, { width: 72, style: plainStyle }).trim();
+            if (spark) return `${base}\n   <code>${escapeHtml(spark)}</code>`;
+          }
+          return base;
         };
         const sections = [];
         if (running.length) {

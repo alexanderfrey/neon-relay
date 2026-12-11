@@ -469,6 +469,175 @@ export function formatBackgroundJobLine(job, { width = 80, style = ui, now = Dat
   return `  ${dot} ${idStyled ? idStyled + ' ' : ''}${style.muted(clock)} ${cmdStyled}${' '.repeat(gap)}${statusStyled}`;
 }
 
+const SPARK_CHARS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+export function renderSparkline(values, maxWidth = 14) {
+  const nums = (Array.isArray(values) ? values : []).filter(v => Number.isFinite(v));
+  if (!nums.length || maxWidth <= 0) return '';
+  let pts = nums;
+  if (nums.length > maxWidth) {
+    if (maxWidth === 1) {
+      pts = [nums[nums.length - 1]];
+    } else if (maxWidth === 2) {
+      pts = [nums[0], nums[nums.length - 1]];
+    } else {
+      pts = [nums[0]];
+      const innerCount = maxWidth - 2;
+      const innerLen = nums.length - 2;
+      for (let i = 0; i < innerCount; i++) {
+        const start = 1 + Math.floor((i * innerLen) / innerCount);
+        const end = Math.max(start + 1, 1 + Math.floor(((i + 1) * innerLen) / innerCount));
+        let sum = 0;
+        let count = 0;
+        for (let j = start; j < end && j < nums.length - 1; j++) {
+          sum += nums[j];
+          count++;
+        }
+        pts.push(count > 0 ? sum / count : nums[start]);
+      }
+      pts.push(nums[nums.length - 1]);
+    }
+  }
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (const v of pts) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  const span = max - min;
+  if (span < 1e-12) return '▄'.repeat(pts.length);
+  return pts.map(v => SPARK_CHARS[Math.max(0, Math.min(7, Math.round(((v - min) / span) * 7)))]).join('');
+}
+
+function formatTrainingMetricValue(v, { isPercent = false } = {}) {
+  if (!Number.isFinite(v)) return 'NaN';
+  const abs = Math.abs(v);
+  let out;
+  if (abs >= 1e6) out = `${(v / 1e6).toFixed(1)}M`;
+  else if (abs >= 1e4) out = `${(v / 1e3).toFixed(1)}k`;
+  else if (abs >= 100) out = v.toFixed(1);
+  else if (abs >= 10) out = v.toFixed(2);
+  else if (abs >= 0.01 || abs === 0) out = v.toFixed(3);
+  else out = v.toExponential(1).replace(/e([+-])0+(\d)/, 'e$1$2');
+  return isPercent ? `${out}%` : out;
+}
+
+function formatMetricTrend(series, style) {
+  if (!series || series.diverged || !Array.isArray(series.values) || series.values.length < 2) return '';
+  const vals = series.values;
+  const baseCount = Math.max(1, Math.floor(vals.length * 0.25));
+  let baseSum = 0;
+  for (let i = 0; i < baseCount; i++) baseSum += vals[i];
+  const baseline = baseSum / baseCount;
+  const cur = series.current;
+  if (!Number.isFinite(cur) || !Number.isFinite(baseline)) return '';
+  const delta = cur - baseline;
+  if (Math.abs(delta) / Math.max(Math.abs(baseline), 1e-9) < 0.005) return '';
+  const down = delta < 0;
+  const improving = series.lowerIsBetter ? down : !down;
+  const arrow = down ? '↓' : '↑';
+  const colorFn = improving ? (style.mint || style.success) : (style.amber || style.attention);
+  return colorFn(arrow);
+}
+
+export function formatTrainingSparklineLine(training, { width = 80, style = ui } = {}) {
+  if (!training?.active || !training.primary) return '';
+  const cols = Math.max(24, Number(width) || 80);
+  const indent = '    ';
+  const sep = cols >= 90 ? style.muted('  ·  ') : style.muted(' · ');
+  const sepW = cols >= 90 ? 5 : 3;
+  const primarySparkW = cols >= 115 ? 14 : cols >= 80 ? 10 : 8;
+  const secondarySparkW = cols >= 115 ? 8 : 6;
+  const p = training.primary;
+
+  // Primary metric core: "loss 1.423 ↓ ▇▆▅▄▄▃▃▂▁"
+  const pVal = p.diverged
+    ? style.error('NaN!')
+    : style.strong(formatTrainingMetricValue(p.current, { isPercent: p.isPercent }));
+  const pTrend = formatMetricTrend(p, style);
+  const pSpark = renderSparkline(p.values, primarySparkW);
+  const sparkColor = style.sky || style.accent;
+  const primaryParts = [
+    style.muted(p.label),
+    pVal,
+    ...(pTrend ? [pTrend] : []),
+    ...(pSpark ? [sparkColor(pSpark)] : []),
+  ];
+  const coreSeg = primaryParts.join(' ');
+
+  // Build optional segments in priority order
+  const bestVal = p.lowerIsBetter ? p.min : p.max;
+  const bestLabel = p.lowerIsBetter ? 'min' : 'max';
+  const bestSeg = (!p.diverged && Number.isFinite(bestVal) && p.count >= 3)
+    ? style.muted(`(${bestLabel} ${formatTrainingMetricValue(bestVal, { isPercent: p.isPercent })})`)
+    : '';
+
+  const buildProgressSeg = (includeBar) => {
+    const prog = training.progress;
+    if (!prog) return '';
+    const frac = prog.total !== null && prog.total !== undefined
+      ? (prog.kind === 'percent' ? `${prog.percent}%` : `${prog.current}/${prog.total}`)
+      : `${prog.kind} ${prog.current}`;
+    const label = (prog.kind === 'epoch' && prog.total !== null)
+      ? `ep ${prog.current}/${prog.total}`
+      : (prog.kind === 'step' && prog.total !== null && cols >= 100)
+        ? `step ${frac}`
+        : frac;
+    const pctText = (prog.percent !== null && prog.percent !== undefined && prog.kind !== 'percent')
+      ? ` ${prog.percent}%`
+      : '';
+    if (includeBar && prog.percent !== null && prog.percent !== undefined) {
+      const barW = cols >= 115 ? 10 : 6;
+      const filled = Math.max(0, Math.min(barW, Math.round((prog.percent / 100) * barW)));
+      const bar = (style.sky || style.accent)('━'.repeat(filled)) + style.muted('─'.repeat(barW - filled));
+      return `${style.muted(label)} ${bar}${(style.slate || style.muted)(pctText)}`;
+    }
+    return `${style.muted(label)}${(style.slate || style.muted)(pctText)}`;
+  };
+
+  const buildSecondarySeg = (includeSpark) => {
+    const s = training.secondary;
+    if (!s) return '';
+    const sVal = s.diverged
+      ? style.error('NaN!')
+      : (style.slate || style.strong)(formatTrainingMetricValue(s.current, { isPercent: s.isPercent }));
+    const sSpark = includeSpark ? renderSparkline(s.values, secondarySparkW) : '';
+    const sColor = style.violet || style.mint || style.accent;
+    return [style.muted(s.label), sVal, ...(sSpark ? [sColor(sSpark)] : [])].join(' ');
+  };
+
+  const segments = [coreSeg];
+  let usedW = indent.length + displayWidth(coreSeg);
+
+  const tryAdd = (seg) => {
+    if (!seg) return false;
+    const addW = sepW + displayWidth(seg);
+    if (usedW + addW > cols) return false;
+    segments.push(seg);
+    usedW += addW;
+    return true;
+  };
+
+  // Priority order: progress -> secondary metric -> best/min -> lr -> throughput
+  const progFull = buildProgressSeg(true);
+  if (!tryAdd(progFull)) {
+    tryAdd(buildProgressSeg(false));
+  }
+  const secFull = buildSecondarySeg(true);
+  if (!tryAdd(secFull)) {
+    tryAdd(buildSecondarySeg(false));
+  }
+  if (bestSeg) tryAdd(bestSeg);
+  if (training.lr) tryAdd(style.muted(`lr ${training.lr}`));
+  if (training.rate) tryAdd(style.muted(training.rate));
+
+  const line = indent + segments.join(sep);
+  if (displayWidth(line) > cols) {
+    return indent + fitPlain(stripVTControlCharacters(line).trim(), Math.max(8, cols - indent.length));
+  }
+  return line;
+}
+
 export function renderTerminalBufferLines(text, { preserveAnsi = true, tabWidth = 4 } = {}) {
   const raw = String(text ?? '');
   if (!raw) return [];
@@ -610,7 +779,7 @@ export function createStatusBar(output, initialContext, options = {}) {
 
   function visibleBgJobs(termRows, now = Date.now()) {
     if (!backgroundJobs.length || !termRows) {
-      return { shown: [], hiddenCount: 0, runningCount: 0, finishedCount: 0 };
+      return { shown: [], hiddenCount: 0, runningCount: 0, finishedCount: 0, rowCount: 0 };
     }
     const running = [];
     const recent = [];
@@ -625,22 +794,32 @@ export function createStatusBar(output, initialContext, options = {}) {
     const runningCount = running.length;
     const finishedCount = backgroundJobs.length - runningCount;
     if (!activeJobs.length) {
-      return { shown: [], hiddenCount: 0, runningCount: 0, finishedCount };
+      return { shown: [], hiddenCount: 0, runningCount: 0, finishedCount, rowCount: 0 };
     }
     // Never let background rows shrink the main scrolling pane below 6 rows.
-    const maxBgLines = Math.max(0, Math.min(5, termRows - 8));
+    const maxBgLines = Math.max(0, Math.min(6, termRows - 8));
     if (maxBgLines <= 0) {
-      return { shown: [], hiddenCount: activeJobs.length, runningCount, finishedCount };
+      return { shown: [], hiddenCount: activeJobs.length, runningCount, finishedCount, rowCount: 0 };
     }
-    if (activeJobs.length <= maxBgLines) {
-      return { shown: activeJobs, hiddenCount: 0, runningCount, finishedCount };
+    const shown = [];
+    let usedRows = 0;
+    for (let i = 0; i < activeJobs.length; i++) {
+      const job = activeJobs[i];
+      const remainingAfter = activeJobs.length - i - 1;
+      const overflowReserve = remainingAfter > 0 ? 1 : 0;
+      const budget = maxBgLines - usedRows - overflowReserve;
+      if (budget < 1) break;
+      const showChart = Boolean(job.training?.active) && budget >= 2;
+      shown.push({ job, showChart });
+      usedRows += showChart ? 2 : 1;
     }
-    const shownCount = Math.max(1, maxBgLines - 1);
+    const hiddenCount = activeJobs.length - shown.length;
     return {
-      shown: activeJobs.slice(0, shownCount),
-      hiddenCount: activeJobs.length - shownCount,
+      shown,
+      hiddenCount,
       runningCount,
       finishedCount,
+      rowCount: usedRows + (hiddenCount > 0 ? 1 : 0),
     };
   }
 
@@ -648,10 +827,10 @@ export function createStatusBar(output, initialContext, options = {}) {
     if (displaySuspended || termRows < 3 || output.columns < 2) return 0;
     const pinned = visiblePinnedLayout(termRows);
     if (pinned) return pinned.reserved;
-    const { shown, hiddenCount } = visibleBgJobs(termRows, now);
+    const { shown, rowCount } = visibleBgJobs(termRows, now);
     if (!shown.length) return 1;
-    // 1 top divider + shown job rows + optional overflow line + 1 status bar row
-    return 2 + shown.length + (hiddenCount > 0 ? 1 : 0);
+    // 1 top divider + shown job/sparkline rows + optional overflow line + 1 status bar row
+    return 2 + rowCount;
   }
 
   function syncBgTicker() {
@@ -871,8 +1050,12 @@ export function createStatusBar(output, initialContext, options = {}) {
     } else {
       const { shown, hiddenCount, runningCount, finishedCount } = visibleBgJobs(rows, now);
       bgLines.push(formatBgTrayDivider(width, { runningCount, finishedCount }));
-      for (const job of shown) {
+      for (const { job, showChart } of shown) {
         bgLines.push(formatBackgroundJobLine(job, { width, style, now }));
+        if (showChart) {
+          const chartLine = formatTrainingSparklineLine(job.training, { width, style });
+          if (chartLine) bgLines.push(chartLine);
+        }
       }
       if (hiddenCount > 0) {
         bgLines.push('  ' + style.muted(`… +${hiddenCount} more active background ${hiddenCount === 1 ? 'process' : 'processes'} (/bg)`));

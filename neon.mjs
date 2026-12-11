@@ -32,7 +32,7 @@ import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
 import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
-import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatResumedPreview, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
+import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatResumedPreview, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTrainingSparklineLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 import { normalizeExtraDirs } from './tools.mjs';
 
@@ -2931,6 +2931,10 @@ async function main() {
           for (const j of jobs) {
             const pinTag = pinnedBgJobId === j.id ? ' ' + ui.accent('[pinned]') : '';
             log(formatBackgroundJobLine(j, { width: w, style: ui }) + '  ' + ui.muted(`(${j.id} · pid ${j.pid ?? '?'})`) + pinTag);
+            if (j.training?.active) {
+              const chartLine = formatTrainingSparklineLine(j.training, { width: w, style: ui });
+              if (chartLine) log(chartLine);
+            }
           }
           log('  ' + ui.muted('Tip: /bg watch [id] (or Ctrl+O) for fullscreen live output · /bg pin [id] for inline tail'));
           continue;

@@ -553,4 +553,81 @@ test('createAgentSession supports web_fetch and extraDirs (--add-dir) read-only 
   assert.match(webTool.data.content, /batch_size=32/);
 });
 
+test('parseTrainingMetricsLine, createTrainingMetricsTracker, and createBackgroundProcessManager auto-detect training runs', async t => {
+  const { parseTrainingMetricsLine, createTrainingMetricsTracker, createBackgroundProcessManager } = await import('./agent.mjs');
+
+  // 1. Common ML log formats
+  const pt = parseTrainingMetricsLine('Step 420/1000 | loss=1.4231 | val_loss=1.5820 | lr=1.20e-04 | 4820 tok/s');
+  assert.equal(pt.metrics.loss.value, 1.4231);
+  assert.equal(pt.metrics.val_loss.value, 1.582);
+  assert.deepEqual(pt.progress, { kind: 'step', current: 420, total: 1000, percent: 42 });
+  assert.equal(pt.lr, '1.2e-4');
+  assert.equal(pt.rate, '4.8k tok/s');
+
+  const hf = parseTrainingMetricsLine("{'loss': 1.125, 'learning_rate': 2.5e-05, 'epoch': 1.5}");
+  assert.equal(hf.metrics.loss.value, 1.125);
+  assert.equal(hf.lr, '2.5e-5');
+  assert.deepEqual(hf.progress, { kind: 'epoch', current: 1.5, total: null, percent: null });
+
+  const jsonl = parseTrainingMetricsLine('{"step": 500, "train/loss": 0.91, "val/loss": 1.04, "val/acc": 0.873}');
+  assert.equal(jsonl.metrics.loss.value, 0.91);
+  assert.equal(jsonl.metrics.val_loss.value, 1.04);
+  assert.equal(jsonl.metrics.val_acc.value, 0.873);
+
+  const tqdm = parseTrainingMetricsLine(' 60%|██████    | 300/500 [01:10<00:46, 4.28it/s, loss=0.412]');
+  assert.equal(tqdm.metrics.loss.value, 0.412);
+  assert.deepEqual(tqdm.progress, { kind: 'step', current: 300, total: 500, percent: 60 });
+  assert.equal(tqdm.rate, '4.3 it/s');
+
+  const spaced = parseTrainingMetricsLine('iter 500: loss 2.1340, val_loss 2.2100');
+  assert.equal(spaced.metrics.loss.value, 2.134);
+  assert.equal(spaced.metrics.val_loss.value, 2.21);
+
+  const diverged = parseTrainingMetricsLine('step 501: loss=nan');
+  assert.equal(diverged.metrics.loss.diverged, true);
+
+  // 2. Non-training noise is ignored (including network packet loss%)
+  assert.equal(parseTrainingMetricsLine('3 packets transmitted, 3 received, 0% packet loss'), null);
+  assert.equal(parseTrainingMetricsLine('packet loss: 0%'), null);
+  assert.equal(parseTrainingMetricsLine('GET /health 200 1.2ms'), null);
+  assert.equal(parseTrainingMetricsLine('12 passed in 0.45s'), null);
+
+  // 3. Tracker requires >= 2 metric points before activating (no single-line false positives)
+  const tracker = createTrainingMetricsTracker();
+  tracker.feed('step 1/10 loss=2.50\n');
+  assert.equal(tracker.isActive(), false);
+  assert.equal(tracker.snapshot(), null);
+  tracker.feed('step 2/10 loss=2.10 val_loss=2.25 lr=3e-4\n');
+  tracker.feed('step 3/10 loss=1.75 val_loss=1.90\n');
+  assert.equal(tracker.isActive(), true);
+  const snap = tracker.snapshot();
+  assert.equal(snap.primary.key, 'loss');
+  assert.equal(snap.primary.current, 1.75);
+  assert.equal(snap.primary.min, 1.75);
+  assert.deepEqual(snap.primary.values, [2.5, 2.1, 1.75]);
+  assert.equal(snap.secondary.key, 'val_loss');
+  assert.equal(snap.secondary.current, 1.9);
+  assert.equal(snap.progress.percent, 30);
+  assert.equal(snap.lr, '3e-4');
+
+  // 4. Live background process automatically triggers onChange & attaches job.training
+  let changes = 0;
+  const mgr = createBackgroundProcessManager({ onChange: () => { changes++; } });
+  t.after(() => mgr.detachAll());
+  const started = mgr.start(
+    `node -e "for (let i = 1; i <= 4; i++) console.log('step ' + i + '/10 loss=' + (3 - i * 0.4).toFixed(2) + ' val_loss=' + (3.2 - i * 0.35).toFixed(2))"`,
+    process.cwd(),
+  );
+  await mgr.wait(started.id, { timeoutSeconds: 5 });
+  const listed = mgr.list({ includeFinished: true });
+  const job = listed.find(j => j.id === started.id);
+  assert.ok(changes >= 2, 'expected onChange to fire on job start and training activation');
+  assert.equal(job.training?.active, true);
+  assert.equal(job.training.primary.label, 'loss');
+  assert.equal(job.training.primary.current, 1.4);
+  assert.equal(job.training.secondary.label, 'val');
+  assert.equal(job.training.progress.current, 4);
+  assert.equal(job.training.progress.total, 10);
+});
+
 

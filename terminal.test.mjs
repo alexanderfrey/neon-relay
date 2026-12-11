@@ -2187,3 +2187,87 @@ test('formatResumedPreview displays the last lines from a resumed session cleanl
   assert.match(summaryPreview, /── Previous session \(summary\)/);
   assert.match(summaryPreview, /Final conclusion from earlier work\./);
 });
+
+test('renderSparkline, formatTrainingSparklineLine, and createStatusBar activate a 1-line sparkline during training runs', async t => {
+  const { renderSparkline, formatTrainingSparklineLine } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  assert.equal(renderSparkline([3.0, 2.5, 2.0, 1.5, 1.0], 10), '█▆▅▃▁');
+  assert.equal(renderSparkline([1.5, 1.5, 1.5], 10), '▄▄▄');
+  assert.equal(renderSparkline([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 5).length, 5);
+
+  const plain = terminal(new PassThrough());
+  const training = {
+    active: true,
+    primary: {
+      key: 'loss',
+      label: 'loss',
+      values: [2.8, 2.4, 2.1, 1.85, 1.62, 1.48, 1.423],
+      current: 1.423,
+      first: 2.8,
+      min: 1.381,
+      max: 2.8,
+      count: 42,
+      lowerIsBetter: true,
+      isPercent: false,
+      diverged: false,
+    },
+    secondary: {
+      key: 'val_loss',
+      label: 'val',
+      values: [2.9, 2.5, 2.1, 1.75, 1.582],
+      current: 1.582,
+      first: 2.9,
+      min: 1.55,
+      max: 2.9,
+      count: 5,
+      lowerIsBetter: true,
+      isPercent: false,
+      diverged: false,
+    },
+    progress: { kind: 'step', current: 420, total: 1000, percent: 42 },
+    lr: '1.2e-4',
+    rate: '4.8k tok/s',
+  };
+
+  // Wide, medium, and narrow widths all fit cleanly on a single line
+  const wide = stripVTControlCharacters(formatTrainingSparklineLine(training, { width: 140, style: plain }));
+  assert.match(wide, /loss 1\.423 ↓ [▁▂▃▄▅▆▇█]+/);
+  assert.match(wide, /step 420\/1000 [━─]+ 42%/);
+  assert.match(wide, /val 1\.582 [▁▂▃▄▅▆▇█]+/);
+  assert.match(wide, /\(min 1\.381\)/);
+  assert.match(wide, /lr 1\.2e-4/);
+  assert.match(wide, /4\.8k tok\/s/);
+  assert.ok(wide.length <= 140);
+
+  const narrow = stripVTControlCharacters(formatTrainingSparklineLine(training, { width: 52, style: plain }));
+  assert.match(narrow, /loss 1\.423 ↓ [▁▂▃▄▅▆▇█]+/);
+  assert.ok(narrow.length <= 52, `narrow sparkline overflowed 52 cols: "${narrow}" (${narrow.length})`);
+
+  // Status bar reserves +1 row for active training job sparkline right beneath the job line
+  const out = new PassThrough();
+  out.isTTY = true;
+  out.rows = 24;
+  out.columns = 120;
+  let captured = '';
+  out.on('data', chunk => { captured += chunk.toString('utf8'); });
+
+  const now = Date.now();
+  const bar = createStatusBar(out, { tokens: 1000 }, {
+    model: 'gemini-4-neon',
+    handleSigint: false,
+    backgroundJobs: [
+      { id: 'bg-18', status: 'running', command: 'torchrun train.py', startedAt: now - 5000, training },
+    ],
+  });
+  t.after(() => bar.close());
+
+  // 1 divider + 1 job row + 1 sparkline row + 1 status bar row = 4 reserved rows -> scroll region 1..20
+  assert.match(captured, /\x1b\[1;20r/);
+  const plainFrame = stripVTControlCharacters(captured);
+  assert.match(plainFrame, /bg-18/);
+  assert.match(plainFrame, /loss 1\.423 ↓/);
+  assert.match(plainFrame, /420\/1000/);
+});

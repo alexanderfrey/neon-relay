@@ -1235,12 +1235,341 @@ function collapseCarriageReturnLines(text) {
   });
 }
 
+const TRAINING_METRIC_DEFS = [
+  { key: 'loss', label: 'loss', priority: 1, lowerIsBetter: true, aliases: ['train_loss', 'train/loss', 'training_loss', 'trn_loss', 'lm_loss', 'ce_loss', 'total_loss', 'loss'] },
+  { key: 'val_loss', label: 'val', priority: 2, lowerIsBetter: true, aliases: ['val_loss', 'val/loss', 'eval_loss', 'eval/loss', 'valid_loss', 'validation_loss', 'dev_loss', 'test_loss', 'test/loss'] },
+  { key: 'bpb', label: 'bpb', priority: 3, lowerIsBetter: true, aliases: ['val_bpb', 'eval_bpb', 'train_bpb', 'bpb', 'bits_per_byte'] },
+  { key: 'ppl', label: 'ppl', priority: 3, lowerIsBetter: true, aliases: ['val_ppl', 'eval_ppl', 'train_ppl', 'ppl', 'perplexity'] },
+  { key: 'val_acc', label: 'val_acc', priority: 4, lowerIsBetter: false, aliases: ['val_acc', 'val/acc', 'val_accuracy', 'eval_acc', 'eval/acc', 'eval_accuracy', 'test_acc', 'test_accuracy'] },
+  { key: 'acc', label: 'acc', priority: 5, lowerIsBetter: false, aliases: ['train_acc', 'train/acc', 'train_accuracy', 'top1_acc', 'top1', 'accuracy', 'acc'] },
+  { key: 'reward', label: 'reward', priority: 5, lowerIsBetter: false, aliases: ['eval_reward', 'mean_reward', 'avg_reward', 'train_reward', 'reward'] },
+  { key: 'f1', label: 'f1', priority: 6, lowerIsBetter: false, aliases: ['val_f1', 'eval_f1', 'macro_f1', 'f1_score', 'f1'] },
+  { key: 'bleu', label: 'bleu', priority: 6, lowerIsBetter: false, aliases: ['bleu', 'rouge', 'miou', 'iou', 'psnr', 'ssim'] },
+  { key: 'mse', label: 'mse', priority: 6, lowerIsBetter: true, aliases: ['val_mse', 'mse', 'mae', 'rmse', 'wer', 'cer', 'fid', 'kl_loss', 'kl'] },
+];
+
+const TRAINING_ALIAS_MAP = new Map();
+for (const def of TRAINING_METRIC_DEFS) {
+  for (const alias of def.aliases) TRAINING_ALIAS_MAP.set(alias, def);
+}
+
+const TRAINING_ALIAS_PATTERN = [...TRAINING_ALIAS_MAP.keys()]
+  .sort((a, b) => b.length - a.length)
+  .map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  .join('|');
+
+const TRAINING_METRIC_RE = new RegExp(
+  `(?:^|[\\s,|;\\[\\](){}'"\\-])['"]?(${TRAINING_ALIAS_PATTERN})['"]?(?:\\s*[:=]\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?|nan|inf|-inf)|\\s+([+-]?(?:\\d+\\.\\d+|\\d+(?:\\.\\d+)?[eE][+-]?\\d+)))(%?)`,
+  'gi',
+);
+
+const TRAINING_LR_RE = /(?:^|[\s,|;[\](){}'"\-])['"]?(?:lr|learning_rate|learn_rate)['"]?\s*[:=]\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/i;
+const TRAINING_RATE_RE = /(\d+(?:\.\d+)?)\s*([kKmM])?\s*(tok(?:ens?)?\/s|samples?\/s|ex(?:amples?)?\/s|imgs?\/s|steps?\/s|it\/s)\b/i;
+
+function formatCompactLr(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  if (n < 1e-2) return n.toExponential(1).replace(/\.0+(?=e)/, '').replace(/e([+-])0+(\d)/, 'e$1$2');
+  return String(Number(n.toPrecision(3)));
+}
+
+function formatCompactRate(numStr, suffixUnit, unit) {
+  let n = Number(numStr);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const mul = suffixUnit ? suffixUnit.toLowerCase() : '';
+  if (mul === 'k') n *= 1e3;
+  else if (mul === 'm') n *= 1e6;
+  const normUnit = /^tok/i.test(unit)
+    ? 'tok/s'
+    : /^it\/s$/i.test(unit)
+      ? 'it/s'
+      : /^step/i.test(unit)
+        ? 'step/s'
+        : unit.toLowerCase();
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M ${normUnit}`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k ${normUnit}`;
+  if (n >= 100) return `${Math.round(n)} ${normUnit}`;
+  return `${n.toFixed(1)} ${normUnit}`;
+}
+
+export function parseTrainingMetricsLine(rawLine) {
+  const line = stripVTControlCharacters(String(rawLine || '')).trim();
+  if (!line || line.length > 2000) return null;
+
+  const metrics = {};
+  let hasMetric = false;
+  TRAINING_METRIC_RE.lastIndex = 0;
+  let m;
+  while ((m = TRAINING_METRIC_RE.exec(line)) !== null) {
+    const alias = m[1].toLowerCase();
+    const def = TRAINING_ALIAS_MAP.get(alias);
+    if (!def) continue;
+    const rawVal = m[2] ?? m[3];
+    const isPct = m[4] === '%';
+    // Ignore network "packet loss: 0%" or percentage-suffixed losses
+    if (isPct && (def.key === 'loss' || def.key === 'val_loss')) continue;
+    const lowerVal = String(rawVal).toLowerCase();
+    const diverged = lowerVal === 'nan' || lowerVal === 'inf' || lowerVal === '-inf';
+    const value = diverged ? Number.NaN : Number(rawVal);
+    if (!diverged && !Number.isFinite(value)) continue;
+    // Keep canonical label (or specific alias label for generic buckets like bleu/mse)
+    const label = (def.key === 'bleu' || def.key === 'mse') ? alias.replace(/^val_|^eval_/, '') : def.label;
+    metrics[def.key] = {
+      key: def.key,
+      label,
+      priority: def.priority,
+      lowerIsBetter: def.lowerIsBetter,
+      value,
+      diverged,
+      isPercent: isPct,
+    };
+    hasMetric = true;
+  }
+
+  let progress = null;
+  const tqdmFrac = line.match(/(\d{1,3})%\|[^|]*\|\s*(\d+)\s*\/\s*(\d+)/);
+  if (tqdmFrac) {
+    const pct = Math.max(0, Math.min(100, Number(tqdmFrac[1])));
+    const cur = Number(tqdmFrac[2]);
+    const tot = Number(tqdmFrac[3]);
+    if (Number.isFinite(cur) && Number.isFinite(tot) && tot > 0) {
+      progress = { kind: 'step', current: cur, total: tot, percent: pct };
+    }
+  }
+  if (!progress) {
+    const stepFrac = line.match(/(?:^|[\s,|;[\](){}'"\-])(step|steps|iter|iters|iteration|batch)\s*[:=#]?\s*(\d+)\s*(?:\/|of)\s*(\d+)\b/i);
+    if (stepFrac) {
+      const cur = Number(stepFrac[2]);
+      const tot = Number(stepFrac[3]);
+      if (Number.isFinite(cur) && Number.isFinite(tot) && tot > 0) {
+        const kind = /^iter/i.test(stepFrac[1]) ? 'iter' : 'step';
+        progress = { kind, current: cur, total: tot, percent: Math.max(0, Math.min(100, Math.round((cur / tot) * 100))) };
+      }
+    }
+  }
+  if (!progress) {
+    const epochFrac = line.match(/(?:^|[\s,|;[\](){}'"\-])epoch\s*[:=#]?\s*(\d+(?:\.\d+)?)\s*(?:\/|of)\s*(\d+)\b/i);
+    if (epochFrac) {
+      const cur = Number(epochFrac[1]);
+      const tot = Number(epochFrac[2]);
+      if (Number.isFinite(cur) && Number.isFinite(tot) && tot > 0) {
+        progress = { kind: 'epoch', current: cur, total: tot, percent: Math.max(0, Math.min(100, Math.round((cur / tot) * 100))) };
+      }
+    }
+  }
+  if (!progress && hasMetric) {
+    const stepOnly = line.match(/(?:^|[\s,|;[\](){}'"\-])['"]?(step|iter|iteration|global_step|epoch)['"]?\s*[:=#]?\s*(\d+(?:\.\d+)?)\b/i);
+    if (stepOnly) {
+      const cur = Number(stepOnly[2]);
+      if (Number.isFinite(cur)) {
+        const kind = /^epoch/i.test(stepOnly[1]) ? 'epoch' : /^iter/i.test(stepOnly[1]) ? 'iter' : 'step';
+        progress = { kind, current: cur, total: null, percent: null };
+      }
+    }
+  }
+  if (!progress) {
+    const pctOnly = line.match(/(?:^|\s)(\d{1,3})%\|[^|\n]{2,}\|/);
+    if (pctOnly) {
+      const pct = Math.max(0, Math.min(100, Number(pctOnly[1])));
+      progress = { kind: 'percent', current: pct, total: 100, percent: pct };
+    }
+  }
+
+  const lrMatch = line.match(TRAINING_LR_RE);
+  const lr = lrMatch ? formatCompactLr(lrMatch[1]) : null;
+  const rateMatch = line.match(TRAINING_RATE_RE);
+  const rate = rateMatch ? formatCompactRate(rateMatch[1], rateMatch[2], rateMatch[3]) : null;
+
+  if (!hasMetric && !progress && !lr && !rate) return null;
+  return { metrics: hasMetric ? metrics : null, progress, lr, rate };
+}
+
+function downsampleNumericSeries(values, maxPoints) {
+  if (!Array.isArray(values) || values.length <= maxPoints) return Array.isArray(values) ? values.slice() : [];
+  if (maxPoints <= 1) return [values[values.length - 1]];
+  if (maxPoints === 2) return [values[0], values[values.length - 1]];
+  const out = [values[0]];
+  const innerCount = maxPoints - 2;
+  const innerLen = values.length - 2;
+  for (let i = 0; i < innerCount; i++) {
+    const start = 1 + Math.floor((i * innerLen) / innerCount);
+    const end = Math.max(start + 1, 1 + Math.floor(((i + 1) * innerLen) / innerCount));
+    let sum = 0;
+    let count = 0;
+    for (let j = start; j < end && j < values.length - 1; j++) {
+      sum += values[j];
+      count++;
+    }
+    out.push(count > 0 ? sum / count : values[start]);
+  }
+  out.push(values[values.length - 1]);
+  return out;
+}
+
+export function createTrainingMetricsTracker({ maxStoredPoints = 2000 } = {}) {
+  const seriesMap = new Map();
+  let pending = '';
+  let progress = null;
+  let lr = null;
+  let rate = null;
+  let updatedAt = 0;
+  let lastSyncedTextLen = 0;
+  let lastSyncedTail = '';
+
+  function ingestLine(line) {
+    const parsed = parseTrainingMetricsLine(line);
+    if (!parsed) return false;
+    let changed = false;
+    if (parsed.metrics) {
+      for (const entry of Object.values(parsed.metrics)) {
+        let s = seriesMap.get(entry.key);
+        if (!s) {
+          s = {
+            key: entry.key,
+            label: entry.label,
+            priority: entry.priority,
+            lowerIsBetter: entry.lowerIsBetter,
+            isPercent: entry.isPercent,
+            values: [],
+            current: Number.NaN,
+            first: Number.NaN,
+            min: Number.POSITIVE_INFINITY,
+            max: Number.NEGATIVE_INFINITY,
+            count: 0,
+            diverged: false,
+          };
+          seriesMap.set(entry.key, s);
+        }
+        s.count++;
+        if (entry.isPercent) s.isPercent = true;
+        if (entry.diverged) {
+          s.diverged = true;
+        } else {
+          s.diverged = false;
+          s.current = entry.value;
+          if (!Number.isFinite(s.first)) s.first = entry.value;
+          if (entry.value < s.min) s.min = entry.value;
+          if (entry.value > s.max) s.max = entry.value;
+          s.values.push(entry.value);
+          if (s.values.length > maxStoredPoints) {
+            const compacted = [];
+            for (let i = 0; i < s.values.length; i += 2) {
+              compacted.push(i + 1 < s.values.length ? (s.values[i] + s.values[i + 1]) / 2 : s.values[i]);
+            }
+            s.values = compacted;
+          }
+        }
+        changed = true;
+      }
+    }
+    if (parsed.progress) {
+      // Don't let a bare percent-only line overwrite a richer step/total progress unless percent advanced.
+      const keepExisting = progress && progress.total !== null && parsed.progress.total === null && parsed.progress.kind === progress.kind;
+      if (!keepExisting) {
+        progress = parsed.progress;
+        changed = true;
+      }
+    }
+    if (parsed.lr) {
+      lr = parsed.lr;
+      changed = true;
+    }
+    if (parsed.rate) {
+      rate = parsed.rate;
+      changed = true;
+    }
+    if (changed) updatedAt = Date.now();
+    return changed;
+  }
+
+  function feed(chunk) {
+    const str = String(chunk || '');
+    if (!str) return false;
+    const combined = pending + str;
+    const parts = combined.split(/[\r\n]+/);
+    // Keep trailing incomplete line in pending unless chunk ended with CR/LF
+    pending = /[\r\n]$/.test(str) ? '' : (parts.pop() ?? '');
+    if (pending.length > 4096) pending = pending.slice(-2048);
+    let changed = false;
+    for (const part of parts) {
+      if (part && ingestLine(part)) changed = true;
+    }
+    return changed;
+  }
+
+  function syncFullText(fullText) {
+    const text = String(fullText || '');
+    if (!text) return false;
+    let delta = '';
+    if (lastSyncedTextLen === 0) {
+      delta = text;
+    } else if (text.length >= lastSyncedTextLen && lastSyncedTail && text.slice(lastSyncedTextLen - lastSyncedTail.length, lastSyncedTextLen) === lastSyncedTail) {
+      delta = text.slice(lastSyncedTextLen);
+    } else if (lastSyncedTail) {
+      const idx = text.lastIndexOf(lastSyncedTail);
+      delta = idx >= 0 ? text.slice(idx + lastSyncedTail.length) : text;
+    } else {
+      delta = text;
+    }
+    lastSyncedTextLen = text.length;
+    lastSyncedTail = text.slice(-Math.min(128, text.length));
+    if (!delta) return false;
+    let changed = false;
+    for (const part of delta.split(/[\r\n]+/)) {
+      if (part && ingestLine(part)) changed = true;
+    }
+    return changed;
+  }
+
+  function isActive() {
+    for (const s of seriesMap.values()) {
+      if (s.count >= 2 || s.diverged) return true;
+    }
+    return false;
+  }
+
+  function snapshot({ maxSparklinePoints = 24 } = {}) {
+    if (!isActive()) return null;
+    const ranked = [...seriesMap.values()]
+      .filter(s => s.count >= 1)
+      .sort((a, b) => a.priority - b.priority || b.count - a.count);
+    if (!ranked.length) return null;
+    const toPublic = s => ({
+      key: s.key,
+      label: s.label,
+      values: downsampleNumericSeries(s.values, maxSparklinePoints),
+      current: s.current,
+      first: s.first,
+      min: Number.isFinite(s.min) ? s.min : s.current,
+      max: Number.isFinite(s.max) ? s.max : s.current,
+      count: s.count,
+      lowerIsBetter: s.lowerIsBetter,
+      isPercent: s.isPercent,
+      diverged: s.diverged,
+    });
+    const primary = toPublic(ranked[0]);
+    const secondary = ranked.length > 1 ? toPublic(ranked[1]) : null;
+    return {
+      active: true,
+      primary,
+      secondary,
+      progress: progress ? { ...progress } : null,
+      lr,
+      rate,
+      updatedAt,
+    };
+  }
+
+  return { feed, syncFullText, isActive, snapshot };
+}
+
 export function createBackgroundProcessManager({ onChange = null, onExit = null, maxOutputBytes = 256 * 1024 } = {}) {
   let nextId = 0;
   const jobs = new Map();
   const subscribers = new Set();
   let pollTimer = null;
   let fileTailTimer = null;
+  let fileTailIntervalMs = 0;
 
   function notifySubscribers(job, event = 'output') {
     if (!subscribers.size) return;
@@ -1280,28 +1609,46 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       job.lastWaitOffset = Math.max(0, Math.min(job.lastWaitOffset, prevLen) - shifted);
     }
     job.outputVersion++;
+    const wasTraining = job.trainingTracker?.isActive() ?? false;
+    const metricsChanged = job.trainingTracker?.syncFullText(job.fileOutput) ?? false;
+    const nowTraining = job.trainingTracker?.isActive() ?? false;
+    if (metricsChanged && nowTraining) {
+      const now = Date.now();
+      if (!wasTraining || now - (job.lastTrainingNotifyAt || 0) >= 750) {
+        job.lastTrainingNotifyAt = now;
+        onChange?.();
+      }
+    }
     return true;
   }
 
   function syncFileTailTimer() {
-    const needFileTail = subscribers.size > 0 && [...jobs.values()].some(j => j.logFile && (!j.managed || !j.displayOutput));
-    if (needFileTail && !fileTailTimer) {
-      fileTailTimer = setInterval(() => {
-        if (!subscribers.size) {
-          clearInterval(fileTailTimer);
-          fileTailTimer = null;
-          return;
-        }
-        for (const job of jobs.values()) {
-          if (syncJobLogFile(job)) {
-            notifySubscribers(job, 'output');
-          }
-        }
-      }, 250);
-      fileTailTimer.unref?.();
-    } else if (!needFileTail && fileTailTimer) {
+    const hasSubTail = subscribers.size > 0 && [...jobs.values()].some(j => j.logFile && (!j.managed || !j.displayOutput));
+    const hasRunningLogTail = [...jobs.values()].some(j => j.status === 'running' && j.logFile && (!j.managed || !j.displayOutput));
+    const targetInterval = hasSubTail ? 250 : (hasRunningLogTail ? 1000 : 0);
+    if (targetInterval === fileTailIntervalMs) return;
+    if (fileTailTimer) {
       clearInterval(fileTailTimer);
       fileTailTimer = null;
+      fileTailIntervalMs = 0;
+    }
+    if (targetInterval > 0) {
+      fileTailIntervalMs = targetInterval;
+      fileTailTimer = setInterval(() => {
+        let anyCandidate = false;
+        for (const job of jobs.values()) {
+          if (job.logFile && (!job.managed || !job.displayOutput) && (subscribers.size > 0 || job.status === 'running')) {
+            anyCandidate = true;
+            if (syncJobLogFile(job)) {
+              notifySubscribers(job, 'output');
+            }
+          }
+        }
+        if (!anyCandidate) {
+          syncFileTailTimer();
+        }
+      }, targetInterval);
+      fileTailTimer.unref?.();
     }
   }
 
@@ -1350,6 +1697,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
           job.status = 'exited';
           job.endedAt = Date.now();
           emitExit(job);
+          syncFileTailTimer();
           notifySubscribers(job, 'status');
           changed = true;
         }
@@ -1387,6 +1735,18 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       }
     }
     job.outputVersion++;
+    if (clean && job.trainingTracker) {
+      const wasTraining = job.trainingTracker.isActive();
+      const metricsChanged = job.trainingTracker.feed(clean);
+      const nowTraining = job.trainingTracker.isActive();
+      if (metricsChanged && nowTraining) {
+        const now = Date.now();
+        if (!wasTraining || now - (job.lastTrainingNotifyAt || 0) >= 750) {
+          job.lastTrainingNotifyAt = now;
+          onChange?.();
+        }
+      }
+    }
     notifySubscribers(job, 'output');
   }
 
@@ -1403,6 +1763,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       signal: job.signal,
       managed: job.managed,
       logFile: job.logFile || null,
+      training: job.trainingTracker?.snapshot() || null,
     };
   }
 
@@ -1451,6 +1812,8 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       fileDisplayOutput: '',
       fileTruncated: false,
       outputVersion: 0,
+      trainingTracker: createTrainingMetricsTracker(),
+      lastTrainingNotifyAt: 0,
       child,
     };
     jobs.set(id, job);
@@ -1476,6 +1839,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
         emitExit(job);
       }
       job.child = null;
+      syncFileTailTimer();
       notifySubscribers(job, 'status');
       onChange?.();
     });
@@ -1515,6 +1879,8 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       fileDisplayOutput: '',
       fileTruncated: false,
       outputVersion: 0,
+      trainingTracker: createTrainingMetricsTracker(),
+      lastTrainingNotifyAt: 0,
       child: null,
     };
     jobs.set(id, job);
@@ -1643,6 +2009,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
     job.status = 'stopped';
     job.endedAt = Date.now();
     emitExit(job);
+    syncFileTailTimer();
     if (signalled && job.pid) {
       const killTimer = setTimeout(() => {
         if (isPidAlive(job.pid)) {
@@ -1682,6 +2049,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
     if (fileTailTimer) {
       clearInterval(fileTailTimer);
       fileTailTimer = null;
+      fileTailIntervalMs = 0;
     }
     subscribers.clear();
     for (const job of jobs.values()) {
