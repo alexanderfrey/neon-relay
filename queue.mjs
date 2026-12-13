@@ -21,6 +21,7 @@ export function createTurnQueue({
         ? {
             id: active.id,
             label: active.label,
+            startedAt: active.startedAt,
             ...(active.inputSource ? { inputSource: active.inputSource } : {}),
             ...(active.chatId !== undefined ? { chatId: active.chatId } : {}),
           }
@@ -39,7 +40,7 @@ export function createTurnQueue({
     while (pending.length) {
       const item = pending.shift();
       const controller = new AbortController();
-      active = { ...item, controller };
+      active = { ...item, controller, startedAt: Date.now() };
       try {
         onStart?.(item, item.wasQueued);
         onStateChange?.(snapshot());

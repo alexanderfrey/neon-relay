@@ -1335,6 +1335,13 @@ async function main() {
       activeShellProgress.clear();
       activeToolKeys.clear();
     };
+    const tgMirror = telegramRelay?.startLocalTurn?.({
+      id: turnMeta.taskId ?? null,
+      label: turnMeta.label || '',
+      parts,
+      inputSource: turnMeta.inputSource || (chat ? 'interactive' : 'cli'),
+      planAutonomous: Boolean(turnMeta.planAutonomous),
+    }) || null;
 
     try {
       const result = await session.turn(
@@ -1346,11 +1353,13 @@ async function main() {
           isCancelled: (error, sig) => isCancelled(error, sig) || rlClosed,
           onCompactStart(current) {
             refreshFooter(current, 'Checking context');
+            tgMirror?.onCompactStart?.();
             if (usePanel) ensurePanel().setPhase('Checking context');
             else compactProgress = beginProgress('Checking context size', current);
           },
           onCompactSummarizing(current) {
             refreshFooter(current, 'Compressing');
+            tgMirror?.onCompactSummarizing?.();
             if (usePanel) ensurePanel().setPhase('Compressing context');
             else compactProgress?.update('Summarizing earlier messages');
           },
@@ -1373,6 +1382,7 @@ async function main() {
             mdRenderer = null;
             latestStreamContext = pending;
             refreshFooter(pending, round > 1 ? `Round ${round}` : 'Thinking');
+            tgMirror?.onRoundStart?.({ round });
             if (usePanel) {
               ensurePanel().setPhase(round > 1 ? `Thinking · round ${round}` : 'Thinking', { round });
             } else {
@@ -1384,11 +1394,13 @@ async function main() {
             if (meta?.offline) {
               refreshFooter(latestStreamContext, 'Offline · waiting');
             }
+            tgMirror?.onRetry?.(msg, meta);
             if (usePanel) ensurePanel().setPhase(msg);
             else roundProgress?.update(msg);
           },
           onReconnect({ elapsedMs = 0, round } = {}) {
             refreshFooter(latestStreamContext, round > 1 ? `Round ${round}` : 'Thinking');
+            tgMirror?.onReconnect?.({ elapsedMs, round });
             if (elapsedMs >= 2000) {
               log('  ' + ui.success('✓') + ' ' + ui.muted(`Reconnected after ${formatOfflineDuration(elapsedMs)} · continuing…`));
             }
@@ -1396,6 +1408,7 @@ async function main() {
             else roundProgress?.update('Reconnected · continuing…');
           },
           onReceiving({ round }) {
+            tgMirror?.onReceiving?.({ round });
             if (usePanel) ensurePanel().setPhase('Receiving', { round });
             else roundProgress?.update(`Receiving ${providerLabel} response · round ` + round);
           },
@@ -1412,6 +1425,7 @@ async function main() {
           },
           onStreamStart({ context: liveContext, thinkingMs, thoughtTokens }) {
             roundProgress?.stop();
+            tgMirror?.onStreamStart?.();
             const collapsedInfo = panel?.collapse({
               status: 'ok',
               ...(useStructuredReply ? { thinkingMs, thoughtTokens } : {}),
@@ -1472,16 +1486,19 @@ async function main() {
               ? 'Tools ' + first + '-' + last + '/' + total
               : 'Tool ' + first + '/' + total;
             refreshFooter(pending, label);
+            tgMirror?.onBatchStart?.(batch);
             if (usePanel) {
               ensurePanel().setPhase(batch.items.length > 1 ? `Running ${batch.items.length} tools` : 'Running tool');
             }
           },
           onSteerApplied(notes) {
+            tgMirror?.onSteerApplied?.(notes);
             for (const note of notes) {
               log('  ' + ui.accent('🧭 Steering applied') + '  ' + ui.muted(truncateLabel(display(note), 90)));
             }
           },
           onToolError(error, call, index, total, emit) {
+            tgMirror?.onToolError?.(error, call);
             const keyId = `${call.name}:${index}`;
             const pKey = activeToolKeys.get(keyId) ?? null;
             activeToolKeys.delete(keyId);
@@ -1502,6 +1519,7 @@ async function main() {
             }
           },
           onToolEvent(event) {
+            tgMirror?.onToolEvent?.(event);
             const keyId = `${event.tool}:${event.callIndex ?? 0}`;
             const emitFn = event.emit || log;
             const activePanel = usePanel ? ensurePanel() : null;
@@ -1746,6 +1764,7 @@ async function main() {
       );
       stopAllToolProgress();
       panel?.collapse({ status: 'ok' });
+      tgMirror?.finish?.(result);
       statusContext = result.context;
       statusUsage = result.usage;
       if (result.durationMs >= 15_000) {
@@ -1757,9 +1776,13 @@ async function main() {
       return { replied: result.repliedAny, autoPlanStarted: result.autoPlanStarted || null };
     } catch (error) {
       stopAllToolProgress();
-      panel?.collapse({ status: isCancelled(error, signal) ? 'cancelled' : 'error' });
+      const cancelled = isCancelled(error, signal);
+      panel?.collapse({ status: cancelled ? 'cancelled' : 'error' });
+      if (cancelled) tgMirror?.cancel?.(error);
+      else tgMirror?.fail?.(error);
       throw error;
     } finally {
+      tgMirror?.cleanup?.();
       stopAllToolProgress();
       compactProgress?.stop();
       roundProgress?.stop();

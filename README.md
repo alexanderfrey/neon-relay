@@ -146,7 +146,7 @@ Run `neon-relay --telegram` on your laptop or a remote Linux/GPU server and cont
 - **Collapsible live progress cards** — Watch tool steps live and cancel anytime with `/cancel`; once finished, tool steps collapse automatically into a native expandable card (`<blockquote expandable>`).
 - **Clean chat with question-only inline buttons** — Inline buttons appear only when Neon needs your input (`ask_user` questions or `--confirm` approvals), keeping replies uncluttered.
 - **Native `/` command menu** — Commands auto-register in Telegram’s `/` menu on startup.
-- **Shared terminal + phone session** — When launched in an interactive terminal, both your local `you ›` prompt and Telegram share the same session, memory, settings, and FIFO queue.
+- **Shared terminal + phone session (live mirrored)** — When launched in an interactive terminal, both your local `you ›` prompt and Telegram share the same session, memory, settings, and FIFO queue. Local CLI prompts, live working/approval status, tool steps, and full replies mirror silently to Telegram in real time, and `/history [n|all]` lets you pull the full conversation history anytime.
 
 ### Setup in 3 Steps
 
@@ -311,7 +311,8 @@ Slash commands execute immediately—even while a background task is running:
 
 | Command | CLI | Telegram | Description |
 | --- | :-: | :-: | --- |
-| `/status` | ✓ | ✓ | Model, backend, workspace, context tokens, cumulative token usage/cost, queue & audit stats |
+| `/status` | ✓ | ✓ | Model, backend, workspace, live CLI/Telegram task phase & elapsed time, context tokens, cumulative token usage/cost, queue & audit stats |
+| `/history [n\|all]` | — | ✓ | Show full conversation history in Telegram (last 10 turns by default, `/history <n>`, or `/history all` including compacted summary and active task) |
 | `/version` | ✓ | ✓ | Show Neon version, install mode, Node/platform runtime, and active model |
 | `/stats [range] [metric]` | ✓ | ✓ | Historical usage stats rendered as a GitHub contribution chart (`30d`, `12w`, `6m`, `1y`; `tokens`, `calls`, `turns`, `cost`) |
 | `/effort [level]` | ✓ | ✓ | Show or set thinking effort (`default`, `minimal`, `low`, `medium`, `high`) |

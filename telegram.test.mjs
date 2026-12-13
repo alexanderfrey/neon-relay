@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createAgentSession, createRedactor } from './agent.mjs';
 import { createAuditLogger, parseAuditJsonl } from './audit.mjs';
-import { buildQuestionKeyboard, createTelegramApi, createTelegramRelay, markdownToTelegramHtml, parseAllowedUsers, runTelegramPolling, splitTelegramMarkdown, splitTelegramText, telegramBotCommands } from './telegram.mjs';
+import { createTurnQueue } from './queue.mjs';
+import { buildQuestionKeyboard, createTelegramApi, createTelegramRelay, extractConversationHistory, markdownToTelegramHtml, parseAllowedUsers, runTelegramPolling, splitTelegramMarkdown, splitTelegramText, telegramBotCommands } from './telegram.mjs';
 
 function makeSseResponse(events) {
   const body = events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('');
@@ -2048,4 +2049,359 @@ test('relay drives hybrid createTaskPanel live activity updates and collapses cl
   assert.ok(allText.some(s => s.includes('▸ Bg · wait bg-18 (/Epoch 5/)')), 'expected in-flight background_job wait in panel');
   assert.ok(allText.some(s => s.includes('Receiving · r2')), 'expected receiving phase update in panel');
   assert.ok(committed && committed.length === 1 && /✓ 2 steps/.test(committed[0]), `expected collapsed summary, got: ${JSON.stringify(committed)}`);
+});
+
+test('relay mirrors local CLI turns live to Telegram with status, typing, approval wait, and full reply', async () => {
+  const api = createFakeTelegramApi();
+  const session = {
+    model: 'gemini-3-pro-preview',
+    provider: 'gemini',
+    workspace: '/tmp/ws',
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => false,
+    getContext: () => ({ contents: [], tokens: 120, upperBound: 120, estimated: false, hasSummary: false }),
+    getUsage: () => ({ calls: 1, inputTokens: 100, outputTokens: 20, totalTokens: 120, cachedTokens: 0, thoughtsTokens: 0, costUsd: null }),
+  };
+
+  const gate = Promise.withResolvers();
+  let mirror = null;
+  const externalQueue = createTurnQueue({
+    async run(item) {
+      mirror = relay.startLocalTurn({
+        id: item.id,
+        label: item.label,
+        parts: item.parts,
+        inputSource: item.inputSource,
+      });
+      await mirror.flush();
+      mirror.onRoundStart({ round: 1 });
+      mirror.onToolEvent({ phase: 'approval_requested', tool: 'shell', command: 'npm test', callIndex: 0 });
+      await mirror.flush();
+      await gate.promise;
+      mirror.onToolEvent({ phase: 'start', tool: 'shell', command: 'npm test', callIndex: 0 });
+      mirror.onToolEvent({ phase: 'done', tool: 'shell', command: 'npm test', exitCode: 0, callIndex: 0 });
+      mirror.onToolEvent({ phase: 'done', tool: 'edit_file', path: 'app.mjs', change: 'modified', additions: 3, deletions: 1, callIndex: 1 });
+      mirror.onStreamStart();
+      await mirror.finish({ replyText: 'Fixed `app.mjs` and tests pass.', durationMs: 2400, shellCommands: 1 });
+    },
+  });
+
+  // Single allowlisted user — should mirror immediately even before the user texts Telegram.
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    externalQueue,
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  externalQueue.enqueue({
+    label: 'fix the failing test',
+    parts: [{ text: 'fix the failing test' }],
+    inputSource: 'interactive',
+  });
+
+  // Wait until mirror has posted prompt + status + approval wait
+  while (!api.edits.some(e => e.text.includes('Waiting for CLI approval'))) {
+    await new Promise(r => setTimeout(r, 5));
+  }
+
+  // Prompt and initial status were sent silently to the single allowlisted user (42)
+  assert.equal(api.sent[0].chat.id, 42);
+  assert.match(api.sent[0].text, /💻 <b>You \(CLI\):<\/b>\nfix the failing test/);
+  assert.equal(api.sent[0].extra.disable_notification, true);
+  assert.match(api.sent[1].text, /💻 ⏳ Task #1 · Thinking…/);
+  assert.equal(api.sent[1].extra.disable_notification, true);
+  assert.ok(api.actions.some(a => a.chatId === 42 && a.action === 'typing'));
+  assert.ok(api.edits.some(e => e.text.includes('💻 ⏸ Task #1 · Waiting for CLI approval…')));
+
+  // Queue a Telegram follow-up and check /status and /queue while CLI turn is active
+  await relay.handleUpdate({ update_id: 1, message: { chat: { id: 42 }, from: { id: 42 }, text: '/queue run lint after' } });
+  await relay.handleUpdate({ update_id: 2, message: { chat: { id: 42 }, from: { id: 42 }, text: '/status' } });
+  const statusText = api.sent.at(-1).text;
+  assert.match(statusText, /<b>Active:<\/b> 💻 CLI · Task #1 · <b>⏸ Waiting for CLI approval<\/b> \(\d+s\)/);
+  assert.match(statusText, /<i>Prompt:<\/i> fix the failing test/);
+  assert.match(statusText, /<i>Last step:<\/i> Awaiting approval: npm test/);
+  assert.match(statusText, /<b>Queued:<\/b> 1/);
+
+  await relay.handleUpdate({ update_id: 3, message: { chat: { id: 42 }, from: { id: 42 }, text: '/queue' } });
+  const queueText = api.sent.at(-1).text;
+  assert.match(queueText, /Running \(💻 CLI\): Task #1 · ⏸ Waiting for CLI approval/);
+  assert.match(queueText, /Queued #1 \(📱 Telegram\): Task #2 · run lint after/);
+
+  // Clear queued item before releasing gate so queue becomes idle cleanly
+  externalQueue.clearPending();
+  gate.resolve();
+  await externalQueue.waitForIdle();
+
+  // Status collapsed into expandable blockquote and full reply mirrored silently
+  const finalEdit = api.edits.at(-1);
+  assert.match(finalEdit.text, /💻 ✓ 2 steps · edited 1 file · 1 shell · 2\.4s/);
+  assert.ok(finalEdit.text.includes('<blockquote expandable>'));
+  const finalReply = api.sent.at(-1);
+  assert.equal(finalReply.text, 'Fixed `app.mjs` and tests pass.');
+  assert.equal(finalReply.extra.format, 'markdown');
+  assert.equal(finalReply.extra.disable_notification, true);
+  assert.equal(relay.getActiveTaskState(), null);
+});
+
+test('local turn mirror deletes 0-step status message, handles cancel/fail, and respects setup mode', async () => {
+  const api = createFakeTelegramApi();
+  const session = {
+    model: 'gemini-3-pro-preview',
+    workspace: '/tmp/ws',
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => ({ contents: [], tokens: 0, upperBound: 0, estimated: false, hasSummary: false }),
+  };
+
+  // Setup mode (no allowed users) must never emit unsolicited Telegram messages
+  const setupRelay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+  const setupMirror = setupRelay.startLocalTurn({ id: 1, label: 'secret', parts: [{ text: 'secret' }] });
+  assert.equal(setupRelay.getActiveTaskState()?.label, 'secret');
+  await setupMirror.finish({ replyText: 'done', durationMs: 100 });
+  assert.equal(api.sent.length, 0);
+  assert.equal(setupRelay.getActiveTaskState(), null);
+
+  // 0-step turn deletes temporary status message and still delivers prompt + reply
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+  const quickMirror = relay.startLocalTurn({ id: 2, label: 'hi', parts: [{ text: 'hi' }] });
+  await quickMirror.flush();
+  const statusId = api.sent[1].message_id;
+  await quickMirror.finish({ replyText: 'Hello from CLI!', durationMs: 300 });
+  assert.ok(api.deleted.some(d => d.messageId === statusId));
+  assert.equal(api.sent.at(-1).text, 'Hello from CLI!');
+
+  // Cancelled local turn edits status message with cancelled notice
+  const cancelMirror = relay.startLocalTurn({ id: 3, label: 'long job', parts: [{ text: 'long job' }] });
+  await cancelMirror.flush();
+  await cancelMirror.cancel(Object.assign(Error('Cancelled.'), { name: 'AbortError' }));
+  assert.ok(api.edits.some(e => e.text.includes('💻 ⛔ Task #3 cancelled')));
+
+  // Failed local turn edits status message and posts redacted error
+  const failMirror = relay.startLocalTurn({ id: 4, label: 'bad job', parts: [{ text: 'bad job' }] });
+  await failMirror.flush();
+  await failMirror.fail(Error('network exploded'));
+  assert.ok(api.edits.some(e => e.text.includes('💻 ❌ Task #4 failed.')));
+  assert.match(api.sent.at(-1).text, /💻 ❌ Error \(Task #4\): network exploded/);
+});
+
+test('extractConversationHistory and /history [n|all] show full session history, summary, and live in-progress task', async () => {
+  const context = {
+    hasSummary: true,
+    tokens: 950,
+    upperBound: 950,
+    estimated: false,
+    contents: [
+      { role: 'user', parts: [{ text: 'Recall the summary of our earlier conversation.' }] },
+      { role: 'model', parts: [{ text: 'We initialized the repo and added unit tests.' }] },
+      { role: 'user', parts: [{ text: 'Inspect config.mjs' }, { inlineData: { mimeType: 'image/png', data: 'AAAA' } }] },
+      {
+        role: 'model',
+        parts: [
+          { thought: true, text: 'SECRET_THOUGHT_SHOULD_BE_OMITTED' },
+          { text: 'Checking config now.' },
+          { functionCall: { name: 'read_file', args: { path: 'config.mjs' } } },
+          { functionCall: { name: 'read_file', args: { path: 'package.json' } } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { name: 'read_file', response: { text: 'export default {}' } } },
+          { functionResponse: { name: 'read_file', response: { text: '{}' } } },
+          { text: '[Mid-turn user steering]: also check exports' },
+        ],
+      },
+      { role: 'model', parts: [{ text: 'Config looks clean and exports default.' }] },
+      { role: 'user', parts: [{ text: 'Add a helper function' }] },
+      { role: 'model', parts: [{ text: 'Added `formatName()`.' }] },
+    ],
+  };
+
+  const parsed = extractConversationHistory(context);
+  assert.equal(parsed.summary, 'We initialized the repo and added unit tests.');
+  assert.equal(parsed.turns.length, 2);
+  assert.equal(parsed.turns[0].user, 'Inspect config.mjs\n[image/png]');
+  assert.deepEqual(parsed.turns[0].steers, ['also check exports']);
+  assert.deepEqual(parsed.turns[0].tools, ['read_file', 'read_file']);
+  assert.equal(parsed.turns[0].assistant, 'Checking config now.\n\nConfig looks clean and exports default.');
+  assert.ok(!parsed.turns[0].assistant.includes('SECRET_THOUGHT'));
+  assert.equal(parsed.turns[1].user, 'Add a helper function');
+  assert.equal(parsed.turns[1].assistant, 'Added `formatName()`.');
+
+  assert.ok(telegramBotCommands.some(c => c.command === 'history'));
+
+  const api = createFakeTelegramApi();
+  const session = {
+    model: 'gemini-3-pro-preview',
+    workspace: '/tmp/ws',
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => context,
+  };
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // /history 1 slices to last turn and hints about /history all
+  await relay.handleUpdate({ update_id: 10, message: { chat: { id: 42 }, from: { id: 42 }, text: '/history 1' } });
+  const hist1 = api.sent.at(-1).text;
+  assert.match(hist1, /showing last 1 of 2 turns/);
+  assert.ok(!hist1.includes('Inspect config.mjs'));
+  assert.ok(hist1.includes('Add a helper function'));
+  assert.ok(hist1.includes('Added `formatName()`.'));
+
+  // /history all includes compacted summary + all turns + active CLI task if running
+  const liveMirror = relay.startLocalTurn({ id: 9, label: 'run full suite', parts: [{ text: 'run full suite' }] });
+  liveMirror.onRoundStart({ round: 2 });
+  await liveMirror.flush();
+  await relay.handleUpdate({ update_id: 11, message: { chat: { id: 42 }, from: { id: 42 }, text: '/history all' } });
+  const histAll = api.sent.at(-1).text;
+  assert.ok(histAll.includes('We initialized the repo and added unit tests.'));
+  assert.ok(histAll.includes('Inspect config.mjs'));
+  assert.ok(histAll.includes('read_file ×2'));
+  assert.ok(histAll.includes('Steered: also check exports'));
+  assert.ok(histAll.includes('Config looks clean and exports default.'));
+  assert.ok(histAll.includes('Added `formatName()`.'));
+  assert.match(histAll, /⏳ \*\*In progress:\*\* 💻 CLI · Task #9 · Thinking · round 2/);
+  liveMirror.cleanup();
+
+  // Invalid /history arg returns concise usage help
+  await relay.handleUpdate({ update_id: 12, message: { chat: { id: 42 }, from: { id: 42 }, text: '/history nope' } });
+  assert.match(api.sent.at(-1).text, /Use \/history \[n\|all\]/);
+});
+
+test('createTelegramApi.sendMessage preserves disable_notification across split chunks', async () => {
+  const payloads = [];
+  const api = createTelegramApi('FAKE_TOKEN', {
+    fetchImpl: async (_url, init) => {
+      payloads.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: payloads.length } }), { status: 200 });
+    },
+  });
+  const longText = ('Paragraph line with text.\n\n').repeat(300);
+  await api.sendMessage(42, longText, { format: 'markdown', disable_notification: true });
+  assert.ok(payloads.length >= 2);
+  for (const p of payloads) {
+    assert.equal(p.disable_notification, true);
+  }
+});
+
+test('markdownToTelegramHtml handles underscore italics, nested/overlapping markers, rich fences, unpiped tables, and valid HTML nesting', () => {
+  const md = [
+    '## **C# & TypeScript**',
+    '### *Subheading*',
+    '',
+    'Supports ***bold italic***, **bold with *italic* inside**, *italic with **bold** inside*, and _underscore italic_ plus _Tools: read_file ×2_.',
+    'Preserves snake_case_name, __init__, 2*3 + 4*5, and `` `backtick` ``.',
+    'Safe on unbalanced **foo *bar** baz* and stray **marker',
+    '> Quoted line with **bold**',
+    '> - Quoted bullet',
+    '> > Nested quote line',
+    'After quote with stray **end',
+    '',
+    'See [**Wiki** `doc`](https://en.wikipedia.org/wiki/Foo_(bar)).',
+    '',
+    '  ```ts title="app.ts"',
+    '  const ok = a < b;',
+    '  ```',
+    '',
+    '````md',
+    '```js',
+    'console.log(1);',
+    '```',
+    '````',
+    '',
+    '~~~bash',
+    'echo hi',
+    '~~~',
+    '',
+    'Key | Value',
+    '--- | ---',
+    '**k1** | `v1`',
+  ].join('\n');
+
+  const html = markdownToTelegramHtml(md);
+
+  // Headings avoid double-wrapping <b><b> or stripping C#
+  assert.ok(html.includes('<b>C# &amp; TypeScript</b>'));
+  assert.ok(!html.includes('<b><b>'));
+  assert.ok(html.includes('<b><i>Subheading</i></b>'));
+  assert.ok(!html.includes('<i><i>'));
+
+  // Inline styles + boundary protection
+  assert.ok(html.includes('<b><i>bold italic</i></b>'));
+  assert.ok(html.includes('<b>bold with <i>italic</i> inside</b>'));
+  assert.ok(html.includes('<i>italic with <b>bold</b> inside</i>'));
+  assert.ok(html.includes('<i>underscore italic</i>'));
+  assert.ok(html.includes('<i>Tools: read_file ×2</i>'));
+  assert.ok(html.includes('snake_case_name'));
+  assert.ok(html.includes('__init__'));
+  assert.ok(html.includes('2*3 + 4*5'));
+  assert.ok(html.includes('<code>`backtick`</code>'));
+
+  // No overlapping or cross-block HTML tags
+  assert.ok(html.includes('<b>foo *bar</b> baz*'));
+  assert.ok(!html.includes('<i>bar</b>'));
+  assert.ok(html.includes('<blockquote>Quoted line with <b>bold</b>\n• Quoted bullet\nNested quote line</blockquote>'));
+  assert.ok(!/<blockquote>[\s\S]*<blockquote>/.test(html));
+
+  // Formatted link label + URL with parentheses
+  assert.ok(html.includes('<a href="https://en.wikipedia.org/wiki/Foo_(bar)"><b>Wiki</b> <code>doc</code></a>'));
+
+  // Indented fence with rich info string, 4-backtick outer fence, and tilde fence
+  assert.ok(html.includes('<pre><code class="language-ts">const ok = a &lt; b;</code></pre>'));
+  assert.ok(html.includes('<pre><code class="language-md">```js\nconsole.log(1);\n```</code></pre>'));
+  assert.ok(html.includes('<pre><code class="language-bash">echo hi</code></pre>'));
+
+  // Unpiped GFM table
+  assert.ok(html.includes('<pre>Key │ Value\n────┼──────\nk1  │ v1</pre>'));
+});
+
+test('createTelegramApi.sendMessage sub-splits markdown chunks whose HTML exceeds 4096 chars instead of dropping formatting', async () => {
+  const payloads = [];
+  const api = createTelegramApi('FAKE_TOKEN', {
+    fetchImpl: async (_url, init) => {
+      payloads.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ ok: true, result: { message_id: payloads.length } }), { status: 200 });
+    },
+  });
+
+  // Raw markdown is ~2600 chars (< 3500), but HTML escaping `<>&` + `<code>` expands it well past 4096 chars.
+  const denseLine = 'Check `a<b&&c>d` & **x<y>**\n';
+  const denseMarkdown = denseLine.repeat(95);
+  assert.ok(denseMarkdown.length < 3500);
+  assert.ok(markdownToTelegramHtml(denseMarkdown).length > 4096);
+
+  await api.sendMessage(42, denseMarkdown, { format: 'markdown' });
+  assert.ok(payloads.length >= 2, 'expected dynamic sub-split into multiple HTML messages');
+  for (const p of payloads) {
+    assert.equal(p.parse_mode, 'HTML', 'expected every chunk to remain formatted as HTML');
+    assert.ok(p.text.length <= 4096, `expected chunk HTML <= 4096, got ${p.text.length}`);
+  }
 });
