@@ -2089,11 +2089,56 @@ function computeTrajectorySignals(segment, tracking) {
   };
 }
 
+export function parseSemver(version) {
+  const s = String(version || '').trim().replace(/^v/i, '');
+  const m = s.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split('.') : [],
+  };
+}
+
+export function compareSemver(a, b) {
+  const pa = typeof a === 'object' && a !== null ? a : parseSemver(a);
+  const pb = typeof b === 'object' && b !== null ? b : parseSemver(b);
+  if (!pa || !pb) return NaN;
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+  const aPre = pa.prerelease;
+  const bPre = pb.prerelease;
+  if (!aPre.length && !bPre.length) return 0;
+  if (!aPre.length) return 1;
+  if (!bPre.length) return -1;
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aPre.length) return -1;
+    if (i >= bPre.length) return 1;
+    const x = aPre[i];
+    const y = bPre[i];
+    const xNum = /^\d+$/.test(x);
+    const yNum = /^\d+$/.test(y);
+    if (xNum && yNum) {
+      const diff = Number(x) - Number(y);
+      if (diff !== 0) return diff;
+    } else if (xNum !== yNum) {
+      return xNum ? -1 : 1;
+    } else if (x !== y) {
+      return x < y ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
 function buildTrajectoriesForSession(events, { contextMode = 'full' } = {}) {
   const exactContext = String(contextMode || 'full').trim().toLowerCase() === 'exact';
   const trajectories = [];
   let sessionMeta = {
     sessionId: null,
+    appVersion: null,
     provider: null,
     model: null,
     effort: null,
@@ -2193,6 +2238,7 @@ function buildTrajectoriesForSession(events, { contextMode = 'full' } = {}) {
     segment = {
       schema: trajectorySchemaVersion,
       sessionId: sessionMeta.sessionId,
+      appVersion: sessionMeta.appVersion,
       segmentIndex: segmentIndex++,
       startedAt: null,
       endedAt: null,
@@ -2282,6 +2328,7 @@ function buildTrajectoriesForSession(events, { contextMode = 'full' } = {}) {
       finalizeSegment();
       sessionMeta = {
         sessionId: event.sessionId || null,
+        appVersion: data.appVersion || null,
         provider: data.provider || null,
         model: data.model || null,
         effort: data.effort || null,
@@ -2902,6 +2949,7 @@ export function buildTrajectories(events, options = {}) {
 function buildShellStepsForSession(events) {
   const steps = [];
   let sessionId = null;
+  let appVersion = null;
   let environment = null;
   let model = null;
   const turns = new Map();
@@ -2917,6 +2965,7 @@ function buildShellStepsForSession(events) {
 
     if (type === 'session.start') {
       sessionId = event.sessionId || sessionId;
+      appVersion = data.appVersion || appVersion;
       environment = data.environment || environment;
       model = data.model || model;
       continue;
@@ -3004,6 +3053,7 @@ function buildShellStepsForSession(events) {
       const step = {
         schema: shellStepSchemaVersion,
         sessionId: event.sessionId || sessionId,
+        appVersion,
         ts: ts || null,
         turnId,
         round,
@@ -3082,6 +3132,7 @@ export function buildShellSteps(events) {
 function buildEditStepsForSession(events) {
   const steps = [];
   let sessionId = null;
+  let appVersion = null;
   let environment = null;
   let model = null;
   const turns = new Map();
@@ -3098,6 +3149,7 @@ function buildEditStepsForSession(events) {
 
     if (type === 'session.start') {
       sessionId = event.sessionId || sessionId;
+      appVersion = data.appVersion || appVersion;
       environment = data.environment || environment;
       model = data.model || model;
       continue;
@@ -3185,6 +3237,7 @@ function buildEditStepsForSession(events) {
       const step = {
         schema: editStepSchemaVersion,
         sessionId: event.sessionId || sessionId,
+        appVersion,
         ts: ts || null,
         turnId,
         round,
@@ -3245,6 +3298,7 @@ export function buildEditSteps(events) {
 function buildPreferencePairsForSession(events) {
   const pairs = [];
   let sessionId = null;
+  let appVersion = null;
   let model = null;
   let environment = null;
   let systemInstruction = null;
@@ -3302,6 +3356,7 @@ function buildPreferencePairsForSession(events) {
         schema: preferencePairSchemaVersion,
         source: 'reviewer_loop',
         sessionId,
+        appVersion,
         model,
         environment,
         prompt: rejectedTurn.userPrompt,
@@ -3337,6 +3392,7 @@ function buildPreferencePairsForSession(events) {
             schema: preferencePairSchemaVersion,
             source: 'human_steer',
             sessionId,
+            appVersion,
             model,
             environment,
             turnId: turn.turnId,
@@ -3361,6 +3417,7 @@ function buildPreferencePairsForSession(events) {
               schema: preferencePairSchemaVersion,
               source: 'declined_approval',
               sessionId,
+              appVersion,
               model,
               environment,
               turnId: turn.turnId,
@@ -3401,6 +3458,7 @@ function buildPreferencePairsForSession(events) {
           schema: preferencePairSchemaVersion,
           source: 'user_undo',
           sessionId,
+          appVersion,
           model,
           environment,
           prompt: undoneTurn.userPrompt,
@@ -3438,6 +3496,7 @@ function buildPreferencePairsForSession(events) {
     if (type === 'session.start') {
       emitPairsForSegment();
       sessionId = event.sessionId || sessionId;
+      appVersion = data.appVersion || appVersion;
       model = data.model || model;
       environment = data.environment || environment;
       systemInstruction = data.systemInstruction || systemInstruction;
@@ -3673,7 +3732,13 @@ export async function exportAuditFile(inputPath, {
   verdict = '',
   verifiedOnly = false,
   contextMode = 'full',
+  minVersion = '',
 } = {}) {
+  const minVerRaw = String(minVersion || '').trim();
+  const minVerParsed = minVerRaw ? parseSemver(minVerRaw) : null;
+  if (minVerRaw && !minVerParsed) {
+    throw Error(`Invalid --min-version "${minVerRaw}". Expected semver like 0.1.21.`);
+  }
   const normalizedFormat = String(format || 'trajectories').trim().toLowerCase();
   const allowedFormats = new Set(['trajectories', 'shell', 'edit-steps', 'preference']);
   if (!allowedFormats.has(normalizedFormat)) {
@@ -3777,6 +3842,11 @@ export async function exportAuditFile(inputPath, {
   const minTurnsNum = Number.isFinite(Number(minTurns)) ? Math.max(0, Number(minTurns)) : 0;
 
   const records = rawRecords.filter(rec => {
+    if (minVerParsed) {
+      if (!rec.appVersion) return false;
+      const cmp = compareSemver(rec.appVersion, minVerParsed);
+      if (!Number.isFinite(cmp) || cmp < 0) return false;
+    }
     if (normalizedFormat === 'trajectories') {
       if (
         onlyCompleted &&
@@ -3955,6 +4025,7 @@ function summarizeAuditEvents(events, filePath, mtimeMs = 0) {
     filePath,
     sessionId,
     shortId: String(sessionId).slice(0, 8),
+    appVersion: sessionStart?.data?.appVersion || null,
     startedAt,
     updatedAt,
     workspace: sessionStart?.data?.environment?.workspace || null,

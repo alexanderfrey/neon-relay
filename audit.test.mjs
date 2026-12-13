@@ -15,6 +15,7 @@ import {
   captureEnvironment,
   captureWorkspaceBaseline,
   captureWorkspaceSnapshot,
+  compareSemver,
   createAuditLogger,
   createUnifiedDiff,
   diffWorkspaceSnapshots,
@@ -25,6 +26,7 @@ import {
   listAuditSessions,
   loadAuditSessionContext,
   parseAuditJsonl,
+  parseSemver,
   preferencePairSchemaVersion,
   resolveAuditTarget,
   sanitizeValue,
@@ -2472,4 +2474,77 @@ test('Milestone 5 round-3 audit fixes: quoted/commented/backgrounded verifiers, 
   const [hrTraj] = buildTrajectories(histRevEvents);
   assert.equal(hrTraj.signals.lgtmAfterLastEdit, true);
   assert.equal(hrTraj.signals.tier, 'gold');
+});
+
+test('appVersion propagation across all exporters, listAuditSessions, and --min-version filtering', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-audit-ver-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  assert.ok(parseSemver('0.1.21'));
+  assert.ok(parseSemver('v0.1.21-rc.1'));
+  assert.equal(parseSemver('not-a-version'), null);
+  assert.ok(compareSemver('0.1.21', '0.1.20') > 0);
+  assert.ok(compareSemver('0.1.21-rc.1', '0.1.21') < 0);
+  assert.equal(compareSemver('v0.1.21', '0.1.21'), 0);
+
+  const makeSessionEvents = (sessionId, appVersion) => [
+    {
+      schema: auditSchemaVersion,
+      sessionId,
+      ts: '2026-04-02T00:00:00Z',
+      type: 'session.start',
+      data: {
+        ...(appVersion ? { appVersion } : {}),
+        model: 'm',
+        environment: { workspace: dir },
+      },
+    },
+    { schema: auditSchemaVersion, sessionId, ts: '2026-04-02T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit & test' }] } },
+    { schema: auditSchemaVersion, sessionId, ts: '2026-04-02T00:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId, ts: '2026-04-02T00:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'c1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId, ts: '2026-04-02T00:00:04Z', type: 'turn.steer', turnId: 1, round: 1, data: { notes: ['Also run tests'] } },
+    { schema: auditSchemaVersion, sessionId, ts: '2026-04-02T00:00:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 'c2', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId, ts: '2026-04-02T00:00:06Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'c2', command: 'npm test', status: 'ok', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId, ts: '2026-04-02T00:00:07Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'Done', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId, ts: '2026-04-02T00:00:08Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
+  ];
+
+  const legacyEvents = makeSessionEvents('legacy-1', null);
+  const oldEvents = makeSessionEvents('old-020', '0.1.20');
+  const newEvents = makeSessionEvents('new-021', '0.1.21');
+
+  // Verify appVersion propagation across all 4 builders
+  assert.equal(buildTrajectories(legacyEvents)[0].appVersion, null);
+  assert.equal(buildTrajectories(newEvents)[0].appVersion, '0.1.21');
+  assert.equal(buildShellSteps(newEvents)[0].appVersion, '0.1.21');
+  assert.equal(buildEditSteps(newEvents)[0].appVersion, '0.1.21');
+  assert.equal(buildPreferencePairs(newEvents)[0].appVersion, '0.1.21');
+
+  const writeJsonl = (name, evs) => writeFile(join(dir, name), evs.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  await writeJsonl('1_legacy.jsonl', legacyEvents);
+  await writeJsonl('2_old.jsonl', oldEvents);
+  await writeJsonl('3_new.jsonl', newEvents);
+
+  const sessions = await listAuditSessions({ auditDirs: [dir], workspace: dir });
+  const byId = new Map(sessions.map(s => [s.sessionId, s.appVersion]));
+  assert.equal(byId.get('legacy-1'), null);
+  assert.equal(byId.get('old-020'), '0.1.20');
+  assert.equal(byId.get('new-021'), '0.1.21');
+
+  // --min-version filters out legacy (null) and older (< 0.1.21) records across all export formats
+  for (const fmt of ['trajectories', 'shell', 'edit-steps', 'preference']) {
+    const unfiltered = await exportAuditFile(dir, { format: fmt });
+    assert.equal(unfiltered.count, 3, `${fmt} unfiltered count`);
+    const filtered = await exportAuditFile(dir, { format: fmt, minVersion: '0.1.21' });
+    assert.equal(filtered.count, 1, `${fmt} minVersion=0.1.21 count`);
+    assert.equal(filtered.records[0].sessionId, 'new-021');
+    assert.equal(filtered.records[0].appVersion, '0.1.21');
+    assert.equal(filtered.summary.filteredOut, 2);
+  }
+
+  // Invalid minVersion fails fast
+  await assert.rejects(
+    exportAuditFile(dir, { format: 'trajectories', minVersion: 'invalid' }),
+    /invalid --min-version/i,
+  );
 });

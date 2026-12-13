@@ -76,6 +76,7 @@ const { values, positionals } = parseArgs({
     verdict: { type: 'string' },
     'verified-only': { type: 'boolean' },
     'context-mode': { type: 'string' },
+    'min-version': { type: 'string' },
     telegram: { type: 'boolean' },
     'telegram-token': { type: 'string' },
     'telegram-user': { type: 'string', multiple: true },
@@ -258,6 +259,7 @@ async function main() {
       verdict: values.verdict || '',
       verifiedOnly: Boolean(values['verified-only']),
       contextMode: values['context-mode'] || 'full',
+      minVersion: values['min-version'] || '',
     });
     if (result.outputPath) {
       const s = result.summary || {};
@@ -389,6 +391,7 @@ async function main() {
       ? await Promise.all([captureEnvironment(workspace), captureWorkspaceBaseline(workspace).catch(() => null)])
       : [null, null];
     audit.record('session.start', {
+      appVersion: readLocalVersion(),
       provider,
       baseUrl,
       model: activeModel,
@@ -1083,6 +1086,7 @@ async function main() {
     ? await Promise.all([captureEnvironment(workspace), captureWorkspaceBaseline(workspace).catch(() => null)])
     : [null, null];
   audit.record('session.start', {
+    appVersion: readLocalVersion(),
     provider,
     baseUrl,
     model: activeModel,

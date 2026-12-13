@@ -371,7 +371,7 @@ Slash commands execute immediately—even while a background task is running:
 | `--export-audit <file\|dir>` | — | — | Export raw audit JSONL file(s) to training JSONL and exit (offline) |
 | `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories`, `shell`, `edit-steps`, or `preference` (DPO/critic pairs) |
 | `--export-out <file>` | — | `stdout` | Output file for `--export-audit` |
-| `--only-completed`, `--verified-only`, `--verdict <v>`, `--label <tag>`, `--min-turns <n>`, `--context-mode <full\|exact>` | — | — | Optional quality filters & exact post-compaction context mode for `--export-audit` |
+| `--only-completed`, `--verified-only`, `--verdict <v>`, `--label <tag>`, `--min-turns <n>`, `--min-version <ver>`, `--context-mode <full\|exact>` | — | — | Optional quality/version filters & exact post-compaction context mode for `--export-audit` |
 | — | `NEON_POST_EDIT_CHECK` | `1` | Fast post-edit check (`node --check`, `JSON.parse`, `ruff` / `py_compile`), `0` to disable, or custom command |
 | — | `NEON_OFFLINE_WAIT_SECONDS` | `1800` | Seconds to wait & auto-resume on network disconnect (`0` to disable, `infinite` to wait forever) |
 | — | `NEON_BELL` | `1` | Terminal bell / OSC 9 notification on approvals, long turns (≥15s), and background job exits (`0` to disable) |
