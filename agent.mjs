@@ -1,12 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
-import { closeSync, openSync, readSync, statSync } from 'node:fs';
-import { mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { closeSync, createReadStream, openSync, readSync, statSync } from 'node:fs';
+import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { arch, homedir, platform } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseEnv, stripVTControlCharacters } from 'node:util';
-import { captureWorkspaceSnapshot, createUnifiedDiff, diffWorkspaceSnapshots, truncateAuditStream } from './audit.mjs';
+import { captureWorkspaceSnapshot, createUnifiedDiff, diffWorkspaceSnapshots, sanitizeValue, truncateAuditStream } from './audit.mjs';
 import {
   appendMessage,
   compactNow,
@@ -837,6 +838,9 @@ export async function loadWorkspaceContext(workspace, { maxInstructionBytes = 24
       const candidate = join(workspaceReal, name);
       try {
         const resolved = await realpath(candidate);
+        const relResolved = relative(workspaceReal, resolved);
+        if (!relResolved || relResolved.startsWith('..') || isAbsolute(relResolved)) return null;
+        if (protectedPath(relResolved.split(sep).join('/'))) return null;
         const info = await stat(resolved);
         if (!info.isFile()) return null;
         const buf = await readFile(resolved);
@@ -895,6 +899,212 @@ export async function loadWorkspaceContext(workspace, { maxInstructionBytes = 24
     instructionFiles,
     instructionsText: sections.join('\n\n'),
   };
+}
+
+const auditPausedSymbol = Symbol.for('neon.auditPaused');
+
+function isAuditPaused(audit) {
+  if (typeof audit === 'boolean') return audit;
+  if (!audit || typeof audit !== 'object') return false;
+  if (typeof audit.isPaused === 'function') return Boolean(audit.isPaused());
+  return Boolean(audit.stats?.()?.paused);
+}
+
+function markAuditPaused(msg, audit) {
+  if (msg && typeof msg === 'object' && isAuditPaused(audit)) {
+    // Enumerable Symbol: preserved across `{ ...msg }` spreads (e.g. context pruning) yet omitted by JSON.stringify / Object.keys.
+    Object.defineProperty(msg, auditPausedSymbol, { value: true, enumerable: true, configurable: true });
+  }
+  return msg;
+}
+
+function contextHasPausedMessages(contents) {
+  return Array.isArray(contents) && contents.some(msg => Boolean(msg && typeof msg === 'object' && msg[auditPausedSymbol]));
+}
+
+function redactSplitPartStream(parts, predicate, redactFn) {
+  const matching = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (predicate(parts[i])) matching.push(i);
+  }
+  if (!matching.length) return;
+  const redactText = text => sanitizeValue(redactFn ? redactFn(text) : text, redactFn);
+  if (matching.length === 1) {
+    parts[matching[0]].text = redactText(parts[matching[0]].text);
+    return;
+  }
+  const joined = matching.map(i => parts[i].text).join('');
+  const redactedJoined = redactText(joined);
+  const perPartRedacted = matching.map(i => redactText(parts[i].text));
+  if (perPartRedacted.join('') === redactedJoined) {
+    // No secret crossed a part boundary: keep exact fragment positions and redact individually.
+    for (let k = 0; k < matching.length; k++) {
+      parts[matching[k]].text = perPartRedacted[k];
+    }
+    return;
+  }
+  // A secret spanned across intervening metadata/thought/signature parts: consolidate onto the
+  // first participating fragment so the raw credential cannot be reconstructed across parts.
+  parts[matching[0]].text = redactedJoined;
+  for (let k = 1; k < matching.length; k++) {
+    parts[matching[k]].text = '';
+  }
+}
+
+function coalescePartsForAudit(parts, redactFn) {
+  if (!Array.isArray(parts)) return [];
+  const out = [];
+  for (const part of parts) {
+    if (!part || typeof part !== 'object') continue;
+    // Merge adjacent text/thought fragments even across thoughtSignature boundaries
+    // so credentials split across signed SSE chunks are coalesced before redaction.
+    const isTextOnly = typeof part.text === 'string' && !part.functionCall && !part.functionResponse && !part.inlineData;
+    const prev = out.at(-1);
+    const prevIsCompatible = Boolean(
+      prev &&
+      typeof prev.text === 'string' &&
+      !prev.functionCall &&
+      !prev.functionResponse &&
+      !prev.inlineData &&
+      Boolean(prev.thought) === Boolean(part.thought),
+    );
+    if (isTextOnly && prevIsCompatible) {
+      prev.text += part.text;
+      if (part.thoughtSignature !== undefined) {
+        if (prev.thoughtSignature === undefined) {
+          prev.thoughtSignature = part.thoughtSignature;
+        } else if (Array.isArray(prev.thoughtSignatures)) {
+          prev.thoughtSignatures.push(part.thoughtSignature);
+        } else {
+          prev.thoughtSignatures = [prev.thoughtSignature, part.thoughtSignature];
+        }
+      }
+    } else {
+      out.push({ ...part });
+    }
+  }
+  // Cross-fragment stream redaction across all visible-text parts and all thought parts
+  // independently of intervening signature-only, thought, or metadata parts.
+  redactSplitPartStream(
+    out,
+    p => typeof p.text === 'string' && !p.thought && !p.functionCall && !p.functionResponse && !p.inlineData,
+    redactFn,
+  );
+  redactSplitPartStream(
+    out,
+    p => typeof p.text === 'string' && Boolean(p.thought) && !p.functionCall && !p.functionResponse && !p.inlineData,
+    redactFn,
+  );
+  return out.filter(p => !(p.text === '' && Object.keys(p).every(k => k === 'text' || k === 'thought')));
+}
+
+function sanitizeContentsForAudit(contents, redactFn) {
+  if (!Array.isArray(contents)) return { messages: [], hadPausedMessages: false };
+  let hadPausedMessages = false;
+  const messages = [];
+  for (const msg of contents) {
+    if (!msg || typeof msg !== 'object') continue;
+    if (msg[auditPausedSymbol]) {
+      hadPausedMessages = true;
+      continue;
+    }
+    messages.push({
+      ...msg,
+      ...(Array.isArray(msg.parts) ? { parts: coalescePartsForAudit(msg.parts, redactFn) } : {}),
+    });
+  }
+  return { messages, hadPausedMessages };
+}
+
+async function hashFileSha256(absPath) {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash('sha256');
+    const stream = createReadStream(absPath);
+    stream.on('data', chunk => hash.update(chunk));
+    stream.on('error', rejectHash);
+    stream.on('end', () => resolveHash(hash.digest('hex')));
+  });
+}
+
+async function assertSafeUndoPath(absPath, workspaceReal) {
+  const rel = relative(workspaceReal, resolve(absPath));
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+    throw Error(`Refusing to undo path outside workspace: ${absPath}`);
+  }
+  if (protectedPath(rel.split(sep).join('/'))) {
+    throw Error(`Refusing to undo protected path: ${rel}`);
+  }
+  // Walk every ancestor from workspaceReal down to absPath's parent and verify no symlink escapes workspaceReal.
+  const parts = rel.split(sep);
+  let cur = workspaceReal;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = join(cur, parts[i]);
+    let info = null;
+    try {
+      info = await lstat(cur);
+    } catch (err) {
+      if (err?.code === 'ENOENT') break;
+      throw err;
+    }
+    if (info.isSymbolicLink()) {
+      throw Error(`Refusing to undo through symlinked directory: ${relative(workspaceReal, cur)}`);
+    }
+    const curReal = await realpath(cur);
+    const curRel = relative(workspaceReal, curReal);
+    if (curRel === '..' || curRel.startsWith('..' + sep) || isAbsolute(curRel)) {
+      throw Error(`Refusing to undo into directory outside workspace: ${relative(workspaceReal, cur)}`);
+    }
+  }
+  // Also reject if the target file itself is currently a symlink (could redirect writeFile outside workspace).
+  const targetInfo = await lstat(absPath).catch(() => null);
+  if (targetInfo && targetInfo.isSymbolicLink()) {
+    throw Error(`Refusing to undo symlink target: ${rel}`);
+  }
+}
+
+async function captureUndoFingerprint(absPath) {
+  let linfo;
+  try {
+    linfo = await lstat(absPath);
+  } catch {
+    return { exists: false };
+  }
+  if (linfo.isSymbolicLink() || !linfo.isFile()) {
+    return { exists: true, nonRegular: true };
+  }
+  const fp = {
+    exists: true,
+    size: linfo.size,
+    mtimeMs: linfo.mtimeMs,
+    ino: linfo.ino,
+    dev: linfo.dev,
+    sha256: null,
+  };
+  try {
+    fp.sha256 = await hashFileSha256(absPath);
+  } catch {}
+  return fp;
+}
+
+async function matchesUndoFingerprint(absPath, expected) {
+  if (!expected) return true;
+  let linfo;
+  try {
+    linfo = await lstat(absPath);
+  } catch {
+    return !expected.exists;
+  }
+  if (!expected.exists) return false;
+  if (expected.nonRegular) return true;
+  if (linfo.isSymbolicLink() || !linfo.isFile() || linfo.size !== expected.size) return false;
+  if (expected.sha256) {
+    try {
+      return (await hashFileSha256(absPath)) === expected.sha256;
+    } catch {
+      return false;
+    }
+  }
+  return linfo.mtimeMs === expected.mtimeMs && linfo.ino === expected.ino && linfo.dev === expected.dev;
 }
 
 export function buildWorkspaceSystemInstruction(baseInstruction = defaultSystemInstruction, workspaceContext = null) {
@@ -2746,6 +2956,7 @@ export function createAgentSession({
     let summary = '';
     const sumUsage = {};
 
+    const sumStart = performance.now();
     if (isGemini) {
       const response = await postWithRetry(
         () => fetchWithTimeout(
@@ -2779,6 +2990,12 @@ export function createAgentSession({
     }
 
     usageTracker.record(sumUsage);
+    audit?.record('model.auxiliary', {
+      kind: 'compact',
+      model: resolvedCompactModel,
+      durationMs: Math.round(performance.now() - sumStart),
+      usage: sumUsage,
+    });
     onStateChange?.();
     return redact(summary);
   }
@@ -2787,6 +3004,7 @@ export function createAgentSession({
     const targetModel = String(modelOverride || '').trim() || modelName;
     let out = '';
     const auxUsage = {};
+    const auxStart = performance.now();
     if (isGemini) {
       const auxEndpoint = `${geminiBase}/models/${targetModel}:streamGenerateContent?alt=sse`;
       const response = await postWithRetry(
@@ -2816,27 +3034,57 @@ export function createAgentSession({
       await readOpenAiStream(response, text => { out += text; }, update => Object.assign(auxUsage, update));
     }
     usageTracker.record(auxUsage);
+    audit?.record('model.auxiliary', {
+      kind: 'auxiliary',
+      model: targetModel,
+      durationMs: Math.round(performance.now() - auxStart),
+      usage: auxUsage,
+    });
     onStateChange?.();
     return { text: redact(out), usage: auxUsage };
   }
 
   const bgCompactor = createBackgroundCompactor(async (snapshot, signal) => {
     let notice = null;
+    const snapshotHadPaused = contextHasPausedMessages(snapshot.contents);
     const pruned = pruneStaleToolOutputs(snapshot);
+    if (pruned.prunedCount > 0 && pruned.prunedItems.length > 0) {
+      audit?.record('context.pruned', {
+        mode: 'background',
+        prunedCount: pruned.prunedItems.length,
+        bytesSaved: pruned.bytesSaved,
+        tokensAfter: pruned.context.tokens,
+        prunedItems: pruned.prunedItems,
+      });
+    }
     const working = pruned.prunedCount > 0 ? pruned.context : snapshot;
     const next = await compressIfNeeded(working, {
       threshold: effectiveThreshold,
       count: contents => count(contents, signal, { allowOfflineWait: false }),
       summarize: contents => summarize(contents, signal, '', { allowOfflineWait: false }),
-      onCompressed(before, after, summary) {
+      onCompressed(before, after, summary, detail = {}) {
         notice = 'Context compressed · ' + before.toLocaleString('en-US') + ' → ' + after.toLocaleString('en-US') + ' tokens';
-        audit?.record('context.compressed', { mode: 'background', tokensBefore: before, tokensAfter: after, summary });
+        const safeKept = sanitizeContentsForAudit(detail.keptMessages ?? [], redact);
+        const includesPaused = snapshotHadPaused || safeKept.hadPausedMessages;
+        audit?.record('context.compressed', {
+          mode: 'background',
+          tokensBefore: before,
+          tokensAfter: after,
+          summary: includesPaused ? '[omitted: includes audit-paused conversation]' : summary,
+          keptCount: safeKept.messages.length,
+          keptMessages: safeKept.messages,
+          ...(includesPaused ? { hadPausedMessages: true, pausedContentOmitted: true } : {}),
+        });
       },
     });
+    if (snapshotHadPaused && next.hasSummary && Array.isArray(next.contents) && next.contents.length >= 2) {
+      markAuditPaused(next.contents[0], true);
+      markAuditPaused(next.contents[1], true);
+    }
     return { context: next, notice };
   }, { threshold: effectiveThreshold });
 
-  async function defaultRunTool(call, { auditMeta, step, emit, signal, hooks, reportFileChanges, recordCheckpoint, planAutonomous = false, onAutoPlanStarted = null }) {
+  async function defaultRunTool(call, { auditMeta, step, emit, signal, hooks, reportFileChanges, recordCheckpoint, recordUndoOp, planAutonomous = false, onAutoPlanStarted = null }) {
     const { name, args, id } = call;
     const callId = id || null;
     const callMeta = auditMeta ? { turnId: auditMeta.turnId, round: auditMeta.round, callIndex: auditMeta.callIndex } : {};
@@ -2895,7 +3143,7 @@ export function createAgentSession({
         hooks?.onToolEvent?.({ phase: 'approval_requested', tool: 'shell', command, cwd: relCwd, timeoutSeconds, ...eventMeta });
         const requestApproval = hooks?.requestShellApproval;
         if (!requestApproval) {
-          const declinedError = 'User declined the command. Do not retry it without new instructions.';
+          const declinedError = 'Shell approval is unavailable in non-interactive mode. Do not retry it without new instructions.';
           audit?.record('tool.approval', {
             tool: 'shell',
             callId,
@@ -2909,7 +3157,7 @@ export function createAgentSession({
             callId,
             command,
             cwd: execCwd,
-            status: 'declined',
+            status: 'approval_unavailable',
             durationMs: 0,
             error: declinedError,
           }, callMeta);
@@ -3205,6 +3453,7 @@ export function createAgentSession({
           bytes: result.bytes,
           fileBytes: result.fileBytes,
           media: true,
+          hasMultimodalObservation: true,
           mimeType: result.mimeType,
           ...(result.width && result.height ? { width: result.width, height: result.height } : {}),
           result: payload,
@@ -3344,7 +3593,7 @@ export function createAgentSession({
         hooks?.onToolEvent?.({ phase: 'approval_requested', ...metaPreview, ...eventMeta });
         const requestApproval = hooks?.requestFileApproval;
         if (!requestApproval) {
-          const declinedError = `User declined the ${actionNoun}. Do not retry it without new instructions.`;
+          const declinedError = `Approval for the ${actionNoun} is unavailable in non-interactive mode. Do not retry it without new instructions.`;
           audit?.record('tool.approval', {
             tool: name,
             callId,
@@ -3359,7 +3608,7 @@ export function createAgentSession({
             callId,
             path: plan.path,
             cwd: workspace,
-            status: 'declined',
+            status: 'approval_unavailable',
             durationMs: 0,
             error: declinedError,
           }, callMeta);
@@ -3434,17 +3683,23 @@ export function createAgentSession({
         }
       }
 
-      // Capture pre-mutation state for /undo checkpoints before applying.
+      // Capture pre-mutation state for net patches before applying.
       if (recordCheckpoint) {
         if (name === 'move_file') {
           if (!plan.beforeBinary && plan.beforeText !== null) {
             recordCheckpoint(plan.fromPath, { absPath: plan.fromTarget, existed: true, text: plan.beforeText });
+          } else {
+            recordCheckpoint(plan.fromPath, { absPath: plan.fromTarget, existed: true, binary: true, text: null });
           }
           if (!plan.dstBeforeBinary) {
             recordCheckpoint(plan.toPath, { absPath: plan.toTarget, existed: Boolean(plan.existed), text: plan.existed ? plan.dstBeforeText : null });
+          } else {
+            recordCheckpoint(plan.toPath, { absPath: plan.toTarget, existed: Boolean(plan.existed), binary: true, text: null });
           }
         } else if (!plan.beforeBinary) {
           recordCheckpoint(plan.path, { absPath: plan.target, existed: Boolean(plan.existed), text: plan.existed ? plan.beforeText : null });
+        } else {
+          recordCheckpoint(plan.path, { absPath: plan.target, existed: Boolean(plan.existed), binary: true, text: null });
         }
       }
 
@@ -3460,6 +3715,65 @@ export function createAgentSession({
         applied = await applyDeleteWorkspaceFile(plan);
       } else {
         applied = await applyMoveWorkspaceFile(plan);
+      }
+
+      // Commit undo operation ONLY after the filesystem mutation succeeded, capturing post-mutation fingerprints.
+      if (recordUndoOp && applied?.change !== 'unchanged') {
+        if (name === 'move_file') {
+          const toFp = await captureUndoFingerprint(plan.toTarget);
+          const fromFp = await captureUndoFingerprint(plan.fromTarget);
+          if (!plan.existed) {
+            recordUndoOp({
+              type: 'rename_back',
+              fromRelPath: plan.fromPath,
+              fromAbsPath: plan.fromTarget,
+              toRelPath: plan.toPath,
+              toAbsPath: plan.toTarget,
+              expectedToFp: toFp,
+              expectedFromFp: fromFp,
+            });
+          } else if (!plan.dstBeforeBinary && typeof plan.dstBeforeText === 'string') {
+            recordUndoOp({
+              type: 'rename_back_and_restore_dst',
+              fromRelPath: plan.fromPath,
+              fromAbsPath: plan.fromTarget,
+              toRelPath: plan.toPath,
+              toAbsPath: plan.toTarget,
+              dstBeforeText: plan.dstBeforeText,
+              expectedToFp: toFp,
+              expectedFromFp: fromFp,
+            });
+          } else {
+            recordUndoOp({
+              type: 'irreversible',
+              relPath: plan.toPath,
+              reason: `Cannot undo move into ${plan.toPath}: overwritten destination was binary or exceeded undo buffer limit.`,
+            });
+          }
+        } else if (name === 'delete_file') {
+          const afterFp = await captureUndoFingerprint(plan.target);
+          if (!plan.beforeBinary && typeof plan.beforeText === 'string') {
+            recordUndoOp({ type: 'write_text', relPath: plan.path, absPath: plan.target, text: plan.beforeText, expectedAfterFp: afterFp });
+          } else {
+            recordUndoOp({
+              type: 'irreversible',
+              relPath: plan.path,
+              reason: `Cannot undo deletion of ${plan.path}: file was binary or exceeded undo buffer limit.`,
+            });
+          }
+        } else if (!plan.existed) {
+          const afterFp = await captureUndoFingerprint(plan.target);
+          recordUndoOp({ type: 'unlink', relPath: plan.path, absPath: plan.target, expectedAfterFp: afterFp });
+        } else if (!plan.beforeBinary && typeof plan.beforeText === 'string') {
+          const afterFp = await captureUndoFingerprint(plan.target);
+          recordUndoOp({ type: 'write_text', relPath: plan.path, absPath: plan.target, text: plan.beforeText, expectedAfterFp: afterFp });
+        } else {
+          recordUndoOp({
+            type: 'irreversible',
+            relPath: plan.path,
+            reason: `Cannot undo overwrite of ${plan.path}: original file was binary or exceeded undo buffer limit.`,
+          });
+        }
       }
       // Invalidate cached shell baseline snapshot since workspace files changed directly.
       snapshotCache.snapshot = null;
@@ -3601,6 +3915,7 @@ export function createAgentSession({
         totalChars: result.totalChars,
         truncated: result.truncated,
       };
+      const auditContent = truncateAuditStream(result.content, 65536);
       audit?.record('tool.result', {
         tool: name,
         callId,
@@ -3611,7 +3926,12 @@ export function createAgentSession({
         contentType: result.contentType,
         chars: result.chars,
         truncated: result.truncated,
-        result: { ...payload, content: truncateAuditStream(result.content, 4000).text },
+        ...(auditContent.truncated ? { auditContentTruncated: true } : {}),
+        result: {
+          ...payload,
+          content: auditContent.text,
+          ...(auditContent.truncated ? { auditContentTruncated: true } : {}),
+        },
       }, callMeta);
       hooks?.onToolEvent?.({
         phase: 'done',
@@ -3896,17 +4216,105 @@ export function createAgentSession({
       const promptText = focusPath && focusPath !== '.'
         ? `Focus directory: ${focusPath}\n\nQuestion: ${question}`
         : question;
-      const subRes = await subSession.turn([{ text: promptText }], signal, { inputSource: 'delegate_explore' });
-      const subUsage = subSession.getUsage();
-      if ((subUsage?.requests || 0) > 0) {
-        usageTracker.record({
-          promptTokenCount: subUsage.inputTokens,
-          candidatesTokenCount: subUsage.outputTokens,
-          thoughtsTokenCount: subUsage.thoughtTokens,
-          cachedContentTokenCount: subUsage.cachedTokens,
-          costUsd: subUsage.costUsd,
-        });
-        onStateChange?.();
+      let subRes = null;
+      let subError = null;
+      let subStatus = 'completed';
+      try {
+        subRes = await subSession.turn([{ text: promptText }], signal, { inputSource: 'delegate_explore' });
+        if (subRes?.reachedRoundCap) subStatus = 'max_rounds';
+      } catch (err) {
+        subError = err;
+        subStatus = isCancelled(err, signal) ? 'cancelled' : 'error';
+        throw err;
+      } finally {
+        const subUsage = subSession.getUsage();
+        if ((subUsage?.requests || 0) > 0) {
+          usageTracker.record({
+            promptTokenCount: subUsage.inputTokens,
+            candidatesTokenCount: subUsage.outputTokens,
+            thoughtsTokenCount: subUsage.thoughtTokens,
+            cachedContentTokenCount: subUsage.cachedTokens,
+            costUsd: subUsage.costUsd,
+          });
+          onStateChange?.();
+        }
+        const traceDurationMs = Math.round(performance.now() - toolStart);
+        if (subAudit && subEvents.length) {
+          const subMessages = [{ role: 'system', content: subInstruction }, { role: 'user', content: promptText }];
+          const callIdMapByRound = new Map();
+          const pendingToolResults = new Map();
+          const flushPendingSubResults = roundKey => {
+            const list = pendingToolResults.get(roundKey);
+            if (!list || !list.length) return;
+            list.sort((a, b) => (a.callIndex ?? 0) - (b.callIndex ?? 0));
+            for (const item of list) {
+              subMessages.push({
+                role: 'tool',
+                tool_call_id: item.callId,
+                name: item.tool,
+                content: JSON.stringify(item.result),
+              });
+            }
+            pendingToolResults.delete(roundKey);
+          };
+          let lastRoundKey = null;
+          let syntheticSubCallCounter = 0;
+          for (const ev of subEvents) {
+            const rKey = ev.round ?? 0;
+            if (ev.type === 'model.response') {
+              if (lastRoundKey !== null) flushPendingSubResults(lastRoundKey);
+              lastRoundKey = rKey;
+              const rawCalls = Array.isArray(ev.data?.toolCalls) ? ev.data.toolCalls : [];
+              const mappedCalls = rawCalls.map((tc, idx) => {
+                const resolvedId = tc.id || `subcall_${rKey}_${idx}_${++syntheticSubCallCounter}`;
+                return {
+                  id: resolvedId,
+                  type: 'function',
+                  function: {
+                    name: tc.name || 'unknown',
+                    arguments: JSON.stringify(tc.args ?? {}),
+                  },
+                };
+              });
+              callIdMapByRound.set(rKey, mappedCalls.map(c => c.id));
+              subMessages.push({
+                role: 'assistant',
+                content: typeof ev.data?.text === 'string' ? ev.data.text : '',
+                ...(ev.data?.thoughts ? { reasoning: ev.data.thoughts } : {}),
+                ...(mappedCalls.length ? { tool_calls: mappedCalls } : {}),
+              });
+            } else if (ev.type === 'tool.result') {
+              const idsForRound = callIdMapByRound.get(rKey) || [];
+              const cIdx = Number.isInteger(ev.callIndex) ? ev.callIndex : (pendingToolResults.get(rKey)?.length || 0);
+              const resolvedId = ev.data?.callId || idsForRound[cIdx] || `subcall_${rKey}_${cIdx}`;
+              const bucket = pendingToolResults.get(rKey) || [];
+              bucket.push({
+                callIndex: cIdx,
+                callId: resolvedId,
+                tool: ev.data?.tool || 'unknown',
+                result: ev.data?.result ?? { error: ev.data?.error || 'Tool failed.' },
+              });
+              pendingToolResults.set(rKey, bucket);
+            }
+          }
+          if (lastRoundKey !== null) flushPendingSubResults(lastRoundKey);
+          audit?.record('subagent.trace', {
+            parentCallId: callId,
+            tool: name,
+            model: resolvedCompactModel,
+            question,
+            path: focusPath,
+            status: subStatus,
+            ...(subError ? { error: subError.message } : {}),
+            ...(subRes?.pendingCallsCount ? { pendingCallsCount: subRes.pendingCallsCount } : {}),
+            rounds: subRes?.rounds ?? subEvents.filter(e => e.type === 'model.response').length,
+            toolCalls: subRes?.toolCalls ?? subEvents.filter(e => e.type === 'tool.call').length,
+            durationMs: traceDurationMs,
+            usage: subUsage,
+            tools: readOnlyDeclarations,
+            messages: subMessages,
+          }, callMeta);
+        }
       }
       const durationMs = Math.round(performance.now() - toolStart);
       const answer = truncateHeadTail(subRes.replyText || '(no summary produced)', 8000);
@@ -3915,39 +4323,8 @@ export function createAgentSession({
         rounds: subRes.rounds,
         toolCalls: subRes.toolCalls,
         model: resolvedCompactModel,
+        ...(subRes.reachedRoundCap ? { reachedRoundCap: true, status: 'max_rounds' } : {}),
       };
-      if (subAudit && subEvents.length) {
-        const subMessages = [{ role: 'system', content: subInstruction }, { role: 'user', content: promptText }];
-        for (const ev of subEvents) {
-          if (ev.type === 'model.response') {
-            subMessages.push({
-              role: 'assistant',
-              content: typeof ev.data?.text === 'string' ? ev.data.text : '',
-              ...(ev.data?.thoughts ? { reasoning: ev.data.thoughts } : {}),
-              ...(Array.isArray(ev.data?.toolCalls) && ev.data.toolCalls.length ? { tool_calls: ev.data.toolCalls } : {}),
-            });
-          } else if (ev.type === 'tool.result') {
-            subMessages.push({
-              role: 'tool',
-              tool_call_id: ev.data?.callId || null,
-              name: ev.data?.tool || 'unknown',
-              content: JSON.stringify(ev.data?.result ?? { error: ev.data?.error || 'Tool failed.' }),
-            });
-          }
-        }
-        audit?.record('subagent.trace', {
-          parentCallId: callId,
-          tool: name,
-          model: resolvedCompactModel,
-          question,
-          path: focusPath,
-          rounds: subRes.rounds,
-          toolCalls: subRes.toolCalls,
-          durationMs,
-          usage: subUsage,
-          messages: subMessages,
-        }, callMeta);
-      }
       audit?.record('tool.result', { tool: name, callId, status: 'ok', durationMs, question, path: focusPath, result: payload }, callMeta);
       hooks?.onToolEvent?.({ phase: 'done', tool: name, question, rounds: subRes.rounds, toolCalls: subRes.toolCalls, durationMs, ...eventMeta });
       return payload;
@@ -3955,36 +4332,56 @@ export function createAgentSession({
     throw Error('Unknown tool.');
   }
 
-  async function compactInline(current, signal, hooks) {
+  async function compactInline(current, signal, hooks, meta = {}) {
     // Proactive lightweight micro-compaction: prune stale/superseded tool outputs once context grows past 65%.
     if (current.tokens >= Math.floor(effectiveThreshold * 0.65) || current.upperBound >= effectiveThreshold) {
       const pruned = pruneStaleToolOutputs(current);
       if (pruned.prunedCount > 0) {
         current = pruned.context;
-        audit?.record('context.pruned', {
-          prunedCount: pruned.prunedCount,
-          bytesSaved: pruned.bytesSaved,
-          tokensAfter: current.tokens,
-        });
+        if (pruned.prunedItems.length > 0) {
+          audit?.record('context.pruned', {
+            mode: 'inline',
+            prunedCount: pruned.prunedItems.length,
+            bytesSaved: pruned.bytesSaved,
+            tokensAfter: current.tokens,
+            prunedItems: pruned.prunedItems,
+          }, meta);
+        }
       }
     }
     if (current.upperBound < effectiveThreshold) return current;
+    const currentHadPaused = contextHasPausedMessages(current.contents);
     hooks?.onCompactStart?.(current);
     try {
-      const compactRetry = (msg, meta = {}) => hooks?.onRetry?.(msg, { ...meta, stage: 'compact' });
+      const compactRetry = (msg, retryMeta = {}) => hooks?.onRetry?.(msg, { ...retryMeta, stage: 'compact' });
       const compactReconnect = info => hooks?.onReconnect?.({ ...info, stage: 'compact' });
-      return await compressIfNeeded(current, {
+      const compacted = await compressIfNeeded(current, {
         threshold: effectiveThreshold,
         count: contents => count(contents, signal, { onRetry: compactRetry, onReconnect: compactReconnect }),
         summarize(contents) {
           hooks?.onCompactSummarizing?.(current);
           return summarize(contents, signal, '', { onRetry: compactRetry, onReconnect: compactReconnect });
         },
-        onCompressed(before, after, summary) {
-          audit?.record('context.compressed', { mode: 'inline', tokensBefore: before, tokensAfter: after, summary });
+        onCompressed(before, after, summary, detail = {}) {
+          const safeKept = sanitizeContentsForAudit(detail.keptMessages ?? [], redact);
+          const includesPaused = currentHadPaused || safeKept.hadPausedMessages;
+          audit?.record('context.compressed', {
+            mode: 'inline',
+            tokensBefore: before,
+            tokensAfter: after,
+            summary: includesPaused ? '[omitted: includes audit-paused conversation]' : summary,
+            keptCount: safeKept.messages.length,
+            keptMessages: safeKept.messages,
+            ...(includesPaused ? { hadPausedMessages: true, pausedContentOmitted: true } : {}),
+          }, meta);
           hooks?.onCompressed?.(before, after, 'inline');
         },
       });
+      if (currentHadPaused && compacted.hasSummary && Array.isArray(compacted.contents) && compacted.contents.length >= 2) {
+        markAuditPaused(compacted.contents[0], true);
+        markAuditPaused(compacted.contents[1], true);
+      }
+      return compacted;
     } catch (error) {
       if (isCancelled(error, signal)) throw new CancelledError();
       hooks?.onCompactDeferred?.(error);
@@ -4013,20 +4410,49 @@ export function createAgentSession({
     const usageBeforeTurn = usageTracker.snapshot();
     const computeTurnUsageDelta = () => {
       const after = usageTracker.snapshot();
+      const hasKnownCost = typeof after.costUsd === 'number' && Number.isFinite(after.costUsd);
+      const beforeCost = typeof usageBeforeTurn.costUsd === 'number' && Number.isFinite(usageBeforeTurn.costUsd)
+        ? usageBeforeTurn.costUsd
+        : 0;
       return {
         calls: Math.max(0, (after.requests || 0) - (usageBeforeTurn.requests || 0)),
         inputTokens: Math.max(0, (after.inputTokens || 0) - (usageBeforeTurn.inputTokens || 0)),
         outputTokens: Math.max(0, (after.outputTokens || 0) - (usageBeforeTurn.outputTokens || 0)),
         thoughtTokens: Math.max(0, (after.thoughtTokens || 0) - (usageBeforeTurn.thoughtTokens || 0)),
         cachedTokens: Math.max(0, (after.cachedTokens || 0) - (usageBeforeTurn.cachedTokens || 0)),
-        costUsd: Number(Math.max(0, (after.costUsd || 0) - (usageBeforeTurn.costUsd || 0)).toFixed(6)),
+        costUsd: hasKnownCost ? Number(Math.max(0, after.costUsd - beforeCost).toFixed(6)) : null,
       };
+    };
+    const inputMedia = (Array.isArray(parts) ? parts : [])
+      .filter(p => p?.inlineData)
+      .map(p => ({
+        mimeType: p.inlineData.mimeType || 'application/octet-stream',
+        bytes: typeof p.inlineData.data === 'string' ? Buffer.byteLength(p.inlineData.data, 'base64') : 0,
+      }));
+    const hasMultimodalInput = inputMedia.length > 0;
+    let hasMultimodalObservation = false;
+    const userText = (Array.isArray(parts) ? parts : [])
+      .map(p => (typeof p?.text === 'string' ? p.text : p?.inlineData ? `[inline ${p.inlineData.mimeType || 'media'}]` : ''))
+      .filter(Boolean)
+      .join('\n');
+    const redactedUserText = redact(userText);
+    const computeSafeLabel = rawLabel => {
+      if (rawLabel === null || rawLabel === undefined) return null;
+      const str = String(rawLabel);
+      const compactPrompt = userText.replace(/\s+/g, ' ').trim();
+      const rawStripped = str.replace(/…$/, '');
+      if (compactPrompt && rawStripped.length >= 8 && compactPrompt.startsWith(rawStripped)) {
+        return truncateLabel(redactedUserText, Math.max(80, str.length));
+      }
+      return redact(str);
     };
     const baseTurnMeta = { turnId, ...(turnMeta.taskId !== undefined && { taskId: turnMeta.taskId }) };
     audit?.record('turn.start', {
       inputSource: turnMeta.inputSource || 'agent',
-      label: turnMeta.label ?? null,
+      label: computeSafeLabel(turnMeta.label),
       parts,
+      hasMultimodalInput,
+      ...(inputMedia.length ? { inputMedia } : {}),
       effort,
       autoApprove,
       contextTokens: context.tokens,
@@ -4034,7 +4460,7 @@ export function createAgentSession({
       hasSummary: context.hasSummary,
     }, baseTurnMeta);
 
-    let pending = appendMessage(context, { role: 'user', parts });
+    let pending = appendMessage(context, markAuditPaused({ role: 'user', parts }, audit));
     let lastCompletedToolRoundContext = null;
     let repliedAny = false;
     let rounds = 0;
@@ -4046,11 +4472,8 @@ export function createAgentSession({
     const turnShellOutputs = [];
     const turnFileChanges = [];
     const turnCheckpointFiles = new Map();
+    const turnUndoOps = [];
     const failureCounts = new Map();
-    const userText = (Array.isArray(parts) ? parts : [])
-      .map(p => (typeof p?.text === 'string' ? p.text : p?.inlineData ? `[inline ${p.inlineData.mimeType || 'media'}]` : ''))
-      .filter(Boolean)
-      .join('\n');
     const reportFileChanges = entry => {
       if (entry?.hasChanges) turnFileChanges.push(entry);
     };
@@ -4059,13 +4482,23 @@ export function createAgentSession({
       if (turnCheckpointFiles.size >= 100) return;
       turnCheckpointFiles.set(relPath, state);
     };
+    const recordUndoOp = op => {
+      if (!op) return;
+      if (turnUndoOps.length >= 200) {
+        turnUndoOps.push({ type: 'irreversible', relPath: op.relPath || op.toRelPath || '', reason: 'Turn exceeded undo operation cap.' });
+        return;
+      }
+      turnUndoOps.push(op);
+    };
 
     async function finalizeTurnCheckpointAndPatch() {
-      if (turnCheckpointFiles.size) {
+      // Only create an undo checkpoint when at least one filesystem mutation actually committed.
+      if (turnUndoOps.length > 0) {
         turnCheckpoints.push({
           turnId,
-          userText: truncateLabel(userText, 80),
+          userText: truncateLabel(redactedUserText, 80),
           files: turnCheckpointFiles,
+          ops: turnUndoOps,
         });
         if (turnCheckpoints.length > 10) turnCheckpoints.shift();
       }
@@ -4076,18 +4509,124 @@ export function createAgentSession({
       const coveredPaths = new Set();
       let totalDiffBytes = 0;
       let diffTruncated = false;
+      const workspaceReal = await realpath(workspace).catch(() => resolve(workspace));
       for (const [relPath, before] of turnCheckpointFiles.entries()) {
         if (protectedPath(relPath)) continue;
-        let afterText = null;
-        try {
-          const buf = await readFile(before.absPath);
-          if (!buf.includes(0) && buf.length <= 256 * 1024) {
-            afterText = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+        const afterLstat = await lstat(before.absPath).catch(() => null);
+        if (afterLstat && afterLstat.isSymbolicLink()) {
+          coveredPaths.add(relPath);
+          patchFiles.push({
+            path: relPath,
+            change: before.existed ? 'modified' : 'added',
+            afterSymlink: true,
+            additions: null,
+            deletions: null,
+            diff: null,
+          });
+          continue;
+        }
+        if (afterLstat && afterLstat.isFile()) {
+          const afterReal = await realpath(before.absPath).catch(() => null);
+          const relAfter = afterReal ? relative(workspaceReal, afterReal) : null;
+          if (!relAfter || relAfter.startsWith('..') || isAbsolute(relAfter) || protectedPath(relAfter.split(sep).join('/'))) {
+            coveredPaths.add(relPath);
+            patchFiles.push({
+              path: relPath,
+              change: before.existed ? 'modified' : 'added',
+              redacted: true,
+              additions: null,
+              deletions: null,
+              diff: null,
+            });
+            continue;
           }
-        } catch {}
-        const beforeText = before.existed ? before.text : null;
-        if (beforeText === afterText) continue;
-        const diffInfo = createUnifiedDiff(beforeText, afterText, { path: relPath, maxBytes: 32768 });
+          if (afterLstat.size > 256 * 1024) {
+            coveredPaths.add(relPath);
+            patchFiles.push({
+              path: relPath,
+              change: before.existed ? 'modified' : 'added',
+              afterTooLarge: true,
+              afterBytes: afterLstat.size,
+              additions: null,
+              deletions: null,
+              diff: null,
+            });
+            continue;
+          }
+          let afterText = null;
+          let afterBinary = false;
+          let afterBytes = afterLstat.size;
+          try {
+            const buf = await readFile(before.absPath);
+            afterBytes = buf.length;
+            if (buf.includes(0)) {
+              afterBinary = true;
+            } else {
+              try {
+                afterText = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+              } catch {
+                afterBinary = true;
+              }
+            }
+          } catch {
+            continue;
+          }
+          if (afterBinary || before.binary) {
+            coveredPaths.add(relPath);
+            patchFiles.push({
+              path: relPath,
+              change: before.existed ? 'modified' : 'added',
+              ...(before.binary ? { beforeBinary: true } : {}),
+              ...(afterBinary ? { afterBinary: true } : {}),
+              afterBytes,
+              additions: null,
+              deletions: null,
+              diff: null,
+            });
+            continue;
+          }
+          const beforeText = before.existed ? before.text : null;
+          if (beforeText === afterText) {
+            // Reverted cleanly back to original (A -> B -> A): mark covered so intermediate diffs don't bleed in.
+            coveredPaths.add(relPath);
+            continue;
+          }
+          const diffInfo = createUnifiedDiff(beforeText, afterText, { path: relPath, maxBytes: 32768 });
+          if (!diffInfo.diff) {
+            coveredPaths.add(relPath);
+            continue;
+          }
+          if (totalDiffBytes + diffInfo.bytes > 131072) {
+            diffTruncated = true;
+            break;
+          }
+          totalDiffBytes += diffInfo.bytes;
+          if (diffInfo.truncated) diffTruncated = true;
+          coveredPaths.add(relPath);
+          patchFiles.push({
+            path: relPath,
+            change: beforeText === null ? 'added' : 'modified',
+            additions: diffInfo.additions,
+            deletions: diffInfo.deletions,
+            diff: diffInfo.diff,
+          });
+          continue;
+        }
+        // File does not exist after turn: genuinely deleted (or added then deleted -> no net change).
+        coveredPaths.add(relPath);
+        if (!before.existed) continue;
+        if (before.binary || typeof before.text !== 'string') {
+          patchFiles.push({
+            path: relPath,
+            change: 'deleted',
+            ...(before.binary ? { beforeBinary: true } : {}),
+            additions: null,
+            deletions: null,
+            diff: null,
+          });
+          continue;
+        }
+        const diffInfo = createUnifiedDiff(before.text, null, { path: relPath, maxBytes: 32768 });
         if (!diffInfo.diff) continue;
         if (totalDiffBytes + diffInfo.bytes > 131072) {
           diffTruncated = true;
@@ -4095,10 +4634,9 @@ export function createAgentSession({
         }
         totalDiffBytes += diffInfo.bytes;
         if (diffInfo.truncated) diffTruncated = true;
-        coveredPaths.add(relPath);
         patchFiles.push({
           path: relPath,
-          change: beforeText === null ? 'added' : afterText === null ? 'deleted' : 'modified',
+          change: 'deleted',
           additions: diffInfo.additions,
           deletions: diffInfo.deletions,
           diff: diffInfo.diff,
@@ -4141,7 +4679,7 @@ export function createAgentSession({
         if (signal?.aborted) throw new CancelledError();
         rounds = round + 1;
         const roundMeta = { ...baseTurnMeta, round: rounds };
-        pending = await compactInline(pending, signal, hooks);
+        pending = await compactInline(pending, signal, hooks, roundMeta);
         hooks?.onRoundStart?.({ turnId, round: rounds, context: pending });
 
         let showedReply = false;
@@ -4309,11 +4847,30 @@ export function createAgentSession({
             }
           }
         } catch (error) {
+          const rawPartialParts = Array.isArray(error?.partialContent?.parts) ? error.partialContent.parts : [];
+          const partialParts = coalescePartsForAudit(rawPartialParts, redact);
+          const partialThoughts = partialParts.filter(p => p?.thought && typeof p?.text === 'string').map(p => p.text).join('');
+          const partialText = partialParts.filter(p => !p?.thought && typeof p?.text === 'string').map(p => p.text).join('');
+          const partialReasoningDetails = Array.isArray(error?.partialContent?.reasoningDetails) ? error.partialContent.reasoningDetails : [];
+          const partialCalls = partialParts.map(p => p?.functionCall).filter(Boolean).map(c => ({
+            id: c.id || null,
+            name: c.name,
+            args: c.args ?? {},
+            ...(c.invalidArgsError ? { invalidArgsError: c.invalidArgsError } : {}),
+            ...(c.rawArgs !== undefined ? { rawArgs: c.rawArgs } : {}),
+            ...(c.rawTruncated ? { rawTruncated: true } : {}),
+          }));
           audit?.record('model.error', {
             durationMs: Math.round(performance.now() - roundStart),
             retries,
             cancelled: isCancelled(error, signal),
             error: error.message,
+            ...(error?.finishReason ? { finishReason: error.finishReason } : {}),
+            ...(partialThoughts ? { partialThoughts } : {}),
+            ...(partialText ? { partialText } : {}),
+            ...(partialReasoningDetails.length ? { partialReasoningDetails } : {}),
+            ...(partialCalls.length ? { partialToolCalls: partialCalls } : {}),
+            ...(partialParts.length ? { partialParts } : {}),
           }, roundMeta);
           throw error;
         } finally {
@@ -4322,31 +4879,39 @@ export function createAgentSession({
           hooks?.onStreamEnd?.({ turnId, round: rounds });
         }
 
-        const thoughts = content.parts.filter(p => p.thought && typeof p.text === 'string').map(p => p.text).join('');
-        const visibleText = content.parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
+        const rawVisibleText = content.parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
         const calls = content.parts.map(p => p.functionCall).filter(Boolean);
-        if (visibleText) {
-          finalReply = redact(visibleText);
+        if (rawVisibleText) {
+          finalReply = redact(rawVisibleText);
           collectedReplies.push(finalReply);
         }
-        audit?.record('model.response', {
-          durationMs: Math.round(performance.now() - roundStart),
-          retries,
-          usage,
-          thoughts,
-          text: visibleText,
-          ...(content.truncated ? { truncated: true, finishReason: content.finishReason } : {}),
-          toolCalls: calls.map(c => ({
-            id: c.id || null,
-            name: c.name,
-            args: c.args ?? {},
-            ...(c.invalidArgsError ? { invalidArgsError: c.invalidArgsError } : {}),
-            ...(c.rawArgs !== undefined ? { rawArgs: c.rawArgs } : {}),
-          })),
-          partCount: content.parts.length,
-        }, roundMeta);
+        if (audit?.enabled) {
+          const coalescedParts = coalescePartsForAudit(content.parts, redact);
+          const thoughts = coalescedParts.filter(p => p.thought && typeof p.text === 'string').map(p => p.text).join('');
+          const auditVisibleText = coalescedParts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
+          audit.record('model.response', {
+            durationMs: Math.round(performance.now() - roundStart),
+            retries,
+            usage,
+            thoughts,
+            text: auditVisibleText,
+            parts: coalescedParts,
+            ...(content.reasoningDetails ? { reasoningDetails: content.reasoningDetails } : {}),
+            ...(content.finishReason ? { finishReason: content.finishReason } : {}),
+            ...(content.truncated ? { truncated: true } : {}),
+            toolCalls: calls.map(c => ({
+              id: c.id || null,
+              name: c.name,
+              args: c.args ?? {},
+              ...(c.invalidArgsError ? { invalidArgsError: c.invalidArgsError } : {}),
+              ...(c.rawArgs !== undefined ? { rawArgs: c.rawArgs } : {}),
+              ...(c.rawTruncated ? { rawTruncated: true } : {}),
+            })),
+            partCount: coalescedParts.length,
+          }, roundMeta);
+        }
 
-        pending = appendMessage(pending, content, usage);
+        pending = appendMessage(pending, markAuditPaused(content, audit), usage);
         onStateChange?.();
 
         const reachedRoundCap = Number.isSafeInteger(maxRounds) && maxRounds > 0 && rounds >= maxRounds;
@@ -4358,10 +4923,11 @@ export function createAgentSession({
             const steerText = notes.map(n => `[Mid-turn user steering]: ${n}`).join('\n');
             audit?.record('turn.steer', { notes }, roundMeta);
             hooks?.onSteerApplied?.(notes, { turnId, round: rounds });
-            pending = appendMessage(pending, { role: 'user', parts: [{ text: steerText }] });
+            pending = appendMessage(pending, markAuditPaused({ role: 'user', parts: [{ text: steerText }] }, audit));
             continue;
           }
 
+          const stoppedWithPendingCalls = reachedRoundCap && calls.length > 0;
           await finalizeTurnCheckpointAndPatch();
           context = pending;
           onStateChange?.();
@@ -4369,7 +4935,8 @@ export function createAgentSession({
           const replyText = finalReply || collectedReplies.join('\n\n') || (reachedRoundCap ? '[Reached sub-agent round limit.]' : '');
           const filesChangedCount = turnFileChanges.reduce((sum, item) => sum + (Number(item?.summary?.total) || 0), 0);
           audit?.record('turn.end', {
-            status: 'completed',
+            status: stoppedWithPendingCalls ? 'max_rounds' : 'completed',
+            ...(stoppedWithPendingCalls ? { reachedRoundCap: true, pendingCallsCount: calls.length } : {}),
             rounds,
             toolCalls: toolCallsCount,
             shellCommands: shellCommandsCount,
@@ -4377,6 +4944,8 @@ export function createAgentSession({
             durationMs,
             finalReply: replyText,
             contextTokens: context.tokens,
+            hasMultimodalInput,
+            hasMultimodalObservation,
             usage: computeTurnUsageDelta(),
           }, baseTurnMeta);
           if (enableBackgroundCompaction && hooks?.shouldStartBackgroundCompact?.() !== false) {
@@ -4403,6 +4972,7 @@ export function createAgentSession({
             context,
             usage: usageTracker.snapshot(),
             autoPlanStarted: pendingAutoPlan,
+            ...(stoppedWithPendingCalls ? { reachedRoundCap: true, pendingCallsCount: calls.length } : {}),
             turnSummary: {
               turnId,
               userText,
@@ -4455,6 +5025,7 @@ export function createAgentSession({
               hooks,
               reportFileChanges,
               recordCheckpoint,
+              recordUndoOp,
               planAutonomous: Boolean(turnMeta?.planAutonomous),
               onAutoPlanStarted: info => { pendingAutoPlan = info; },
             });
@@ -4467,6 +5038,31 @@ export function createAgentSession({
             parallelizeWrites: autoApprove,
             onBatchStart(batch, total) {
               hooks?.onBatchStart?.(batch, total, pending);
+            },
+            onSkipped(call, index, skippedResult) {
+              const skippedMeta = { ...roundMeta, callIndex: index };
+              const skippedArgs = call.args ?? {};
+              audit?.record('tool.call', {
+                tool: call.name,
+                callId: call.id || null,
+                args: skippedArgs,
+                ...(call.rawArgs !== undefined ? { rawArgs: call.rawArgs } : {}),
+                ...(call.rawTruncated ? { rawTruncated: true } : {}),
+                cwd: workspace,
+                parallel: false,
+                totalCalls: calls.length,
+                skipped: true,
+              }, skippedMeta);
+              audit?.record('tool.result', {
+                tool: call.name,
+                callId: call.id || null,
+                ...(call.name === 'shell' && typeof skippedArgs.command === 'string' ? { command: skippedArgs.command } : {}),
+                ...(typeof skippedArgs.path === 'string' ? { path: skippedArgs.path } : {}),
+                ...(typeof skippedArgs.to === 'string' ? { path: skippedArgs.to } : {}),
+                status: 'skipped',
+                durationMs: 0,
+                result: skippedResult,
+              }, skippedMeta);
             },
             onError(error, call, index, emit) {
               hooks?.onToolError?.(error, call, index, calls.length, emit);
@@ -4587,6 +5183,7 @@ export function createAgentSession({
         for (let i = 0; i < calls.length; i++) {
           const attachments = toolResults[i]?.[toolAttachmentsSymbol];
           if (!Array.isArray(attachments) || !attachments.length) continue;
+          hasMultimodalObservation = true;
           for (const att of attachments) {
             if (!att?.inlineData?.data) continue;
             const dimsLabel = att.width && att.height ? `, ${att.width}x${att.height}` : '';
@@ -4604,22 +5201,24 @@ export function createAgentSession({
           hooks?.onSteerApplied?.(notes, { turnId, round: rounds });
           resultParts.push({ text: steerText });
         }
-        pending = appendMessage(pending, { role: 'user', parts: resultParts });
+        pending = appendMessage(pending, markAuditPaused({ role: 'user', parts: resultParts }, audit));
         lastCompletedToolRoundContext = pending;
       }
     } catch (error) {
       const cancelled = isCancelled(error, signal);
-      if (pendingSteers.length) {
-        pendingSteers.length = 0;
+      const unappliedSteers = pendingSteers.length ? pendingSteers.splice(0, pendingSteers.length) : [];
+      if (unappliedSteers.length) {
         onStateChange?.();
+        audit?.record('turn.steer.unapplied', { notes: unappliedSteers, reason: cancelled ? 'cancelled' : 'error' }, baseTurnMeta);
       }
       await finalizeTurnCheckpointAndPatch().catch(() => {});
       // Preserve completed tool rounds so files already modified on disk aren't forgotten by the agent.
+      let rollbackNote = null;
       if (lastCompletedToolRoundContext) {
-        const note = cancelled
+        rollbackNote = cancelled
           ? '[Previous turn was cancelled after completing the tool steps above.]'
           : `[Previous turn stopped after an error (${truncateLabel(redact(error.message), 120)}) following the tool steps above.]`;
-        context = appendMessage(lastCompletedToolRoundContext, { role: 'model', parts: [{ text: note }] });
+        context = appendMessage(lastCompletedToolRoundContext, markAuditPaused({ role: 'model', parts: [{ text: rollbackNote }] }, audit));
         onStateChange?.();
       }
       audit?.record('turn.end', {
@@ -4631,6 +5230,10 @@ export function createAgentSession({
         durationMs: Math.round(performance.now() - turnStart),
         error: error.message,
         preservedProgress: Boolean(lastCompletedToolRoundContext),
+        ...(rollbackNote ? { rollbackNote } : {}),
+        ...(unappliedSteers.length ? { unappliedSteers } : {}),
+        hasMultimodalInput,
+        hasMultimodalObservation,
         usage: computeTurnUsageDelta(),
       }, baseTurnMeta);
       throw error;
@@ -4668,37 +5271,169 @@ export function createAgentSession({
     detachBackgroundJobs: () => bgManager.detachAll(),
     canUndo: () => turnCheckpoints.length > 0,
     async undoLastTurn() {
-      const cp = turnCheckpoints.pop();
+      const cp = turnCheckpoints.at(-1);
       if (!cp) return { undone: false, reason: 'nothing_to_undo', files: [] };
+      const ops = Array.isArray(cp.ops) ? cp.ops : null;
+      if (!ops || !ops.length) {
+        turnCheckpoints.pop();
+        return { undone: false, reason: 'nothing_to_undo', files: [] };
+      }
+      const workspaceReal = await realpath(workspace).catch(() => resolve(workspace));
+      const blocker = ops.find(op => op?.type === 'irreversible');
+      if (blocker) {
+        return {
+          undone: false,
+          reason: 'irreversible',
+          turnId: cp.turnId,
+          error: blocker.reason || `Cannot safely undo ${blocker.relPath || 'file mutation'}.`,
+          files: [],
+        };
+      }
+      // Pre-validate workspace boundaries, post-mutation fingerprints, and move targets in LIFO order before mutating disk.
+      const touchedPaths = new Set();
+      const virtualPresent = new Map();
+      for (let i = ops.length - 1; i >= 0; i--) {
+        const op = ops[i];
+        try {
+          if (op.type === 'rename_back' || op.type === 'rename_back_and_restore_dst') {
+            await assertSafeUndoPath(op.toAbsPath, workspaceReal);
+            await assertSafeUndoPath(op.fromAbsPath, workspaceReal);
+          } else if (op.type === 'write_text' || op.type === 'unlink') {
+            await assertSafeUndoPath(op.absPath, workspaceReal);
+          }
+        } catch (err) {
+          return {
+            undone: false,
+            reason: 'unsafe_path',
+            turnId: cp.turnId,
+            error: err?.message || 'Cannot safely undo outside workspace.',
+            files: [],
+          };
+        }
+        if (op.type === 'rename_back' || op.type === 'rename_back_and_restore_dst') {
+          const toExists = virtualPresent.has(op.toAbsPath)
+            ? virtualPresent.get(op.toAbsPath)
+            : Boolean(await lstat(op.toAbsPath).catch(() => null));
+          if (!toExists) {
+            return {
+              undone: false,
+              reason: 'irreversible',
+              turnId: cp.turnId,
+              error: `Cannot undo move of ${op.fromRelPath}: moved file ${op.toRelPath} is no longer present.`,
+              files: [],
+            };
+          }
+          if (!touchedPaths.has(op.toAbsPath) && op.expectedToFp) {
+            const okTo = await matchesUndoFingerprint(op.toAbsPath, op.expectedToFp);
+            if (!okTo) {
+              return {
+                undone: false,
+                reason: 'modified_since_turn',
+                turnId: cp.turnId,
+                error: `Cannot safely undo turn #${cp.turnId}: ${op.toRelPath} was modified after that turn.`,
+                files: [],
+              };
+            }
+          }
+          const fromExists = virtualPresent.has(op.fromAbsPath)
+            ? virtualPresent.get(op.fromAbsPath)
+            : Boolean(await lstat(op.fromAbsPath).catch(() => null));
+          if (fromExists) {
+            return {
+              undone: false,
+              reason: 'modified_since_turn',
+              turnId: cp.turnId,
+              error: `Cannot safely undo move of ${op.fromRelPath}: a file now exists at ${op.fromRelPath}.`,
+              files: [],
+            };
+          }
+          touchedPaths.add(op.toAbsPath);
+          touchedPaths.add(op.fromAbsPath);
+          virtualPresent.set(op.fromAbsPath, true);
+          virtualPresent.set(op.toAbsPath, op.type === 'rename_back_and_restore_dst');
+        } else if (op.type === 'write_text' || op.type === 'unlink') {
+          if (!touchedPaths.has(op.absPath) && op.expectedAfterFp) {
+            const ok = await matchesUndoFingerprint(op.absPath, op.expectedAfterFp);
+            if (!ok) {
+              return {
+                undone: false,
+                reason: 'modified_since_turn',
+                turnId: cp.turnId,
+                error: `Cannot safely undo turn #${cp.turnId}: ${op.relPath} was modified after that turn.`,
+                files: [],
+              };
+            }
+          }
+          touchedPaths.add(op.absPath);
+          virtualPresent.set(op.absPath, op.type === 'write_text');
+        }
+      }
       const restored = [];
-      for (const [relPath, state] of cp.files.entries()) {
-        if (state.existed && typeof state.text === 'string') {
-          await mkdir(dirname(state.absPath), { recursive: true });
-          await writeFile(state.absPath, state.text, 'utf8');
-          restored.push({ path: relPath, action: 'restored' });
-        } else if (!state.existed) {
-          await unlink(state.absPath).catch(err => {
+      for (let i = ops.length - 1; i >= 0; i--) {
+        const op = ops[i];
+        if (op.type === 'write_text') {
+          await assertSafeUndoPath(op.absPath, workspaceReal);
+          await mkdir(dirname(op.absPath), { recursive: true });
+          await assertSafeUndoPath(op.absPath, workspaceReal);
+          await writeFile(op.absPath, op.text, 'utf8');
+          restored.push({ path: op.relPath, action: 'restored' });
+          readFileStates.delete(op.relPath);
+        } else if (op.type === 'unlink') {
+          await assertSafeUndoPath(op.absPath, workspaceReal);
+          await unlink(op.absPath).catch(err => {
             if (err?.code !== 'ENOENT') throw err;
           });
-          restored.push({ path: relPath, action: 'removed' });
+          restored.push({ path: op.relPath, action: 'removed' });
+          readFileStates.delete(op.relPath);
+        } else if (op.type === 'rename_back') {
+          await assertSafeUndoPath(op.toAbsPath, workspaceReal);
+          await assertSafeUndoPath(op.fromAbsPath, workspaceReal);
+          await mkdir(dirname(op.fromAbsPath), { recursive: true });
+          await assertSafeUndoPath(op.fromAbsPath, workspaceReal);
+          await rename(op.toAbsPath, op.fromAbsPath);
+          restored.push({ path: op.fromRelPath, action: 'restored' });
+          restored.push({ path: op.toRelPath, action: 'removed' });
+          readFileStates.delete(op.fromRelPath);
+          readFileStates.delete(op.toRelPath);
+        } else if (op.type === 'rename_back_and_restore_dst') {
+          await assertSafeUndoPath(op.toAbsPath, workspaceReal);
+          await assertSafeUndoPath(op.fromAbsPath, workspaceReal);
+          await mkdir(dirname(op.fromAbsPath), { recursive: true });
+          await assertSafeUndoPath(op.fromAbsPath, workspaceReal);
+          await rename(op.toAbsPath, op.fromAbsPath);
+          await assertSafeUndoPath(op.toAbsPath, workspaceReal);
+          await mkdir(dirname(op.toAbsPath), { recursive: true });
+          await writeFile(op.toAbsPath, op.dstBeforeText, 'utf8');
+          restored.push({ path: op.fromRelPath, action: 'restored' });
+          restored.push({ path: op.toRelPath, action: 'restored' });
+          readFileStates.delete(op.fromRelPath);
+          readFileStates.delete(op.toRelPath);
         }
-        readFileStates.delete(relPath);
       }
+      // Only pop checkpoint after restoration completes cleanly.
+      turnCheckpoints.pop();
       snapshotCache.snapshot = null;
+      const undoContextNote = restored.length && context.contents.length
+        ? {
+            user: `[User ran /undo to revert turn #${cp.turnId}: ${restored.map(r => `${r.action} ${r.path}`).join(', ')}]`,
+            assistant: `Understood — turn #${cp.turnId} file changes were reverted (${restored.map(r => `${r.action} ${r.path}`).join(', ')}).`,
+          }
+        : null;
       audit?.record('turn.undo', {
         undoneTurnId: cp.turnId,
         files: restored,
+        ...(undoContextNote ? { contextNote: undoContextNote } : {}),
       }, { turnId: cp.turnId });
-      if (restored.length && context.contents.length) {
-        const list = restored.map(r => `${r.action} ${r.path}`).join(', ');
-        context = appendMessage(context, {
+      if (undoContextNote) {
+        const pausedNow = Boolean(audit?.isPaused?.());
+        context = appendMessage(context, markAuditPaused({
           role: 'user',
-          parts: [{ text: `[User ran /undo to revert turn #${cp.turnId}: ${list}]` }],
-        });
-        context = appendMessage(context, {
+          parts: [{ text: undoContextNote.user }],
+        }, pausedNow));
+        context = appendMessage(context, markAuditPaused({
           role: 'model',
-          parts: [{ text: `Understood — turn #${cp.turnId} file changes were reverted (${list}).` }],
-        });
+          parts: [{ text: undoContextNote.assistant }],
+        }, pausedNow));
         onStateChange?.();
       }
       return { undone: true, turnId: cp.turnId, userText: cp.userText, files: restored };
@@ -4725,6 +5460,7 @@ export function createAgentSession({
     },
     async compactNow({ focus = '', signal } = {}) {
       bgCompactor.cancel();
+      const hadPaused = contextHasPausedMessages(context.contents);
       const result = await compactNow(context, {
         count: contents => count(contents, signal),
         summarize: contents => summarize(contents, signal, focus),
@@ -4733,11 +5469,16 @@ export function createAgentSession({
             mode: 'manual',
             tokensBefore: before,
             tokensAfter: after,
-            summary,
+            summary: hadPaused ? '[omitted: includes audit-paused conversation]' : summary,
+            ...(hadPaused ? { hadPausedMessages: true, pausedContentOmitted: true } : {}),
             ...(focus ? { focus } : {}),
           });
         },
       });
+      if (hadPaused && result.context?.hasSummary && Array.isArray(result.context.contents) && result.context.contents.length >= 2) {
+        markAuditPaused(result.context.contents[0], true);
+        markAuditPaused(result.context.contents[1], true);
+      }
       context = result.context;
       onStateChange?.();
       return result;
@@ -4771,6 +5512,7 @@ export function createAgentSession({
         ? resumed.plan.map(item => ({ step: String(item.step || '').trim(), status: String(item.status || 'pending') })).filter(i => i.step)
         : [];
       context = resumed.context;
+      const safeRestored = sanitizeContentsForAudit(context.contents, redact);
       audit?.record('session.resumed', {
         previousTokens: previous.tokens,
         previousHadSummary: previous.hasSummary,
@@ -4782,6 +5524,7 @@ export function createAgentSession({
         },
         tokensRestored: context.tokens,
         planCount: currentPlan.length,
+        restoredContents: safeRestored.messages,
       });
       onStateChange?.();
       return context;

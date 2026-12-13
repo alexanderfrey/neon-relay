@@ -274,9 +274,34 @@ function extractReasoningText(delta) {
   if (!text && Array.isArray(delta.reasoning_details)) {
     for (const item of delta.reasoning_details) {
       if (typeof item?.text === 'string' && item.text) text += item.text;
+      else if (typeof item?.summary === 'string' && item.summary) text += item.summary;
     }
   }
   return text;
+}
+
+function collectReasoningDetails(target, rawDetails) {
+  if (!Array.isArray(rawDetails)) return;
+  for (const item of rawDetails) {
+    if (!item || typeof item !== 'object') continue;
+    const type = typeof item.type === 'string' ? item.type : 'reasoning';
+    const last = target.at(-1);
+    const sameBucket = last && last.type === type && (item.id == null || last.id === item.id) && (item.index == null || last.index === item.index);
+    if (sameBucket) {
+      if (typeof item.text === 'string' && item.text) last.text = (last.text || '') + item.text;
+      if (typeof item.summary === 'string' && item.summary) last.summary = (last.summary || '') + item.summary;
+    } else {
+      target.push({
+        type,
+        ...(item.id != null ? { id: item.id } : {}),
+        ...(item.index != null ? { index: item.index } : {}),
+        ...(item.format != null ? { format: item.format } : {}),
+        ...(typeof item.text === 'string' ? { text: item.text } : {}),
+        ...(typeof item.summary === 'string' ? { summary: item.summary } : {}),
+        ...(typeof item.data === 'string' ? { encryptedBytes: Buffer.byteLength(item.data, 'utf8') } : {}),
+      });
+    }
+  }
 }
 
 async function* sseEvents(body, meta = null) {
@@ -316,6 +341,21 @@ async function* sseEvents(body, meta = null) {
   }
 }
 
+function sliceUtf8Bytes(str, maxBytes) {
+  if (Buffer.byteLength(str, 'utf8') <= maxBytes) return { text: str, truncated: false };
+  let bytes = 0;
+  let i = 0;
+  while (i < str.length) {
+    const cp = str.codePointAt(i);
+    const charLen = cp > 0xffff ? 2 : 1;
+    const cpBytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + cpBytes > maxBytes) break;
+    bytes += cpBytes;
+    i += charLen;
+  }
+  return { text: str.slice(0, i), truncated: true };
+}
+
 function parseToolArguments(rawArgs, toolName) {
   const trimmed = String(rawArgs ?? '').trim();
   if (!trimmed) return { ok: true, args: {} };
@@ -324,11 +364,13 @@ function parseToolArguments(rawArgs, toolName) {
     const args = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : { value: parsed };
     return { ok: true, args };
   } catch (error) {
+    const sliced = sliceUtf8Bytes(trimmed, 65536);
     return {
       ok: false,
       args: {},
       error: `Model returned invalid JSON arguments for tool "${toolName}": ${error.message}`,
-      raw: trimmed.slice(0, 500),
+      raw: sliced.text,
+      ...(sliced.truncated ? { rawTruncated: true } : {}),
     };
   }
 }
@@ -353,6 +395,8 @@ export async function readOpenAiStream(response, onText, onUsage) {
     const parts = [];
     const thought = extractReasoningText(msg);
     if (thought) parts.push({ thought: true, text: thought });
+    const reasoningDetails = [];
+    collectReasoningDetails(reasoningDetails, msg.reasoning_details);
     if (typeof msg.content === 'string' && msg.content) {
       onText?.(msg.content);
       parts.push({ text: msg.content });
@@ -366,14 +410,19 @@ export async function readOpenAiStream(response, onText, onUsage) {
           ...(tc.id ? { id: tc.id } : {}),
           name,
           args: parsedArgs.args,
-          ...(!parsedArgs.ok ? { invalidArgsError: parsedArgs.error, rawArgs: parsedArgs.raw } : {}),
+          ...(!parsedArgs.ok ? {
+            invalidArgsError: parsedArgs.error,
+            rawArgs: parsedArgs.raw,
+            ...(parsedArgs.rawTruncated ? { rawTruncated: true } : {}),
+          } : {}),
         },
       });
     }
     if (!parts.length) throw Error('Backend returned an empty response.');
     const out = { role: 'model', parts };
+    if (reasoningDetails.length) out.reasoningDetails = reasoningDetails;
+    if (data?.choices?.[0]?.finish_reason) out.finishReason = data.choices[0].finish_reason;
     if (data?.choices?.[0]?.finish_reason === 'length') {
-      out.finishReason = 'length';
       out.truncated = true;
     }
     return out;
@@ -386,82 +435,134 @@ export async function readOpenAiStream(response, onText, onUsage) {
   let finishReason = null;
   const sseMeta = { sawDone: false };
   const toolCallsByIndex = new Map();
+  const toolCallIndexById = new Map();
+  const reasoningDetails = [];
+  let nextAutoIndex = 0;
 
-  for await (const event of sseEvents(response.body, sseMeta)) {
-    if (event?.error) {
-      throw Error(event.error.message || 'Backend stream failed.');
+  const buildParts = () => {
+    const parts = [];
+    if (thoughtText) parts.push({ thought: true, text: thoughtText });
+    if (visibleText) parts.push({ text: visibleText });
+    const sortedIndices = [...toolCallsByIndex.keys()].sort((a, b) => a - b);
+    for (const idx of sortedIndices) {
+      const entry = toolCallsByIndex.get(idx);
+      if (!entry.name) continue;
+      const parsedArgs = parseToolArguments(entry.arguments, entry.name);
+      parts.push({
+        functionCall: {
+          ...(entry.id ? { id: entry.id } : {}),
+          name: entry.name,
+          args: parsedArgs.args,
+          ...(!parsedArgs.ok ? {
+            invalidArgsError: parsedArgs.error,
+            rawArgs: parsedArgs.raw,
+            ...(parsedArgs.rawTruncated ? { rawTruncated: true } : {}),
+          } : {}),
+        },
+      });
     }
-    if (event?.usage) {
-      const normalized = normalizeOpenAiUsage(event.usage);
-      if (normalized) onUsage?.(normalized);
+    return parts;
+  };
+
+  const attachPartial = error => {
+    const partialParts = buildParts();
+    if (partialParts.length) {
+      error.partialContent = {
+        role: 'model',
+        parts: partialParts,
+        ...(reasoningDetails.length ? { reasoningDetails } : {}),
+      };
     }
-    const choice = event?.choices?.[0];
-    if (!choice) continue;
+    if (finishReason) error.finishReason = finishReason;
+    return error;
+  };
 
-    const delta = choice.delta;
-    if (delta) {
-      const thoughtChunk = extractReasoningText(delta);
-      if (thoughtChunk) thoughtText += thoughtChunk;
-
-      if (typeof delta.content === 'string' && delta.content) {
-        visibleText += delta.content;
-        onText?.(delta.content);
+  try {
+    for await (const event of sseEvents(response.body, sseMeta)) {
+      if (event?.error) {
+        throw attachPartial(Error(event.error.message || 'Backend stream failed.'));
       }
+      if (event?.usage) {
+        const normalized = normalizeOpenAiUsage(event.usage);
+        if (normalized) onUsage?.(normalized);
+      }
+      const choice = event?.choices?.[0];
+      if (!choice) continue;
 
-      if (Array.isArray(delta.tool_calls)) {
-        for (const tc of delta.tool_calls) {
-          const idx = Number.isInteger(tc.index)
-            ? tc.index
-            : ((tc.id || tc.function?.name || toolCallsByIndex.size === 0)
-                ? toolCallsByIndex.size
-                : toolCallsByIndex.size - 1);
-          let entry = toolCallsByIndex.get(idx);
-          if (!entry) {
-            entry = { id: '', name: '', arguments: '' };
-            toolCallsByIndex.set(idx, entry);
+      const delta = choice.delta;
+      if (delta) {
+        const thoughtChunk = extractReasoningText(delta);
+        if (thoughtChunk) thoughtText += thoughtChunk;
+        collectReasoningDetails(reasoningDetails, delta.reasoning_details);
+
+        if (typeof delta.content === 'string' && delta.content) {
+          visibleText += delta.content;
+          onText?.(delta.content);
+        }
+
+        if (Array.isArray(delta.tool_calls)) {
+          for (const tc of delta.tool_calls) {
+            let idx;
+            if (Number.isInteger(tc.index)) {
+              idx = tc.index;
+              if (idx >= nextAutoIndex) nextAutoIndex = idx + 1;
+            } else if (typeof tc.id === 'string' && tc.id && toolCallIndexById.has(tc.id)) {
+              idx = toolCallIndexById.get(tc.id);
+            } else if (typeof tc.id === 'string' && tc.id) {
+              idx = nextAutoIndex++;
+            } else if (toolCallsByIndex.size === 0) {
+              idx = nextAutoIndex++;
+            } else {
+              const lastIdx = [...toolCallsByIndex.keys()].at(-1);
+              const lastEntry = toolCallsByIndex.get(lastIdx);
+              if (typeof tc.function?.name === 'string' && tc.function.name && lastEntry?.name && lastEntry.arguments) {
+                idx = nextAutoIndex++;
+              } else {
+                idx = lastIdx;
+              }
+            }
+            let entry = toolCallsByIndex.get(idx);
+            if (!entry) {
+              entry = { id: '', name: '', arguments: '' };
+              toolCallsByIndex.set(idx, entry);
+            }
+            if (typeof tc.id === 'string' && tc.id) {
+              entry.id = tc.id;
+              toolCallIndexById.set(tc.id, idx);
+            }
+            if (typeof tc.function?.name === 'string' && tc.function.name) {
+              // Avoid duplicating repeated full tool names on continuation chunks carrying the same id/index.
+              if (entry.name !== tc.function.name) {
+                entry.name += tc.function.name;
+              }
+            }
+            if (typeof tc.function?.arguments === 'string' && tc.function.arguments) entry.arguments += tc.function.arguments;
           }
-          if (typeof tc.id === 'string' && tc.id) entry.id = tc.id;
-          if (typeof tc.function?.name === 'string' && tc.function.name) entry.name += tc.function.name;
-          if (typeof tc.function?.arguments === 'string' && tc.function.arguments) entry.arguments += tc.function.arguments;
         }
       }
-    }
 
-    if (choice.finish_reason) finishReason = choice.finish_reason;
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+    }
+  } catch (error) {
+    throw attachPartial(error);
   }
 
   if (finishReason === 'content_filter') {
-    throw Error('Backend blocked the response due to content filter.');
+    throw attachPartial(Error('Backend blocked the response due to content filter.'));
   }
   if (!finishReason && !sseMeta.sawDone) {
-    throw Error('Backend stream ended before the response was complete.');
+    throw attachPartial(Error('Backend stream ended before the response was complete.'));
   }
 
-  const parts = [];
-  if (thoughtText) parts.push({ thought: true, text: thoughtText });
-  if (visibleText) parts.push({ text: visibleText });
-
-  const sortedIndices = [...toolCallsByIndex.keys()].sort((a, b) => a - b);
-  for (const idx of sortedIndices) {
-    const entry = toolCallsByIndex.get(idx);
-    if (!entry.name) continue;
-    const parsedArgs = parseToolArguments(entry.arguments, entry.name);
-    parts.push({
-      functionCall: {
-        ...(entry.id ? { id: entry.id } : {}),
-        name: entry.name,
-        args: parsedArgs.args,
-        ...(!parsedArgs.ok ? { invalidArgsError: parsedArgs.error, rawArgs: parsedArgs.raw } : {}),
-      },
-    });
-  }
+  const parts = buildParts();
 
   if (!parts.length) {
     throw Error('Backend returned no content.');
   }
   const out = { role: 'model', parts };
+  if (reasoningDetails.length) out.reasoningDetails = reasoningDetails;
+  if (finishReason) out.finishReason = finishReason;
   if (finishReason === 'length') {
-    out.finishReason = 'length';
     out.truncated = true;
   }
   return out;

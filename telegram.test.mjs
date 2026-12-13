@@ -2270,6 +2270,7 @@ test('extractConversationHistory and /history [n|all] show full session history,
 
   // /history 1 slices to last turn and hints about /history all
   await relay.handleUpdate({ update_id: 10, message: { chat: { id: 42 }, from: { id: 42 }, text: '/history 1' } });
+  await relay.flushOutbound();
   const hist1 = api.sent.at(-1).text;
   assert.match(hist1, /showing last 1 of 2 turns/);
   assert.ok(!hist1.includes('Inspect config.mjs'));
@@ -2281,6 +2282,7 @@ test('extractConversationHistory and /history [n|all] show full session history,
   liveMirror.onRoundStart({ round: 2 });
   await liveMirror.flush();
   await relay.handleUpdate({ update_id: 11, message: { chat: { id: 42 }, from: { id: 42 }, text: '/history all' } });
+  await relay.flushOutbound();
   const histAll = api.sent.at(-1).text;
   assert.ok(histAll.includes('We initialized the repo and added unit tests.'));
   assert.ok(histAll.includes('Inspect config.mjs'));
@@ -2404,4 +2406,295 @@ test('createTelegramApi.sendMessage sub-splits markdown chunks whose HTML exceed
     assert.equal(p.parse_mode, 'HTML', 'expected every chunk to remain formatted as HTML');
     assert.ok(p.text.length <= 4096, `expected chunk HTML <= 4096, got ${p.text.length}`);
   }
+});
+
+test('CLI mirroring and /history never disclose private session content to group chats', async () => {
+  const api = createFakeTelegramApi();
+  const session = {
+    model: 'gemini-3-pro-preview',
+    workspace: '/tmp/ws',
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => ({
+      contents: [
+        { role: 'user', parts: [{ text: 'private prompt' }] },
+        { role: 'model', parts: [{ text: 'private answer' }] },
+      ],
+      tokens: 40,
+      upperBound: 40,
+      estimated: false,
+      hasSummary: false,
+    }),
+  };
+
+  // Multi-user allowlist: allowlisted user 42 sends /help and /history in a group chat (-100555)
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42', '99']),
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  await relay.handleUpdate({
+    update_id: 1,
+    message: { chat: { id: -100555, type: 'group' }, from: { id: 42 }, text: '/help' },
+  });
+  await relay.handleUpdate({
+    update_id: 2,
+    message: { chat: { id: -100555, type: 'group' }, from: { id: 42 }, text: '/history' },
+  });
+  await relay.flushOutbound();
+  assert.match(api.sent.at(-1).text, /only available in a private chat/);
+  assert.ok(!api.sent.some(m => m.chat.id === -100555 && m.text.includes('private prompt')));
+
+  // Local CLI turn must NOT mirror into group -100555
+  const m1 = relay.startLocalTurn({ id: 1, label: 'secret cli prompt', parts: [{ text: 'secret cli prompt' }] });
+  await m1.finish({ replyText: 'secret cli reply', durationMs: 50 });
+  assert.ok(!api.sent.some(m => m.chat.id === -100555 && m.text.includes('secret cli')));
+
+  // Once user 42 interacts in their private DM, mirroring targets private chat 42 only
+  await relay.handleUpdate({
+    update_id: 3,
+    message: { chat: { id: 42, type: 'private' }, from: { id: 42 }, text: '/status' },
+  });
+  const m2 = relay.startLocalTurn({ id: 2, label: 'private cli prompt', parts: [{ text: 'private cli prompt' }] });
+  await m2.finish({ replyText: 'private cli reply', durationMs: 50 });
+  assert.ok(api.sent.some(m => m.chat.id === 42 && m.text.includes('private cli prompt')));
+  assert.ok(!api.sent.some(m => m.chat.id === -100555 && m.text.includes('private cli')));
+});
+
+test('extractConversationHistory reassembles streamed SSE fragments, redacts split secrets, and keeps standalone steers in their turn', async () => {
+  const context = {
+    hasSummary: true,
+    tokens: 200,
+    upperBound: 200,
+    estimated: false,
+    contents: [
+      { role: 'user', parts: [{ text: 'Recall the summary of our earlier conversation.' }] },
+      { role: 'model', parts: [{ text: 'Sum' }, { text: 'mary with ' }, { text: 'TOP_' }, { text: 'SECRET' }] },
+      { role: 'user', parts: [{ text: 'Fix parser.mjs' }] },
+      { role: 'model', parts: [{ text: 'Hel' }, { text: 'lo ' }, { text: 'wor' }, { text: 'ld: ' }, { text: 'TOP_' }, { text: 'SECRET' }] },
+      { role: 'user', parts: [{ text: '[Mid-turn user steering]: also update tests\n[Mid-turn user steering]: keep it short' }] },
+      { role: 'model', parts: [{ text: 'Done ' }, { text: 'with tests.' }] },
+    ],
+  };
+
+  const parsed = extractConversationHistory(context);
+  assert.equal(parsed.summary, 'Summary with TOP_SECRET');
+  assert.equal(parsed.turns.length, 1, 'standalone steering message must stay in turn 1');
+  assert.equal(parsed.turns[0].user, 'Fix parser.mjs');
+  assert.deepEqual(parsed.turns[0].steers, ['also update tests', 'keep it short']);
+  assert.equal(parsed.turns[0].assistant, 'Hello world: TOP_SECRET\n\nDone with tests.');
+
+  const api = createFakeTelegramApi();
+  const relay = createTelegramRelay({
+    api,
+    session: {
+      model: 'gemini-3-pro-preview',
+      workspace: '/tmp/ws',
+      bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+      getEffort: () => 'default',
+      getAutoApprove: () => true,
+      getContext: () => context,
+    },
+    allowedUsers: new Set(['42']),
+    redact: s => String(s).replaceAll('TOP_SECRET', '[REDACTED]'),
+    log: () => {},
+  });
+
+  await relay.handleUpdate({ update_id: 1, message: { chat: { id: 42, type: 'private' }, from: { id: 42 }, text: '/history 1' } });
+  await relay.flushOutbound();
+  const out = api.sent.at(-1).text;
+  assert.ok(out.includes('Fix parser.mjs'));
+  assert.ok(out.includes('Hello world: [REDACTED]'));
+  assert.ok(out.includes('Summary with [REDACTED]'));
+  assert.ok(!out.includes('TOP_SECRET'), 'secret split across SSE parts must be redacted');
+});
+
+test('markdownToTelegramHtml avoids ReDoS on unclosed links and splitTelegramMarkdown terminates on long fence info strings', () => {
+  const unclosedLink = `[click](https://example.com/${'a'.repeat(30000)}`;
+  const t0 = performance.now();
+  const html = markdownToTelegramHtml(`${unclosedLink}\n\nCol1 | Col2\n--- | ---\n${unclosedLink} | ok`);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 500, `expected linear-time link scan, took ${elapsedMs.toFixed(1)}ms`);
+  assert.ok(html.includes('https://example.com/'));
+
+  const longFenceMd = '```' + 'language-with-very-long-metadata-'.repeat(4) + '\n' + 'const x = 1;\n'.repeat(12) + '```';
+  const chunks = splitTelegramMarkdown(longFenceMd, 100);
+  assert.ok(chunks.length >= 2 && chunks.length < 30, `expected bounded chunk count, got ${chunks.length}`);
+  assert.ok(chunks.join('\n').includes('const x = 1;'));
+});
+
+test('consecutive mirrored local turns deliver in strict FIFO order and /history does not block /cancel', async () => {
+  const events = [];
+  let nextId = 1;
+  const delay1 = Promise.withResolvers();
+  const historyGate = Promise.withResolvers();
+  let holdFirstDelete = true;
+  let holdHistorySend = false;
+
+  const api = {
+    sent: [],
+    edits: [],
+    deleted: [],
+    actions: [],
+    async sendMessage(chatId, text, extra = {}) {
+      if (holdHistorySend && String(text).includes('Conversation History')) {
+        await historyGate.promise;
+      }
+      const msg = { message_id: nextId++, chat: { id: chatId }, text, extra };
+      api.sent.push(msg);
+      events.push(`send:${text.slice(0, 28)}`);
+      return [msg];
+    },
+    async editMessageText(chatId, messageId, text, extra = {}) {
+      api.edits.push({ chatId, messageId, text, extra });
+      return { message_id: messageId };
+    },
+    async deleteMessage(chatId, messageId) {
+      if (holdFirstDelete) {
+        holdFirstDelete = false;
+        await delay1.promise;
+      }
+      api.deleted.push({ chatId, messageId });
+      return true;
+    },
+    async sendChatAction(chatId, action) {
+      api.actions.push({ chatId, action });
+      return true;
+    },
+  };
+
+  const turnGate = Promise.withResolvers();
+  let cancelledActive = false;
+  const externalQueue = createTurnQueue({
+    async run(_item, signal) {
+      await new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          cancelledActive = true;
+          reject(Object.assign(Error('Cancelled.'), { name: 'AbortError' }));
+        }, { once: true });
+        turnGate.promise.then(resolve);
+      });
+    },
+  });
+
+  const relay = createTelegramRelay({
+    api,
+    session: {
+      model: 'gemini-3-pro-preview',
+      workspace: '/tmp/ws',
+      bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+      getEffort: () => 'default',
+      getAutoApprove: () => true,
+      getContext: () => ({
+        contents: [
+          { role: 'user', parts: [{ text: 'earlier q' }] },
+          { role: 'model', parts: [{ text: 'earlier a' }] },
+        ],
+        tokens: 20,
+        upperBound: 20,
+        estimated: false,
+        hasSummary: false,
+      }),
+    },
+    allowedUsers: new Set(['42']),
+    externalQueue,
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // Start Turn 1, finish it (blocked on deleteMessage), then immediately start & finish Turn 2
+  const m1 = relay.startLocalTurn({ id: 1, label: 'prompt one', parts: [{ text: 'prompt one' }] });
+  const f1 = m1.finish({ replyText: 'reply one', durationMs: 100 });
+  const m2 = relay.startLocalTurn({ id: 2, label: 'prompt two', parts: [{ text: 'prompt two' }] });
+  const f2 = m2.finish({ replyText: 'reply two', durationMs: 100 });
+
+  delay1.resolve();
+  await Promise.all([f1, f2]);
+
+  const idxP1 = api.sent.findIndex(m => m.text.includes('prompt one'));
+  const idxR1 = api.sent.findIndex(m => m.text.includes('reply one'));
+  const idxP2 = api.sent.findIndex(m => m.text.includes('prompt two'));
+  const idxR2 = api.sent.findIndex(m => m.text.includes('reply two'));
+  assert.ok(idxP1 >= 0 && idxP1 < idxR1 && idxR1 < idxP2 && idxP2 < idxR2, `expected FIFO order, got indices ${[idxP1, idxR1, idxP2, idxR2]}`);
+
+  // Non-blocking /history: start an active task, trigger blocked /history all, and verify /cancel executes immediately
+  externalQueue.enqueue({ label: 'busy work', parts: [{ text: 'busy work' }] });
+  holdHistorySend = true;
+  await relay.handleUpdate({ update_id: 1, message: { chat: { id: 42, type: 'private' }, from: { id: 42 }, text: '/history all' } });
+  await relay.handleUpdate({ update_id: 2, message: { chat: { id: 42, type: 'private' }, from: { id: 42 }, text: '/cancel' } });
+  assert.equal(cancelledActive, true, '/cancel must run immediately while /history delivery is still in flight');
+  historyGate.resolve();
+  await relay.shutdown();
+});
+
+test('group chats hide /status and /queue prompts, block /resume, plan labels redact secrets, and link scanner scales linearly', async () => {
+  const api = createFakeTelegramApi();
+  const enqueued = [];
+  const externalQueue = {
+    enqueue(item) { enqueued.push(item); return { item: { id: 9, ...item }, position: 1 }; },
+    snapshot: () => ({
+      busy: true,
+      pendingCount: 1,
+      active: { id: 1, label: 'TOP_SECRET_PROMPT', inputSource: 'cli', startedAt: Date.now() - 5000 },
+      pending: [{ id: 2, label: 'QUEUED_SECRET_PROMPT', inputSource: 'cli' }],
+    }),
+    cancelActive: () => false,
+    waitForIdle: async () => {},
+  };
+
+  const relay = createTelegramRelay({
+    api,
+    session: {
+      model: 'gemini-3-pro-preview',
+      workspace: '/tmp/ws',
+      bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+      getEffort: () => 'default',
+      getAutoApprove: () => true,
+      getContext: () => ({ contents: [], tokens: 10, upperBound: 20, estimated: false, hasSummary: false }),
+      getUsage: () => ({ requests: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, thoughtTokens: 0, totalTokens: 0, costUsd: null }),
+    },
+    allowedUsers: new Set(['42']),
+    externalQueue,
+    log: () => {},
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  // Group chat /status hides prompt label
+  await relay.handleUpdate({ update_id: 1, message: { chat: { id: -999, type: 'supergroup' }, from: { id: 42 }, text: '/status' } });
+  assert.equal(api.sent.at(-1).text.includes('TOP_SECRET_PROMPT'), false, 'group /status must not disclose active prompt');
+
+  // Group chat /queue hides prompt labels
+  await relay.handleUpdate({ update_id: 2, message: { chat: { id: -999, type: 'supergroup' }, from: { id: 42 }, text: '/queue' } });
+  assert.equal(api.sent.at(-1).text.includes('TOP_SECRET_PROMPT'), false, 'group /queue must not disclose active prompt');
+  assert.equal(api.sent.at(-1).text.includes('QUEUED_SECRET_PROMPT'), false, 'group /queue must not disclose queued prompt');
+
+  // Group chat /resume is blocked
+  await relay.handleUpdate({ update_id: 3, message: { chat: { id: -999, type: 'supergroup' }, from: { id: 42 }, text: '/resume' } });
+  assert.match(api.sent.at(-1).text, /private chat/i);
+
+  // Group chat /bg logs and /plan status are blocked
+  await relay.handleUpdate({ update_id: 31, message: { chat: { id: -999, type: 'supergroup' }, from: { id: 42 }, text: '/bg logs bg-1' } });
+  assert.match(api.sent.at(-1).text, /private chat/i);
+  await relay.handleUpdate({ update_id: 32, message: { chat: { id: -999, type: 'supergroup' }, from: { id: 42 }, text: '/plan status' } });
+  assert.match(api.sent.at(-1).text, /private chat/i);
+
+  // /plan draft label redacts secrets before truncation
+  const secretArg = 'Deploy using sk-proj-supersecretkey1234567890abcdef and verify everything works properly';
+  await relay.handleUpdate({ update_id: 4, message: { chat: { id: 42, type: 'private' }, from: { id: 42 }, text: `/plan ${secretArg}` } });
+  assert.ok(enqueued.length >= 1);
+  assert.equal(enqueued.at(-1).label.includes('sk-proj-supersecret'), false, '/plan label must redact secret before truncating');
+
+  // Strictly linear Markdown link scanning on adversarial malformed inputs
+  const t0 = performance.now();
+  markdownToTelegramHtml('['.repeat(30000) + '](https://example.com');
+  markdownToTelegramHtml('[a](https://'.repeat(5000));
+  markdownToTelegramHtml('[a](https://x('.repeat(5000) + ')');
+  assert.ok(performance.now() - t0 < 500, 'replaceMarkdownLinks must scale linearly on adversarial inputs');
 });

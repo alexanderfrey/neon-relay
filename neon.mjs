@@ -26,7 +26,7 @@ import {
   resolveBackendConfig,
   truncateLabel,
 } from './agent.mjs';
-import { captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, resolveAuditTarget } from './audit.mjs';
+import { captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, resolveAuditTarget, sanitizeValue } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
@@ -268,6 +268,12 @@ async function main() {
       console.error(ui.success('✓') + ` Exported ${result.count} ${result.format} ${result.count === 1 ? 'record' : 'records'} from ${result.inputFiles.length} ${result.inputFiles.length === 1 ? 'file' : 'files'} to ${display(result.outputPath)}${extraText}`);
     } else {
       process.stdout.write(result.jsonl);
+    }
+    if (result.tornLines || result.skippedFiles?.length) {
+      const warnings = [];
+      if (result.tornLines) warnings.push(`${result.tornLines} torn JSONL ${result.tornLines === 1 ? 'line' : 'lines'} skipped`);
+      if (result.skippedFiles?.length) warnings.push(`${result.skippedFiles.length} unreadable ${result.skippedFiles.length === 1 ? 'file' : 'files'} skipped`);
+      console.error(ui.attention('Warning') + `  Partial audit export: ${warnings.join('; ')}.`);
     }
     return;
   }
@@ -2157,7 +2163,7 @@ async function main() {
         try { process.stdin.setRawMode(true); process.stdin.resume(); } catch {}
       }
       try {
-        await runLocalTurn([{ text: prompt }], singleShotController.signal, { inputSource, label: truncateLabel(prompt, 120) });
+        await runLocalTurn([{ text: prompt }], singleShotController.signal, { inputSource, label: truncateLabel(redact(prompt), 120) });
         while (!singleShotController.signal.aborted) {
           if (reviewer.running) await reviewer.waitForIdle();
           if (!pendingAutoFix || singleShotController.signal.aborted) break;
@@ -2650,7 +2656,7 @@ async function main() {
             continue;
           }
           turnQueue.enqueue({
-            label: `Edit plan: ${truncateLabel(arg, 60)}`,
+            label: `Edit plan: ${truncateLabel(sanitizeValue(redact(arg)), 60)}`,
             parts: [{ text: buildPlanEditPrompt({ note: arg }) }],
             inputSource: 'interactive',
           });
@@ -2659,7 +2665,7 @@ async function main() {
         // action === 'draft'
         const existing = await readPlanFile(workspace);
         turnQueue.enqueue({
-          label: arg ? `Draft plan: ${truncateLabel(arg, 60)}` : 'Draft action plan',
+          label: arg ? `Draft plan: ${truncateLabel(sanitizeValue(redact(arg)), 60)}` : 'Draft action plan',
           parts: [{ text: buildPlanDraftPrompt({ goal: arg, existingPlan: existing }) }],
           inputSource: 'interactive',
         });
@@ -2704,8 +2710,23 @@ async function main() {
             log(ui.error('Error') + '  Use /audit tag <label> [note] or /audit note <text>.');
             continue;
           }
-          const targetTurnId = audit.stats().lastTurnId;
-          audit.record('turn.annotation', { turnId: targetTurnId, label, note: note || null }, targetTurnId !== null ? { turnId: targetTurnId } : {});
+          const st = audit.stats();
+          if (st.paused) {
+            log(ui.error('Paused') + '  Audit logging is paused — run /audit on before tagging.');
+            continue;
+          }
+          const targetTurnId = st.lastCompletedTurnId ?? st.lastTurnId;
+          const recorded = audit.record('turn.annotation', { turnId: targetTurnId, label, note: note || null }, targetTurnId !== null ? { turnId: targetTurnId } : {});
+          if (!recorded) {
+            log(ui.error('Error') + '  Could not record audit annotation.');
+            continue;
+          }
+          try {
+            if (typeof audit.flush === 'function') await audit.flush({ strict: true });
+          } catch (error) {
+            log(ui.error('Error') + '  Failed to save audit annotation: ' + display(redact(error.message)));
+            continue;
+          }
           log(ui.success('✓') + ` Tagged ${targetTurnId !== null ? 'turn #' + targetTurnId : 'session'} as "${display(label)}"${note ? ' · ' + display(note) : ''}.`);
           continue;
         }
@@ -2722,9 +2743,13 @@ async function main() {
           }
           const targetOut = outPath || defaultExportPath(audit.filePath, format);
           try {
-            await audit.flush();
+            await audit.flush({ strict: true });
             const exported = await exportAuditFile(audit.filePath, { format, outputPath: targetOut });
-            log(ui.success('✓') + ` Exported ${exported.count} ${exported.format} ${exported.count === 1 ? 'record' : 'records'} to ${display(exported.outputPath)}`);
+            const warnings = [];
+            if (exported.tornLines) warnings.push(`${exported.tornLines} torn JSONL ${exported.tornLines === 1 ? 'line' : 'lines'} skipped`);
+            if (exported.skippedFiles?.length) warnings.push(`${exported.skippedFiles.length} unreadable ${exported.skippedFiles.length === 1 ? 'file' : 'files'} skipped`);
+            const warnText = warnings.length ? ` (warning: ${warnings.join('; ')})` : '';
+            log(ui.success('✓') + ` Exported ${exported.count} ${exported.format} ${exported.count === 1 ? 'record' : 'records'} to ${display(exported.outputPath)}${warnText}`);
           } catch (error) {
             log(ui.error('Error') + '  ' + display(redact(error.message)));
           }
@@ -2930,6 +2955,7 @@ async function main() {
           }
 
           let resolvedTarget = target;
+          let selectedSessionId = null;
           if (/^#?\d+$/.test(target)) {
             const idx = Number(target.replace(/^#/, ''));
             if (!lastListedSessions.length) {
@@ -2941,12 +2967,14 @@ async function main() {
               continue;
             }
             resolvedTarget = lastListedSessions[idx - 1].filePath;
+            selectedSessionId = lastListedSessions[idx - 1].sessionId || null;
           }
 
           const loaded = await loadAuditSessionContext(resolvedTarget, {
             auditDirs: resumeAuditDirs,
             workspace,
             excludeFile,
+            ...(selectedSessionId ? { sessionId: selectedSessionId } : {}),
           });
           applyResumed(loaded);
         } catch (error) {
@@ -2978,7 +3006,7 @@ async function main() {
         }
         const undone = await session.undoLastTurn();
         if (!undone.undone) {
-          log('  ' + ui.muted('Nothing to undo — no file edits from this session are on the undo stack.'));
+          log('  ' + ui.muted(undone.error || 'Nothing to undo — no file edits from this session are on the undo stack.'));
           continue;
         }
         const summary = undone.files.map(f => `${f.action} ${display(f.path)}`).join(', ');

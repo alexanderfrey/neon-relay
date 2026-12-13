@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CancelledError, display, effortLevels, formatOfflineDuration, formatUsageDetail, formatUsageStats, isCancelled, truncateLabel } from './agent.mjs';
-import { defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext } from './audit.mjs';
+import { defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, sanitizeValue } from './audit.mjs';
 import { compressionThreshold, contextBar } from './context.mjs';
 import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
 import { createTurnQueue } from './queue.mjs';
@@ -129,30 +129,133 @@ export function splitTelegramMarkdown(text, limit = 3500) {
     let piece = remaining.slice(0, cut).trimEnd();
     let rest = remaining.slice(cut).replace(/^\n+/, '');
 
-    // Keep fenced code blocks balanced when splitting across Telegram messages.
-    let openFence = null; // { char, len, info }
-    for (const line of piece.split('\n')) {
-      const m = line.match(/^[ \t]*(`{3,}|~{3,})([^\n]*)$/);
+    // Keep fenced code blocks balanced when splitting across Telegram messages,
+    // while strictly guaranteeing forward progress even on very long fence info strings.
+    const pieceLines = piece.split('\n');
+    let openFence = null; // { char, len, info, openLineIdx }
+    for (let idx = 0; idx < pieceLines.length; idx++) {
+      const m = pieceLines[idx].match(/^[ \t]*(`{3,}|~{3,})([^\n]*)$/);
       if (!m) continue;
       const fence = m[1];
       const info = m[2];
       if (openFence === null) {
         if (fence[0] === '`' && info.includes('`')) continue;
-        openFence = { char: fence[0], len: fence.length, info };
+        openFence = { char: fence[0], len: fence.length, info, openLineIdx: idx };
       } else if (fence[0] === openFence.char && fence.length >= openFence.len && !info.trim()) {
         openFence = null;
       }
     }
     if (openFence !== null) {
-      const marker = openFence.char.repeat(openFence.len);
-      piece += '\n' + marker;
-      rest = marker + openFence.info + '\n' + rest;
+      const hasBodyAfterFence = openFence.openLineIdx < pieceLines.length - 1;
+      if (!hasBodyAfterFence && openFence.openLineIdx > 0) {
+        // Move split before the dangling opening fence so the next chunk starts with it cleanly.
+        const beforeFence = pieceLines.slice(0, openFence.openLineIdx).join('\n').trimEnd();
+        const fenceLineStart = piece.lastIndexOf(pieceLines[openFence.openLineIdx]);
+        if (beforeFence && fenceLineStart > 0) {
+          piece = beforeFence;
+          rest = remaining.slice(fenceLineStart).replace(/^\n+/, '');
+          openFence = null;
+        }
+      }
     }
+    if (openFence !== null) {
+      const marker = openFence.char.repeat(openFence.len);
+      const safeLang = openFence.info.trim().split(/\s+/)[0]?.replace(/[^a-zA-Z0-9_+-]/g, '').slice(0, 20) || '';
+      const compactReopen = marker + (openFence.info.length <= 24 ? openFence.info : safeLang);
+      const candidateRest = compactReopen + '\n' + rest;
+      const hasBodyAfterFence = openFence.openLineIdx < pieceLines.length - 1;
+      if (hasBodyAfterFence && candidateRest.length < remaining.length) {
+        piece += '\n' + marker;
+        rest = candidateRest;
+      } else if (rest.length >= remaining.length) {
+        // Fallback: strictly consume original characters without prepending a reopen marker.
+        const forcedCut = Math.max(1, Math.min(limit, remaining.length));
+        piece = remaining.slice(0, forcedCut);
+        rest = remaining.slice(forcedCut);
+      }
+    } else if (rest.length >= remaining.length) {
+      const forcedCut = Math.max(1, Math.min(limit, remaining.length));
+      piece = remaining.slice(0, forcedCut);
+      rest = remaining.slice(forcedCut);
+    }
+
     if (piece) chunks.push(piece);
     remaining = rest;
   }
   if (remaining) chunks.push(remaining);
   return chunks.filter(Boolean);
+}
+
+// Strictly linear O(n) Markdown link scanner (no quadratic rescanning on malformed brackets or unclosed URLs).
+function replaceMarkdownLinks(input, replacer) {
+  const s = String(input ?? '');
+  if (!s.includes('](')) return s;
+  const lastParenIdx = s.lastIndexOf(')');
+  if (lastParenIdx < 0) return s;
+  let out = '';
+  let outPos = 0;
+  let scanPos = 0;
+  const maxUrlLen = 4096;
+  const maxParenDepth = 16;
+
+  while (scanPos < s.length) {
+    const closeBracket = s.indexOf('](', scanPos);
+    if (closeBracket < 0) break;
+    const urlStart = closeBracket + 2;
+    if (urlStart > lastParenIdx) break;
+
+    if (!s.startsWith('http://', urlStart) && !s.startsWith('https://', urlStart)) {
+      scanPos = urlStart;
+      continue;
+    }
+
+    // Scan backwards from closeBracket - 1 down to outPos, stopping at `]` or `\n`.
+    // Because previous failed closeBracket is itself `]`, each char is visited at most once overall.
+    let openBracket = -1;
+    for (let k = closeBracket - 1; k >= outPos; k--) {
+      const ch = s[k];
+      if (ch === ']' || ch === '\n') break;
+      if (ch === '[') openBracket = k;
+    }
+    if (openBracket < 0 || closeBracket === openBracket + 1) {
+      scanPos = urlStart;
+      continue;
+    }
+
+    let j = urlStart;
+    const urlLimit = Math.min(s.length, urlStart + maxUrlLen);
+    let depth = 0;
+    let closedAt = -1;
+    while (j < urlLimit) {
+      const ch = s[j];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '<' || ch === '>' || ch === '"') break;
+      if (ch === '(') {
+        depth++;
+        if (depth > maxParenDepth) break;
+      } else if (ch === ')') {
+        if (depth === 0) {
+          closedAt = j;
+          break;
+        }
+        depth--;
+      }
+      j++;
+    }
+    if (closedAt <= urlStart) {
+      scanPos = urlStart;
+      continue;
+    }
+
+    const label = s.slice(openBracket + 1, closeBracket);
+    const url = s.slice(urlStart, closedAt);
+    out += s.slice(outPos, openBracket);
+    out += replacer(label, url);
+    outPos = closedAt + 1;
+    scanPos = closedAt + 1;
+  }
+
+  out += s.slice(outPos);
+  return out;
 }
 
 function renderInlineMarkdownHtml(input, { insideBold = false, insideItalic = false } = {}) {
@@ -179,8 +282,8 @@ function renderInlineMarkdownHtml(input, { insideBold = false, insideItalic = fa
     const italic = Boolean(opts.insideItalic);
     let out = segment;
 
-    // 3. Links [label](https://...) with optional balanced parens in URL
-    out = out.replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)/g, (_m, label, url) => {
+    // 3. Links [label](https://...) with optional balanced parens in URL (O(n), ReDoS-free)
+    out = replaceMarkdownLinks(out, (label, url) => {
       const renderedLabel = formatEscaped(label, { insideBold: bold, insideItalic: italic });
       return stash(`<a href="${url.replace(/"/g, '&quot;')}">${renderedLabel}</a>`);
     });
@@ -234,15 +337,17 @@ function parseTableCells(line) {
 }
 
 function plainTableCell(cell) {
-  return cell
-    .replace(/``((?:(?!``)[^\n])+)``/g, '$1')
-    .replace(/`([^`\n]+)`/g, '$1')
-    .replace(/(?<!\*)\*\*\*(?=\S)((?:(?!\*\*\*)[^\n])+?)(?<=\S)\*\*\*(?!\*)/g, '$1')
-    .replace(/(?<!\*)\*\*(?=\S)((?:(?!\*\*)[^\n])+?)(?<=\S)\*\*(?!\*)/g, '$1')
-    .replace(/~~(?=\S)((?:(?!~~)[^\n])+?)(?<=\S)~~/g, '$1')
-    .replace(/(?<![\p{L}\p{N}*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\p{L}\p{N}*])/gu, '$1')
-    .replace(/(?<![\p{L}\p{N}_])_(?![\s_])([^\n]+?)(?<![\s_])_(?![\p{L}\p{N}_])/gu, '$1')
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/(?:[^\s()]+|\([^\s()]*\))+)\)/g, '$1');
+  return replaceMarkdownLinks(
+    cell
+      .replace(/``((?:(?!``)[^\n])+)``/g, '$1')
+      .replace(/`([^`\n]+)`/g, '$1')
+      .replace(/(?<!\*)\*\*\*(?=\S)((?:(?!\*\*\*)[^\n])+?)(?<=\S)\*\*\*(?!\*)/g, '$1')
+      .replace(/(?<!\*)\*\*(?=\S)((?:(?!\*\*)[^\n])+?)(?<=\S)\*\*(?!\*)/g, '$1')
+      .replace(/~~(?=\S)((?:(?!~~)[^\n])+?)(?<=\S)~~/g, '$1')
+      .replace(/(?<![\p{L}\p{N}*])\*(?=\S)([^*\n]+?)(?<=\S)\*(?![\p{L}\p{N}*])/gu, '$1')
+      .replace(/(?<![\p{L}\p{N}_])_(?![\s_])([^\n]+?)(?<![\s_])_(?![\p{L}\p{N}_])/gu, '$1'),
+    label => label,
+  );
 }
 
 function formatTelegramTable(lines) {
@@ -847,6 +952,12 @@ function extractUserPromptText(parts, fallback = '') {
   return out.join('\n').trim() || String(fallback || '').trim();
 }
 
+function extractSteerNotesFromText(text) {
+  const lines = String(text || '').split('\n').map(l => l.trim()).filter(Boolean);
+  if (!lines.length || !lines.every(l => /^\[Mid-turn user steering\]:/i.test(l))) return null;
+  return lines.map(l => l.replace(/^\[Mid-turn user steering\]:\s*/i, '').trim()).filter(Boolean);
+}
+
 export function extractConversationHistory(context) {
   const contents = Array.isArray(context?.contents) ? context.contents : [];
   let summary = '';
@@ -859,9 +970,9 @@ export function extractConversationHistory(context) {
     contents[1]?.role === 'model'
   ) {
     summary = (Array.isArray(contents[1].parts) ? contents[1].parts : [])
-      .filter(p => !p?.thought && typeof p?.text === 'string' && p.text.trim())
-      .map(p => p.text.trim())
-      .join('\n')
+      .filter(p => !p?.thought && typeof p?.text === 'string')
+      .map(p => p.text)
+      .join('')
       .trim();
     startIdx = 2;
   }
@@ -875,6 +986,13 @@ export function extractConversationHistory(context) {
     const isToolResponse = msg?.role === 'user' && parts.some(p => p?.functionResponse);
 
     if (msg?.role === 'user' && !isToolResponse) {
+      const hasMedia = parts.some(p => p?.inlineData);
+      const rawUserText = parts.filter(p => typeof p?.text === 'string').map(p => p.text).join('\n');
+      const standaloneSteers = !hasMedia ? extractSteerNotesFromText(rawUserText) : null;
+      if (standaloneSteers && current) {
+        current.steers.push(...standaloneSteers);
+        continue;
+      }
       if (current) turns.push(current);
       current = {
         index: turns.length + 1,
@@ -889,9 +1007,9 @@ export function extractConversationHistory(context) {
     if (isToolResponse) {
       if (current) {
         for (const p of parts) {
-          if (typeof p?.text === 'string' && p.text.startsWith('[Mid-turn user steering]:')) {
-            const note = p.text.replace(/^\[Mid-turn user steering\]:\s*/i, '').trim();
-            if (note) current.steers.push(note);
+          if (typeof p?.text === 'string') {
+            const notes = extractSteerNotesFromText(p.text);
+            if (notes) current.steers.push(...notes);
           }
         }
       }
@@ -902,17 +1020,18 @@ export function extractConversationHistory(context) {
       if (!current) {
         current = { index: turns.length + 1, user: '', steers: [], tools: [], assistantParts: [] };
       }
-      const textBits = [];
+      let modelText = '';
       for (const p of parts) {
         if (p?.thought) continue;
         if (p?.functionCall?.name) {
           current.tools.push(p.functionCall.name);
-        } else if (typeof p?.text === 'string' && p.text.trim()) {
-          textBits.push(p.text.trim());
+        } else if (typeof p?.text === 'string') {
+          modelText += p.text;
         }
       }
-      if (textBits.length) {
-        current.assistantParts.push(textBits.join('\n'));
+      const trimmed = modelText.trim();
+      if (trimmed) {
+        current.assistantParts.push(trimmed);
       }
     }
   }
@@ -996,6 +1115,7 @@ export function createTelegramRelay({
   maxAttachmentBytes = defaultMaxAttachmentBytes,
   initialFeedbackButtons = false,
   mirrorLocalTurns = true,
+  allowGroupHistory = false,
   externalQueue = null,
   planRunner: externalPlanRunner = null,
   onPhase = null,
@@ -1007,17 +1127,38 @@ export function createTelegramRelay({
   const pendingQuestions = new Map();
   const pendingResumes = new Map();
   let lastListedSessions = [];
-  let lastChatId = null;
+  let lastPrivateChatId = null;
   let feedbackButtons = Boolean(initialFeedbackButtons);
   let activeTaskState = null;
   let activeLocalMirror = null;
+  let mirrorQueue = Promise.resolve();
+  let historyQueue = Promise.resolve();
+
+  function isAuthorizedPrivateChat(chat, userId = null) {
+    if (!chat || chat.id == null) return false;
+    const chatStr = String(chat.id);
+    if (chat.type) {
+      if (chat.type !== 'private') return false;
+      if (!allowedUsers.has(chatStr)) return false;
+      return userId != null ? chatStr === String(userId) : true;
+    }
+    if (typeof chat.id === 'number' && chat.id < 0) return false;
+    if (!allowedUsers.has(chatStr)) return false;
+    return userId != null ? chatStr === String(userId) : true;
+  }
+
+  function recordPrivateChat(chat, userId = null) {
+    if (isAuthorizedPrivateChat(chat, userId)) {
+      lastPrivateChatId = chat.id;
+    }
+  }
 
   function resolveMirrorChatId(explicitChatId = null) {
     if (explicitChatId != null) return explicitChatId;
-    if (lastChatId != null) return lastChatId;
+    if (lastPrivateChatId != null) return lastPrivateChatId;
     if (allowedUsers.size === 1) {
       const only = Number([...allowedUsers][0]);
-      if (Number.isSafeInteger(only)) return only;
+      if (Number.isSafeInteger(only) && only > 0) return only;
     }
     return null;
   }
@@ -1359,7 +1500,7 @@ export function createTelegramRelay({
 
   async function runTask(item, signal) {
     const { chatId } = item;
-    if (chatId) lastChatId = chatId;
+    if (chatId != null) recordPrivateChat({ id: chatId, ...(item.chatType ? { type: item.chatType } : {}) });
     if (!externalQueue) {
       const label = truncateLabel(display(item.label), 80);
       log(`  ${ui.telegram('➤')} ${ui.muted(`#${item.id}`)}${label ? '  ' + ui.muted(label) : ''}`);
@@ -1676,14 +1817,16 @@ export function createTelegramRelay({
     let lastEditAt = 0;
     let pendingEditTimer = null;
     let typingTimer = null;
-    let chain = Promise.resolve();
+    let turnChain = mirrorQueue;
 
     const enqueue = fn => {
-      chain = chain.then(() => {
+      const next = mirrorQueue.then(() => {
         if (mirrorFailed) return;
         return fn();
       }).catch(() => {});
-      return chain;
+      mirrorQueue = next;
+      turnChain = next;
+      return next;
     };
 
     function formatStatusHtml(header = statusHeader) {
@@ -1876,7 +2019,7 @@ export function createTelegramRelay({
         stopTimers();
         if (activeTaskState === taskState) activeTaskState = null;
         if (activeLocalMirror === mirror) activeLocalMirror = null;
-        if (!chatId || mirrorFailed) return chain;
+        if (!chatId || mirrorFailed) return turnChain;
         statusActive = false;
         const secs = ((result.durationMs ?? (Date.now() - taskState.startedAt)) / 1000).toFixed(1);
         const replyText = (result.replyText || '').trim();
@@ -1922,7 +2065,7 @@ export function createTelegramRelay({
         stopTimers();
         if (activeTaskState === taskState) activeTaskState = null;
         if (activeLocalMirror === mirror) activeLocalMirror = null;
-        if (!chatId || mirrorFailed) return chain;
+        if (!chatId || mirrorFailed) return turnChain;
         statusActive = false;
         const reason = error?.message && error.message !== 'Cancelled.' ? ` · ${display(redact(error.message))}` : '';
         statusHeader = `💻 ⛔ ${taskLabel} cancelled${reason}`;
@@ -1944,7 +2087,7 @@ export function createTelegramRelay({
         stopTimers();
         if (activeTaskState === taskState) activeTaskState = null;
         if (activeLocalMirror === mirror) activeLocalMirror = null;
-        if (!chatId || mirrorFailed) return chain;
+        if (!chatId || mirrorFailed) return turnChain;
         statusActive = false;
         const msg = display(redact(error?.message || 'Unknown error'));
         statusHeader = `💻 ❌ ${taskLabel} failed.`;
@@ -1966,7 +2109,7 @@ export function createTelegramRelay({
         if (activeLocalMirror === mirror) activeLocalMirror = null;
       },
       flush() {
-        return chain;
+        return turnChain;
       },
     };
     activeLocalMirror = mirror;
@@ -2029,7 +2172,7 @@ export function createTelegramRelay({
     });
   }
 
-  async function handleSlashCommand(chatId, text) {
+  async function handleSlashCommand(chatId, text, { chat = null, userId = null } = {}) {
     // Strip optional @BotUsername suffix Telegram appends to commands in groups/autocomplete.
     const normalized = text.replace(/^(\/[a-zA-Z0-9_]+)@[a-zA-Z0-9_]+(?=\s|$)/, '$1').trim();
 
@@ -2059,12 +2202,15 @@ export function createTelegramRelay({
         const startedAt = live?.startedAt || q.active?.startedAt || null;
         const elapsedTag = startedAt ? ` (${formatShortElapsed(Date.now() - startedAt)})` : '';
         activeLines.push(`<b>Active:</b> ${srcLabel} · ${idTag}${phaseTag}${elapsedTag}`);
-        const promptLabel = active.label || live?.label || '';
-        if (promptLabel) {
-          activeLines.push(`<i>Prompt:</i> ${escapeHtml(truncateLabel(display(promptLabel), 80))}`);
-        }
-        if (live?.lastStep) {
-          activeLines.push(`<i>Last step:</i> ${escapeHtml(truncateLabel(display(live.lastStep), 90))}`);
+        const canDiscloseDetails = allowGroupHistory || isAuthorizedPrivateChat(chat || { id: chatId }, userId);
+        if (canDiscloseDetails) {
+          const promptLabel = active.label || live?.label || '';
+          if (promptLabel) {
+            activeLines.push(`<i>Prompt:</i> ${escapeHtml(truncateLabel(display(promptLabel), 80))}`);
+          }
+          if (live?.lastStep) {
+            activeLines.push(`<i>Last step:</i> ${escapeHtml(truncateLabel(display(live.lastStep), 90))}`);
+          }
         }
       } else {
         activeLines.push('<b>Active:</b> idle');
@@ -2099,6 +2245,13 @@ export function createTelegramRelay({
 
     const historyCmd = normalized.match(/^\/history(?:\s+([\s\S]+))?$/i);
     if (historyCmd) {
+      if (!allowGroupHistory && !isAuthorizedPrivateChat(chat || { id: chatId }, userId)) {
+        await api.sendMessage(
+          chatId,
+          '🔒 /history is only available in a private chat with the bot to avoid disclosing session history to group members.',
+        );
+        return true;
+      }
       const rawArg = (historyCmd[1] || '').trim().toLowerCase();
       let limit = 10;
       let showAll = false;
@@ -2136,23 +2289,23 @@ export function createTelegramRelay({
       }
       const sections = [`📜 **Conversation History**${headerBits.length ? ` (${headerBits.join(' · ')})` : ''}`];
       if (includeSummary) {
-        sections.push(`**Earlier Summary:**\n${summary}`);
+        sections.push(`**Earlier Summary:**\n${display(redact(summary))}`);
       }
       for (const turn of shownTurns) {
         const turnLines = [];
         if (turn.user) {
-          turnLines.push(`**Turn #${turn.index} — You:**\n${turn.user}`);
+          turnLines.push(`**Turn #${turn.index} — You:**\n${display(redact(turn.user))}`);
         } else {
           turnLines.push(`**Turn #${turn.index}:**`);
         }
         if (turn.steers.length) {
-          turnLines.push(`_Steered: ${turn.steers.join(' · ')}_`);
+          turnLines.push(`_Steered: ${turn.steers.map(s => display(redact(s))).join(' · ')}_`);
         }
         if (turn.tools.length) {
           turnLines.push(`_Tools (${turn.tools.length}): ${formatToolsSummary(turn.tools)}_`);
         }
         if (turn.assistant) {
-          turnLines.push(`**Neon:**\n${turn.assistant}`);
+          turnLines.push(`**Neon:**\n${display(redact(turn.assistant))}`);
         }
         sections.push(turnLines.join('\n\n'));
       }
@@ -2169,15 +2322,20 @@ export function createTelegramRelay({
         const promptPreview = active.label || live?.label || '';
         const inProgressLines = [
           `⏳ **In progress:** ${srcLabel} · Task #${active.id ?? '?'}${phaseTag}${elapsedTag}`,
-          ...(promptPreview ? [`**Prompt:** ${promptPreview}`] : []),
-          ...(live?.lastStep ? [`_Last step: ${live.lastStep}_`] : []),
+          ...(promptPreview ? [`**Prompt:** ${display(redact(promptPreview))}`] : []),
+          ...(live?.lastStep ? [`_Last step: ${display(redact(live.lastStep))}_`] : []),
         ];
         sections.push(inProgressLines.join('\n'));
       }
-      await api.sendMessage(chatId, sections.join('\n\n---\n\n'), {
-        format: 'markdown',
-        disable_notification: true,
-      });
+      const historyPayload = sections.join('\n\n---\n\n');
+      historyQueue = historyQueue
+        .then(() => api.sendMessage(chatId, historyPayload, {
+          format: 'markdown',
+          disable_notification: true,
+        }))
+        .catch(error => {
+          log(`[telegram] History delivery error: ${display(redact(error?.message || String(error)))}`);
+        });
       return true;
     }
 
@@ -2247,6 +2405,7 @@ export function createTelegramRelay({
         await api.sendMessage(chatId, 'Idle · no running or queued tasks.');
       } else {
         const lines = [];
+        const canDiscloseDetails = allowGroupHistory || isAuthorizedPrivateChat(chat || { id: chatId }, userId);
         if (state.active) {
           const live = activeTaskState && (activeTaskState.id == null || activeTaskState.id === state.active.id)
             ? activeTaskState
@@ -2255,11 +2414,13 @@ export function createTelegramRelay({
           const phaseTag = live?.phase ? ` · ${live.phase}` : '';
           const startedAt = live?.startedAt || state.active.startedAt || null;
           const elapsedTag = startedAt ? ` (${formatShortElapsed(Date.now() - startedAt)})` : '';
-          lines.push(`Running (${srcLabel}): Task #${state.active.id}${phaseTag}${elapsedTag} · ${truncateLabel(display(state.active.label), 70)}`);
+          const labelPart = canDiscloseDetails ? ` · ${truncateLabel(display(state.active.label), 70)}` : '';
+          lines.push(`Running (${srcLabel}): Task #${state.active.id}${phaseTag}${elapsedTag}${labelPart}`);
         }
         for (const [i, item] of state.pending.entries()) {
           const srcLabel = formatSourceLabel(item.inputSource || '', { hasChatId: item.chatId !== undefined });
-          lines.push(`Queued #${i + 1} (${srcLabel}): Task #${item.id} · ${truncateLabel(display(item.label), 70)}`);
+          const labelPart = canDiscloseDetails ? ` · ${truncateLabel(display(item.label), 70)}` : '';
+          lines.push(`Queued #${i + 1} (${srcLabel}): Task #${item.id}${labelPart}`);
         }
         await api.sendMessage(chatId, lines.join('\n'));
       }
@@ -2293,6 +2454,13 @@ export function createTelegramRelay({
 
     const resumeCmd = normalized.match(/^\/resume(?:\s+([\s\S]+))?$/i);
     if (resumeCmd) {
+      if (!allowGroupHistory && !isAuthorizedPrivateChat(chat || { id: chatId }, userId)) {
+        await api.sendMessage(
+          chatId,
+          '🔒 /resume is only available in a private chat with the bot to avoid disclosing prior session history to group members.',
+        );
+        return true;
+      }
       const arg = (resumeCmd[1] || '').trim();
       const lower = arg.toLowerCase();
       const dirs = Array.isArray(auditDirs) && auditDirs.length
@@ -2349,6 +2517,7 @@ export function createTelegramRelay({
 
       try {
         let resolvedTarget = arg;
+        let selectedSessionId = null;
         if (/^#?\d+$/.test(arg)) {
           const idx = Number(arg.replace(/^#/, ''));
           if (!lastListedSessions.length) {
@@ -2360,12 +2529,14 @@ export function createTelegramRelay({
             return true;
           }
           resolvedTarget = lastListedSessions[idx - 1].filePath;
+          selectedSessionId = lastListedSessions[idx - 1].sessionId || null;
         }
 
         const loaded = await loadAuditSessionContext(resolvedTarget, {
           auditDirs: dirs,
           workspace: session.workspace || null,
           excludeFile,
+          ...(selectedSessionId ? { sessionId: selectedSessionId } : {}),
         });
         if (typeof session.resumeSession === 'function') {
           session.resumeSession(loaded);
@@ -2448,7 +2619,7 @@ export function createTelegramRelay({
       }
       const res = await session.undoLastTurn();
       if (!res.undone) {
-        await api.sendMessage(chatId, 'Nothing to undo — no file edits from this session are on the undo stack.');
+        await api.sendMessage(chatId, res.error || 'Nothing to undo — no file edits from this session are on the undo stack.');
         return true;
       }
       const list = res.files.map(f => `• ${f.action} <code>${escapeHtml(display(f.path))}</code>`).join('\n');
@@ -2458,6 +2629,13 @@ export function createTelegramRelay({
 
     const bgCmd = normalized.match(/^\/bg(?:\s+(\S+)(?:\s+(\S+))?)?$/i);
     if (bgCmd) {
+      if (!allowGroupHistory && !isAuthorizedPrivateChat(chat || { id: chatId }, userId)) {
+        await api.sendMessage(
+          chatId,
+          '🔒 /bg is only available in a private chat with the bot to avoid disclosing background job commands or logs to group members.',
+        );
+        return true;
+      }
       if (typeof session.getBackgroundJobs !== 'function') {
         await api.sendMessage(chatId, 'Background process tracking is unavailable in this session.');
         return true;
@@ -2714,6 +2892,13 @@ export function createTelegramRelay({
     if (planCmd) {
       const { action, arg } = parsePlanCommand(planCmd[1] || '');
       if (action === 'status') {
+        if (!allowGroupHistory && !isAuthorizedPrivateChat(chat || { id: chatId }, userId)) {
+          await api.sendMessage(
+            chatId,
+            '🔒 /plan status is only available in a private chat with the bot to avoid disclosing workspace plans to group members.',
+          );
+          return true;
+        }
         const plan = await readPlanFile(session.workspace);
         await api.sendMessage(chatId, formatPlanHtml(plan, planRunner.snapshot()), { format: 'html' });
         return true;
@@ -2785,7 +2970,7 @@ export function createTelegramRelay({
         }
         turnQueue.enqueue({
           chatId,
-          label: `Edit plan: ${truncateLabel(arg, 60)}`,
+          label: `Edit plan: ${truncateLabel(sanitizeValue(redact(arg)), 60)}`,
           parts: [{ text: buildPlanEditPrompt({ note: arg }) }],
           inputSource: 'telegram',
         });
@@ -2795,7 +2980,7 @@ export function createTelegramRelay({
       const existing = await readPlanFile(session.workspace);
       turnQueue.enqueue({
         chatId,
-        label: arg ? `Draft plan: ${truncateLabel(arg, 60)}` : 'Draft action plan',
+        label: arg ? `Draft plan: ${truncateLabel(sanitizeValue(redact(arg)), 60)}` : 'Draft action plan',
         parts: [{ text: buildPlanDraftPrompt({ goal: arg, existingPlan: existing }) }],
         inputSource: 'telegram',
       });
@@ -2843,8 +3028,23 @@ export function createTelegramRelay({
           await api.sendMessage(chatId, 'Use /audit tag <label> [note] or /audit note <text>.');
           return true;
         }
-        const targetTurnId = audit.stats().lastTurnId;
-        audit.record('turn.annotation', { turnId: targetTurnId, label, note: note || null }, targetTurnId !== null ? { turnId: targetTurnId } : {});
+        const st = audit.stats();
+        if (st.paused) {
+          await api.sendMessage(chatId, 'Audit logging is paused — run /audit on before tagging.');
+          return true;
+        }
+        const targetTurnId = st.lastCompletedTurnId ?? st.lastTurnId;
+        const recorded = audit.record('turn.annotation', { turnId: targetTurnId, label, note: note || null }, targetTurnId !== null ? { turnId: targetTurnId } : {});
+        if (!recorded) {
+          await api.sendMessage(chatId, 'Could not record audit annotation.');
+          return true;
+        }
+        try {
+          if (typeof audit.flush === 'function') await audit.flush({ strict: true });
+        } catch (error) {
+          await api.sendMessage(chatId, `❌ Failed to save audit annotation: ${display(redact(error.message))}`);
+          return true;
+        }
         await api.sendMessage(chatId, `✓ Tagged ${targetTurnId !== null ? 'turn #' + targetTurnId : 'session'} as "${label}"${note ? ' · ' + note : ''}.`);
         return true;
       }
@@ -2854,9 +3054,13 @@ export function createTelegramRelay({
         const format = validFormats.has(requested) ? requested : 'trajectories';
         const targetOut = defaultExportPath(audit.filePath, format);
         try {
-          await audit.flush();
+          await audit.flush({ strict: true });
           const exported = await exportAuditFile(audit.filePath, { format, outputPath: targetOut });
-          await api.sendMessage(chatId, `✓ Exported ${exported.count} ${exported.format} ${exported.count === 1 ? 'record' : 'records'} to ${display(exported.outputPath)}`);
+          const warnings = [];
+          if (exported.tornLines) warnings.push(`${exported.tornLines} torn JSONL ${exported.tornLines === 1 ? 'line' : 'lines'} skipped`);
+          if (exported.skippedFiles?.length) warnings.push(`${exported.skippedFiles.length} unreadable ${exported.skippedFiles.length === 1 ? 'file' : 'files'} skipped`);
+          const warnText = warnings.length ? ` (warning: ${warnings.join('; ')})` : '';
+          await api.sendMessage(chatId, `✓ Exported ${exported.count} ${exported.format} ${exported.count === 1 ? 'record' : 'records'} to ${display(exported.outputPath)}${warnText}`);
         } catch (error) {
           await api.sendMessage(chatId, `❌ Export failed: ${display(redact(error.message))}`);
         }
@@ -2877,8 +3081,8 @@ export function createTelegramRelay({
       await api.answerCallbackQuery(queryId, 'Unauthorized.');
       return;
     }
-    if (query.message?.chat?.id != null) {
-      lastChatId = query.message.chat.id;
+    if (query.message?.chat) {
+      recordPrivateChat(query.message.chat, userId);
     }
 
     const data = String(query.data || '');
@@ -3063,6 +3267,7 @@ export function createTelegramRelay({
           auditDirs: dirs,
           workspace: session.workspace || null,
           excludeFile: audit?.enabled ? audit.filePath : null,
+          ...(chosen.sessionId ? { sessionId: chosen.sessionId } : {}),
         });
         if (typeof session.resumeSession === 'function') {
           session.resumeSession(loaded);
@@ -3117,11 +3322,11 @@ export function createTelegramRelay({
       await api.sendMessage(chatId, `Unauthorized. (Your user ID: ${userId})`);
       return;
     }
-    lastChatId = chatId;
+    recordPrivateChat(message.chat, userId);
 
     const text = (message.text || '').trim();
     if (text.startsWith('/')) {
-      const handled = await handleSlashCommand(chatId, text);
+      const handled = await handleSlashCommand(chatId, text, { chat: message.chat, userId });
       if (handled) return;
     }
 
@@ -3289,6 +3494,10 @@ export function createTelegramRelay({
     }
   }
 
+  async function flushOutbound() {
+    await Promise.allSettled([mirrorQueue, historyQueue]);
+  }
+
   async function shutdown() {
     activeLocalMirror?.cleanup?.();
     activeLocalMirror = null;
@@ -3304,6 +3513,7 @@ export function createTelegramRelay({
       session.bgCompactor.cancel();
       reviewer?.cancel();
     }
+    await Promise.race([flushOutbound(), delay(3000)]);
   }
 
   function isIdle() {
@@ -3350,6 +3560,7 @@ export function createTelegramRelay({
     onTaskCancelled,
     onTaskError,
     turnQueue,
+    flushOutbound,
     shutdown,
     pendingApprovals,
     pendingQuestions,

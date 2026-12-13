@@ -24,30 +24,40 @@ export async function readGeminiStream(response, onText, onUsage) {
   if (!response.body) throw Error('Gemini returned an empty stream.');
   const content = { role: 'model', parts: [] };
   let finishReason;
-  for await (const event of events(response.body)) {
-    if (event.error) throw Error(event.error.message || 'Gemini stream failed.');
-    if (event.promptFeedback?.blockReason) throw Error('Gemini blocked the prompt: ' + event.promptFeedback.blockReason);
-    if (event.usageMetadata) onUsage?.(event.usageMetadata);
-    const candidate = event.candidates?.[0];
-    for (const part of candidate?.content?.parts || []) {
-      content.parts.push(part); // Replay signatures, thoughts and calls in their original order.
-      if (part.text && !part.thought) onText(part.text);
+  const attachPartial = error => {
+    if (content.parts.length) error.partialContent = content;
+    if (finishReason) error.finishReason = finishReason;
+    return error;
+  };
+  try {
+    for await (const event of events(response.body)) {
+      if (event.error) throw attachPartial(Error(event.error.message || 'Gemini stream failed.'));
+      if (event.promptFeedback?.blockReason) throw attachPartial(Error('Gemini blocked the prompt: ' + event.promptFeedback.blockReason));
+      if (event.usageMetadata) onUsage?.(event.usageMetadata);
+      const candidate = event.candidates?.[0];
+      for (const part of candidate?.content?.parts || []) {
+        content.parts.push(part); // Replay signatures, thoughts and calls in their original order.
+        if (part.text && !part.thought) onText(part.text);
+      }
+      if (candidate?.finishReason) finishReason = candidate.finishReason;
     }
-    if (candidate?.finishReason) finishReason = candidate.finishReason;
+  } catch (error) {
+    throw attachPartial(error);
   }
-  if (!finishReason) throw Error('Gemini stream ended before the response was complete.');
+  if (!finishReason) throw attachPartial(Error('Gemini stream ended before the response was complete.'));
   if (finishReason === 'MAX_TOKENS') {
     const hasToolCalls = content.parts.some(p => p?.functionCall);
     const hasVisibleText = content.parts.some(p => !p?.thought && typeof p?.text === 'string' && p.text);
     if (hasToolCalls || !hasVisibleText) {
-      throw Error('Gemini stopped with ' + finishReason);
+      throw attachPartial(Error('Gemini stopped with ' + finishReason));
     }
     content.finishReason = 'MAX_TOKENS';
     content.truncated = true;
     return content;
   }
-  if (finishReason !== 'STOP') throw Error('Gemini stopped with ' + finishReason);
+  if (finishReason !== 'STOP') throw attachPartial(Error('Gemini stopped with ' + finishReason));
   if (!content.parts.length) throw Error('Gemini returned no content.');
+  Object.defineProperty(content, 'finishReason', { value: finishReason, enumerable: false, configurable: true });
   return content;
 }
 

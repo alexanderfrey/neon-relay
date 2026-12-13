@@ -1926,7 +1926,7 @@ export function groupToolCalls(calls, { parallelizeWrites = false } = {}) {
   return batches.map(({ parallel, items }) => ({ parallel, items }));
 }
 
-export async function executeToolCalls(calls, runOne, { signal, onBatchStart, onError, isCancelled, shouldInterrupt = null, interruptReason = 'Skipped because the user sent mid-turn steering guidance — follow the new user guidance below.', log = console.error, parallelizeWrites = false } = {}) {
+export async function executeToolCalls(calls, runOne, { signal, onBatchStart, onError, onSkipped, isCancelled, shouldInterrupt = null, interruptReason = 'Skipped because the user sent mid-turn steering guidance — follow the new user guidance below.', log = console.error, parallelizeWrites = false } = {}) {
   const results = new Array(calls.length);
   const batches = groupToolCalls(calls, { parallelizeWrites });
   for (let b = 0; b < batches.length; b++) {
@@ -1935,7 +1935,9 @@ export async function executeToolCalls(calls, runOne, { signal, onBatchStart, on
     if (b > 0 && typeof shouldInterrupt === 'function' && shouldInterrupt()) {
       for (let rest = b; rest < batches.length; rest++) {
         for (const item of batches[rest].items) {
-          results[item.index] = { skipped: true, reason: interruptReason };
+          const skippedResult = { skipped: true, reason: interruptReason };
+          results[item.index] = skippedResult;
+          onSkipped?.(item.call, item.index, skippedResult);
         }
       }
       break;

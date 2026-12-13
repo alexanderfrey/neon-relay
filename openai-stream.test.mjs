@@ -501,3 +501,75 @@ test('toOpenAiMessages preserves multimodal inlineData attached alongside functi
   assert.equal(messages[4].content[1].image_url.url, 'data:image/png;base64,QUJD');
 });
 
+test('readOpenAiStream captures reasoning_details summaries, merges indexless repeated-id tool chunks, preserves long raw malformed args, and attaches partialContent on drop', async () => {
+  // 1. OpenRouter reasoning_details[].summary + indexless repeated-id continuation + repeated name
+  const res = makeOpenAiSse([
+    {
+      choices: [{
+        delta: {
+          reasoning_details: [{ type: 'reasoning.summary', id: 'rs_1', summary: 'Check config first. ' }],
+        },
+      }],
+    },
+    {
+      choices: [{
+        delta: {
+          reasoning_details: [{ type: 'reasoning.summary', id: 'rs_1', summary: 'Then read file.' }],
+          tool_calls: [{ id: 'call_rep', function: { name: 'read_file', arguments: '{"path":' } }],
+        },
+      }],
+    },
+    {
+      choices: [{
+        delta: {
+          tool_calls: [{ id: 'call_rep', function: { name: 'read_file', arguments: '"README.md"}' } }],
+        },
+        finish_reason: 'tool_calls',
+      }],
+    },
+    '[DONE]',
+  ]);
+  const out = await readOpenAiStream(res, () => {}, () => {});
+  assert.equal(out.parts[0].thought, true);
+  assert.equal(out.parts[0].text, 'Check config first. Then read file.');
+  assert.equal(out.reasoningDetails.length, 1);
+  assert.equal(out.reasoningDetails[0].summary, 'Check config first. Then read file.');
+  assert.deepEqual(out.parts[1], {
+    functionCall: { id: 'call_rep', name: 'read_file', args: { path: 'README.md' } },
+  });
+
+  // 2. Malformed JSON arguments > 500 chars are preserved without 500-char truncation
+  const bigBadJson = '{"payload":"' + 'x'.repeat(1200);
+  const badRes = makeOpenAiSse([
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c_bad', function: { name: 'write_file', arguments: bigBadJson } }] }, finish_reason: 'tool_calls' }] },
+    '[DONE]',
+  ]);
+  const badOut = await readOpenAiStream(badRes, () => {}, () => {});
+  assert.equal(badOut.parts[0].functionCall.rawArgs, bigBadJson);
+  assert.ok(badOut.parts[0].functionCall.invalidArgsError);
+
+  // 3. Premature EOF attaches partialContent with streamed thoughts and visible text
+  const dropRes = makeOpenAiSse([
+    { choices: [{ delta: { reasoning: 'Thinking...' } }] },
+    { choices: [{ delta: { content: 'Halfway answer' } }] },
+  ]);
+  await assert.rejects(
+    readOpenAiStream(dropRes, () => {}, () => {}),
+    err => {
+      assert.ok(err.partialContent);
+      assert.equal(err.partialContent.parts[0].text, 'Thinking...');
+      assert.equal(err.partialContent.parts[1].text, 'Halfway answer');
+      return true;
+    },
+  );
+
+  // 4. Oversized malformed UTF-8 JSON arguments are truncated by byte budget and marked rawTruncated: true
+  const multiByteBadJson = '{"emoji":"' + '😀'.repeat(20000);
+  const bigBadRes = makeOpenAiSse([
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c_mb', function: { name: 'write_file', arguments: multiByteBadJson } }] }, finish_reason: 'tool_calls' }] },
+    '[DONE]',
+  ]);
+  const bigBadOut = await readOpenAiStream(bigBadRes, () => {}, () => {});
+  assert.equal(bigBadOut.parts[0].functionCall.rawTruncated, true);
+  assert.ok(Buffer.byteLength(bigBadOut.parts[0].functionCall.rawArgs, 'utf8') <= 65536);
+});

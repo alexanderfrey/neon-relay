@@ -58,3 +58,22 @@ test('redacts a key across chunks while streaming ordinary text immediately', ()
   reply.finish();
   assert.equal(output, 'hello [redacted]!\n');
 });
+
+test('readGeminiStream attaches partialContent and finishReason when a stream is interrupted or stops on MAX_TOKENS with tool calls', async () => {
+  const sseBody = [
+    `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ thought: true, text: 'Plan A' }, { text: 'Partial visible' }] } }] })}\n\n`,
+    `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ functionCall: { name: 'read_file', args: { path: 'a.txt' } } }] }, finishReason: 'MAX_TOKENS' }] })}\n\n`,
+  ].join('');
+  const response = new Response(sseBody, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  await assert.rejects(
+    readGeminiStream(response, () => {}, () => {}),
+    err => {
+      assert.equal(err.finishReason, 'MAX_TOKENS');
+      assert.ok(err.partialContent);
+      assert.equal(err.partialContent.parts.length, 3);
+      assert.equal(err.partialContent.parts[0].text, 'Plan A');
+      assert.equal(err.partialContent.parts[1].text, 'Partial visible');
+      return true;
+    },
+  );
+});

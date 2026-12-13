@@ -59,18 +59,26 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
   let prunedCount = 0;
   let bytesSaved = 0;
   let changed = false;
+  const prunedItems = [];
+  const toolOccurrenceCounter = new Map();
+  let inlineMediaOccurrence = 0;
 
+  const auditPausedSym = Symbol.for('neon.auditPaused');
   const nextContents = contents.map((msg, msgIdx) => {
-    if (msgIdx >= protectedStartIdx) return msg;
-    if (msg?.role !== 'user' || !Array.isArray(msg.parts)) return msg;
-    if (!msg.parts.some(p => p?.functionResponse)) return msg;
+    if (msg?.role === 'user' && Array.isArray(msg.parts) && msg.parts.some(p => p?.functionResponse)) {
+      if (msgIdx >= protectedStartIdx) return msg;
+    } else {
+      return msg;
+    }
 
+    const isPausedMsg = Boolean(msg[auditPausedSym]);
     const prevCalls = callArgsByMsgIdx.get(msgIdx - 1) || [];
     let callCursor = 0;
     let msgChanged = false;
 
-    const nextParts = msg.parts.map(part => {
+    const nextParts = msg.parts.map((part, partIndex) => {
       if (part?.inlineData?.data) {
+        const mediaIdx = inlineMediaOccurrence++;
         const mime = String(part.inlineData.mimeType || 'application/octet-stream');
         const rawBytes = Buffer.byteLength(part.inlineData.data, 'base64');
         const stub = `[pruned (older turn): inline media ${mime} (${rawBytes.toLocaleString('en-US')} bytes) — re-read with read_file if needed]`;
@@ -79,12 +87,17 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
         bytesSaved += saved;
         prunedCount++;
         msgChanged = true;
+        if (!isPausedMsg) {
+          prunedItems.push({ messageIndex: msgIdx, partIndex, mediaOccurrenceIndex: mediaIdx, kind: 'inlineData', mimeType: mime, replacement: stub });
+        }
         return { text: stub };
       }
       const fr = part?.functionResponse;
       if (!fr || !fr.response || typeof fr.response !== 'object') return part;
       const callInfo = (fr.id && callArgsById.get(fr.id)) || prevCalls[callCursor++] || null;
       const name = fr.name || callInfo?.name || '';
+      const toolOccurrenceIndex = toolOccurrenceCounter.get(name) || 0;
+      toolOccurrenceCounter.set(name, toolOccurrenceIndex + 1);
       const resp = fr.response;
       if (resp._pruned) return part;
 
@@ -103,11 +116,15 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
             bytesSaved += saved;
             prunedCount++;
             msgChanged = true;
+            const nextResp = { ...resp, text: stub, _pruned: true };
+            if (!isPausedMsg) {
+              prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr.id || null, tool: name, response: nextResp });
+            }
             return {
               ...part,
               functionResponse: {
                 ...fr,
-                response: { ...resp, text: stub, _pruned: true },
+                response: nextResp,
               },
             };
           }
@@ -125,11 +142,15 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
             bytesSaved += saved;
             prunedCount++;
             msgChanged = true;
+            const nextResp = { ...resp, content: stub, _pruned: true };
+            if (!isPausedMsg) {
+              prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr.id || null, tool: name, response: nextResp });
+            }
             return {
               ...part,
               functionResponse: {
                 ...fr,
-                response: { ...resp, content: stub, _pruned: true },
+                response: nextResp,
               },
             };
           }
@@ -161,6 +182,9 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
           bytesSaved += localSaved;
           prunedCount++;
           msgChanged = true;
+          if (!isPausedMsg) {
+            prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr.id || null, tool: name, response: nextResp });
+          }
           return { ...part, functionResponse: { ...fr, response: nextResp } };
         }
         return part;
@@ -178,6 +202,9 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
             bytesSaved += saved;
             prunedCount++;
             msgChanged = true;
+            if (!isPausedMsg) {
+              prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr.id || null, tool: name, response: nextResp });
+            }
             return { ...part, functionResponse: { ...fr, response: nextResp } };
           }
         }
@@ -194,7 +221,7 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
   });
 
   if (!changed) {
-    return { context, prunedCount: 0, bytesSaved: 0 };
+    return { context, prunedCount: 0, bytesSaved: 0, prunedItems: [] };
   }
 
   const savedTokens = Math.floor(bytesSaved / 4);
@@ -205,7 +232,7 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
     upperBound: Math.max(0, context.upperBound - savedTokens),
     estimated: true,
   };
-  return { context: nextContext, prunedCount, bytesSaved };
+  return { context: nextContext, prunedCount, bytesSaved, prunedItems };
 }
 
 export function emptyContext() {
@@ -310,7 +337,7 @@ export async function compressIfNeeded(context, { count, summarize, onCompressed
   ];
   const tokens = await count(contents);
   if (tokens >= context.tokens) throw Error('The summary did not reduce context size.');
-  onCompressed(context.tokens, tokens, summary);
+  onCompressed(context.tokens, tokens, summary, { keptCount: plan.keep.length, keptMessages: plan.keep });
   return { contents, tokens, upperBound: tokens, estimated: false, hasSummary: true };
 }
 
