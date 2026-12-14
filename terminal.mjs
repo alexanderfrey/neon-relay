@@ -1350,7 +1350,7 @@ export function createStatusBar(output, initialContext, options = {}) {
   };
 }
 
-function displayWidth(text) {
+export function displayWidth(text) {
   const plain = stripVTControlCharacters(text);
   let width = 0;
   for (const ch of plain) {
@@ -1360,6 +1360,8 @@ function displayWidth(text) {
       continue;
     }
     if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) continue;
+    // Combining diacritical marks (e.g. math accents \hat, \tilde, \bar, \vec) occupy 0 terminal columns.
+    if ((cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x20d0 && cp <= 0x20ff)) continue;
     if (
       cp >= 0x1100 && (
         cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
@@ -2767,6 +2769,570 @@ function highlightCodeLine(line, lang, c) {
   });
 }
 
+const LATEX_MATH_SYMBOLS = {
+  // Greek lowercase
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ϵ', varepsilon: 'ε',
+  zeta: 'ζ', eta: 'η', theta: 'θ', vartheta: 'ϑ', iota: 'ι', kappa: 'κ', varkappa: 'ϰ',
+  lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', omicron: 'ο', pi: 'π', varpi: 'ϖ',
+  rho: 'ρ', varrho: 'ϱ', sigma: 'σ', varsigma: 'ς', tau: 'τ', upsilon: 'υ',
+  phi: 'ϕ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
+  // Greek uppercase
+  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π',
+  Sigma: 'Σ', Upsilon: 'Υ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+  // Arrows
+  Rightarrow: '⇒', Leftarrow: '⇐', Leftrightarrow: '⇔', implies: '⟹', iff: '⟺',
+  Longleftarrow: '⟸', Longrightarrow: '⟹', Longleftrightarrow: '⟺',
+  to: '→', rightarrow: '→', gets: '←', leftarrow: '←', leftrightarrow: '↔',
+  longleftarrow: '⟵', longrightarrow: '⟶', longleftrightarrow: '⟷',
+  mapsto: '↦', longmapsto: '⟼', hookrightarrow: '↪', hookleftarrow: '↩',
+  twoheadrightarrow: '↠', rightharpoonup: '⇀', uparrow: '↑', downarrow: '↓',
+  updownarrow: '↕', Uparrow: '⇑', Downarrow: '⇓', nearrow: '↗', searrow: '↘',
+  nwarrow: '↖', swarrow: '↙', leadsto: '↝',
+  // Relations & order
+  cong: '≅', ncong: '≇', simeq: '≃', sim: '∼', nsim: '≁', equiv: '≡',
+  approx: '≈', propto: '∝', neq: '≠', ne: '≠', le: '≤', leq: '≤',
+  ge: '≥', geq: '≥', ll: '≪', gg: '≫', prec: '≺', preceq: '≼',
+  succ: '≻', succeq: '≽', doteq: '≐', asymp: '≍', bowtie: '⋈',
+  // Logic & sets
+  forall: '∀', exists: '∃', nexists: '∄', neg: '¬', lnot: '¬',
+  land: '∧', wedge: '∧', lor: '∨', vee: '∨', top: '⊤', bot: '⊥',
+  vdash: '⊢', dashv: '⊣', models: '⊨', vDash: '⊨', therefore: '∴', because: '∵',
+  in: '∈', notin: '∉', ni: '∋', owns: '∋',
+  subset: '⊂', subseteq: '⊆', subsetneq: '⊊', supset: '⊃', supseteq: '⊇',
+  supsetneq: '⊋', nsubseteq: '⊈', nsupseteq: '⊉',
+  cup: '∪', cap: '∩', uplus: '⊎', sqcup: '⊔', sqcap: '⊓', sqsubseteq: '⊑',
+  setminus: '∖', smallsetminus: '∖', emptyset: '∅', varnothing: '∅',
+  // Algebra, group theory & binary ops
+  triangleleft: '◁', trianglelefteq: '⊴', triangleright: '▷', trianglerighteq: '⊵',
+  rtimes: '⋊', ltimes: '⋉', oplus: '⊕', otimes: '⊗', odot: '⊙', ominus: '⊖', oslash: '⊘',
+  circ: '∘', bullet: '•', cdot: '·', cdots: '⋯', ldots: '…', dots: '…',
+  vdots: '⋮', ddots: '⋱', times: '×', div: '÷', pm: '±', mp: '∓',
+  dagger: '†', ddagger: '‡', star: '⋆', ast: '∗', wr: '≀',
+  perp: '⊥', parallel: '∥', mid: '∣', nmid: '∤', divides: '∣',
+  // Calculus & special symbols
+  partial: '∂', nabla: '∇', infty: '∞', hbar: 'ℏ', ell: 'ℓ',
+  Re: 'ℜ', Im: 'ℑ', aleph: 'ℵ', wp: '℘', angle: '∠', measuredangle: '∡',
+  degree: '°', prime: '′', square: '□', blacksquare: '■', triangle: '△',
+  diamond: '⋄', lozenge: '◊', flat: '♭', natural: '♮', sharp: '♯',
+  // Big operators
+  sum: '∑', prod: '∏', coprod: '∐', int: '∫', iint: '∬', iiint: '∭', oint: '∮',
+  bigcup: '⋃', bigcap: '⋂', bigoplus: '⨁', bigotimes: '⨂', bigodot: '⨀',
+  bigvee: '⋁', bigwedge: '⋀', bigsqcup: '⨆',
+  // Delimiters
+  langle: '⟨', rangle: '⟩', lfloor: '⌊', rfloor: '⌋', lceil: '⌈', rceil: '⌉',
+  lVert: '‖', rVert: '‖', Vert: '‖', lvert: '|', rvert: '|', vert: '|',
+  backslash: '\\', lbrace: '{', rbrace: '}',
+  // Standard named operators
+  sin: 'sin', cos: 'cos', tan: 'tan', cot: 'cot', sec: 'sec', csc: 'csc',
+  arcsin: 'arcsin', arccos: 'arccos', arctan: 'arctan',
+  sinh: 'sinh', cosh: 'cosh', tanh: 'tanh', coth: 'coth',
+  exp: 'exp', log: 'log', ln: 'ln', lg: 'lg',
+  lim: 'lim', limsup: 'lim sup', liminf: 'lim inf', sup: 'sup', inf: 'inf',
+  max: 'max', min: 'min', arg: 'arg', argmax: 'argmax', argmin: 'argmin',
+  det: 'det', dim: 'dim', ker: 'ker', coker: 'coker', im: 'im', rank: 'rank',
+  tr: 'tr', Tr: 'Tr', Pr: 'Pr', deg: 'deg', gcd: 'gcd', lcm: 'lcm',
+  hom: 'hom', Hom: 'Hom', End: 'End', Aut: 'Aut', Gal: 'Gal', Spec: 'Spec',
+  GL: 'GL', SL: 'SL', SO: 'SO', SU: 'SU', Sp: 'Sp', Rep: 'Rep',
+  mod: 'mod', bmod: 'mod',
+};
+
+const LATEX_NEGATED_RELATIONS = {
+  '=': '≠', in: '∉', equiv: '≢', subset: '⊄', subseteq: '⊈',
+  supset: '⊅', supseteq: '⊉', cong: '≇', sim: '≁', approx: '≉',
+  simeq: '≄', mid: '∤', parallel: '∦', '<': '≮', '>': '≯',
+  le: '≰', leq: '≰', ge: '≱', geq: '≱',
+};
+
+const LATEX_BLACKBOARD = {
+  A: '𝔸', B: '𝔹', C: 'ℂ', D: '𝔻', E: '𝔼', F: '𝔽', G: '𝔾', H: 'ℍ', I: '𝕀',
+  J: '𝕁', K: '𝕂', L: '𝕃', M: '𝕄', N: 'ℕ', O: '𝕆', P: 'ℙ', Q: 'ℚ', R: 'ℝ',
+  S: '𝕊', T: '𝕋', U: '𝕌', V: '𝕍', W: '𝕎', X: '𝕏', Y: '𝕐', Z: 'ℤ',
+  k: '𝕜',
+  0: '𝟘', 1: '𝟙', 2: '𝟚', 3: '𝟛', 4: '𝟜', 5: '𝟝', 6: '𝟞', 7: '𝟟', 8: '𝟠', 9: '𝟡',
+};
+
+const LATEX_MATHCAL = {
+  A: '𝒜', B: 'ℬ', C: '𝒞', D: '𝒟', E: 'ℰ', F: 'ℱ', G: '𝒢', H: 'ℋ', I: 'ℐ',
+  J: '𝒥', K: '𝒦', L: 'ℒ', M: 'ℳ', N: '𝒩', O: '𝒪', P: '𝒫', Q: '𝒬', R: 'ℛ',
+  S: '𝒮', T: '𝒯', U: '𝒰', V: '𝒱', W: '𝒲', X: '𝒳', Y: '𝒴', Z: '𝒵',
+};
+
+const LATEX_MATHFRAK = {
+  A: '𝔄', B: '𝔅', C: 'ℭ', D: '𝔇', E: '𝔈', F: '𝔉', G: '𝔊', H: 'ℌ', I: 'ℑ',
+  J: '𝔍', K: '𝔎', L: '𝔏', M: '𝔐', N: '𝔑', O: '𝔒', P: '𝔓', Q: '𝔔', R: 'ℜ',
+  S: '𝔖', T: '𝔗', U: '𝔘', V: '𝔙', W: '𝔚', X: '𝔛', Y: '𝔜', Z: 'ℨ',
+  a: '𝔞', b: '𝔟', c: '𝔠', d: '𝔡', e: '𝔢', f: '𝔣', g: '𝔤', h: '𝔥', i: '𝔦',
+  j: '𝔧', k: '𝔨', l: '𝔩', m: '𝔪', n: '𝔫', o: '𝔬', p: '𝔭', q: '𝔮', r: '𝔯',
+  s: '𝔰', t: '𝔱', u: '𝔲', v: '𝔳', w: '𝔴', x: '𝔵', y: '𝔶', z: '𝔷',
+};
+
+const LATEX_SUPERSCRIPT = {
+  0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹',
+  '+': '⁺', '-': '⁻', '−': '⁻', '=': '⁼', '(': '⁽', ')': '⁾',
+  a: 'ᵃ', b: 'ᵇ', c: 'ᶜ', d: 'ᵈ', e: 'ᵉ', f: 'ᶠ', g: 'ᵍ', h: 'ʰ', i: 'ⁱ',
+  j: 'ʲ', k: 'ᵏ', l: 'ˡ', m: 'ᵐ', n: 'ⁿ', o: 'ᵒ', p: 'ᵖ', r: 'ʳ', s: 'ˢ',
+  t: 'ᵗ', u: 'ᵘ', v: 'ᵛ', w: 'ʷ', x: 'ˣ', y: 'ʸ', z: 'ᶻ',
+  A: 'ᴬ', B: 'ᴮ', D: 'ᴰ', E: 'ᴱ', G: 'ᴳ', H: 'ᴴ', I: 'ᴵ', J: 'ᴶ', K: 'ᴷ',
+  L: 'ᴸ', M: 'ᴹ', N: 'ᴺ', O: 'ᴼ', P: 'ᴾ', R: 'ᴿ', T: 'ᵀ', U: 'ᵁ', V: 'ⱽ', W: 'ᵂ',
+  '†': '†', '‡': '‡', '′': '′', '°': '°', '∗': '*', '*': '*', '⊤': 'ᵀ', '⊥': '⊥',
+};
+
+const LATEX_SUBSCRIPT = {
+  0: '₀', 1: '₁', 2: '₂', 3: '₃', 4: '₄', 5: '₅', 6: '₆', 7: '₇', 8: '₈', 9: '₉',
+  '+': '₊', '-': '₋', '−': '₋', '=': '₌', '(': '₍', ')': '₎',
+  a: 'ₐ', e: 'ₑ', h: 'ₕ', i: 'ᵢ', j: 'ⱼ', k: 'ₖ', l: 'ₗ', m: 'ₘ', n: 'ₙ',
+  o: 'ₒ', p: 'ₚ', r: 'ᵣ', s: 'ₛ', t: 'ₜ', u: 'ᵤ', v: 'ᵥ', x: 'ₓ',
+  β: 'ᵦ', γ: 'ᵧ', ρ: 'ᵨ', φ: 'ᵩ', ϕ: 'ᵩ', χ: 'ᵪ',
+};
+
+const LATEX_COMBINING_ACCENTS = {
+  hat: '\u0302', widehat: '\u0302',
+  tilde: '\u0303', widetilde: '\u0303',
+  bar: '\u0304', overline: '\u0304',
+  vec: '\u20D7', dot: '\u0307', ddot: '\u0308',
+  acute: '\u0301', grave: '\u0300', check: '\u030C', breve: '\u0306',
+};
+
+const LATEX_SIZING_MODIFIERS = new Set([
+  'left', 'right', 'big', 'Big', 'bigg', 'Bigg', 'bigl', 'bigr', 'Bigl', 'Bigr',
+  'biggl', 'biggr', 'Biggl', 'Biggr', 'middle', 'displaystyle', 'textstyle',
+  'scriptstyle', 'scriptscriptstyle', 'limits', 'nolimits', 'mathrel', 'mathbin',
+  'mathord', 'mathop', 'mathopen', 'mathclose',
+]);
+
+function mapUnicodeAlphabet(str, table) {
+  let out = '';
+  for (const ch of str) out += table[ch] ?? ch;
+  return out;
+}
+
+function tryConvertScript(rendered, map, marker) {
+  const plain = stripVTControlCharacters(rendered).trim();
+  if (!plain) return '';
+  let converted = '';
+  let allMapped = true;
+  for (const ch of plain) {
+    if (ch === ' ') continue;
+    const mapped = map[ch];
+    if (!mapped) {
+      allMapped = false;
+      break;
+    }
+    converted += mapped;
+  }
+  if (allMapped && converted) {
+    // Preserve ANSI bold/italic wrapper if the script itself was styled (e.g. ^{\mathbf{2}}).
+    return rendered === plain ? converted : rendered.replace(plain, converted);
+  }
+  const visibleLen = [...plain].length;
+  return visibleLen === 1 ? `${marker}${rendered}` : `${marker}(${rendered})`;
+}
+
+function applyCombiningAccent(text, combining) {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  const chars = [...trimmed];
+  if (chars.length === 1) return chars[0] + combining;
+  // For multi-char \overline{AB}, place combining bar on each char when short (<= 3), else fallback.
+  if (combining === '\u0304' && chars.length <= 3) {
+    return chars.map(ch => (ch === ' ' ? ch : ch + combining)).join('');
+  }
+  return chars[0] + combining + chars.slice(1).join('');
+}
+
+function readLatexGroup(str, start) {
+  let i = start;
+  while (i < str.length && (str[i] === ' ' || str[i] === '\t')) i++;
+  if (i >= str.length) return { text: '', next: i };
+  if (str[i] === '{') {
+    let depth = 0;
+    const contentStart = i + 1;
+    for (let j = i; j < str.length; j++) {
+      if (str[j] === '\\' && j + 1 < str.length) {
+        j++;
+        continue;
+      }
+      if (str[j] === '{') depth++;
+      else if (str[j] === '}') {
+        depth--;
+        if (depth === 0) return { text: str.slice(contentStart, j), next: j + 1 };
+      }
+    }
+    return { text: str.slice(contentStart), next: str.length };
+  }
+  if (str[i] === '\\') {
+    const cmdMatch = str.slice(i + 1).match(/^[A-Za-z]+|^./);
+    if (cmdMatch) {
+      const len = 1 + cmdMatch[0].length;
+      return { text: str.slice(i, i + len), next: i + len };
+    }
+  }
+  return { text: str[i], next: i + 1 };
+}
+
+function readLatexOptionalBracket(str, start) {
+  let i = start;
+  while (i < str.length && (str[i] === ' ' || str[i] === '\t')) i++;
+  if (i >= str.length || str[i] !== '[') return null;
+  let depth = 0;
+  for (let j = i; j < str.length; j++) {
+    if (str[j] === '\\' && j + 1 < str.length) {
+      j++;
+      continue;
+    }
+    if (str[j] === '[') depth++;
+    else if (str[j] === ']') {
+      depth--;
+      if (depth === 0) return { text: str.slice(i + 1, j), next: j + 1 };
+    }
+  }
+  return null;
+}
+
+function renderLatexTextArg(raw) {
+  return raw
+    .replace(/\\([%&_#$^{}])/g, '$1')
+    .replace(/\\(?:quad|qquad)/g, '  ')
+    .replace(/\\[,:; ]/g, ' ')
+    .replace(/[{}]/g, '');
+}
+
+function needsFractionParens(rendered) {
+  const plain = stripVTControlCharacters(rendered).trim();
+  if (!plain || plain.length <= 1) return false;
+  if ((plain.startsWith('(') && plain.endsWith(')')) || (plain.startsWith('[') && plain.endsWith(']'))) {
+    return false;
+  }
+  return /[\s+\-−/=<>×·]/.test(plain);
+}
+
+export function renderLatexMath(expr, c = null) {
+  const style = c || new Chalk({ level: 0 });
+  const src = String(expr ?? '').trim();
+  if (!src) return '';
+
+  function parse(str, depth = 0) {
+    if (depth > 16) return str;
+    let out = '';
+    let i = 0;
+    while (i < str.length) {
+      const ch = str[i];
+
+      if (ch === '\\') {
+        const next = str[i + 1];
+        if (next === undefined) {
+          out += '\\';
+          i++;
+          continue;
+        }
+        // Single-character escaped symbols and spacing commands
+        if (!/[A-Za-z]/.test(next)) {
+          i += 2;
+          if (next === '\\') out += '; ';
+          else if (next === ',' || next === ':' || next === ';' || next === ' ') out += ' ';
+          else if (next === '!') { /* negative thin space: emit nothing */ }
+          else if (next === '|') out += '‖';
+          else out += next;
+          continue;
+        }
+
+        const cmdMatch = str.slice(i + 1).match(/^[A-Za-z]+/);
+        const cmd = cmdMatch[0];
+        i += 1 + cmd.length;
+
+        if (cmd === 'quad') { out += '  '; continue; }
+        if (cmd === 'qquad') { out += '    '; continue; }
+        if (cmd === 'enspace' || cmd === 'thinspace' || cmd === 'medspace' || cmd === 'thickspace') {
+          out += ' ';
+          continue;
+        }
+        if (cmd === 'hspace' || cmd === 'vspace' || cmd === 'phantom' || cmd === 'hphantom' || cmd === 'vphantom') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          if (cmd === 'hspace') out += ' ';
+          continue;
+        }
+        if (cmd === 'begin' || cmd === 'end') {
+          const env = readLatexGroup(str, i);
+          i = env.next;
+          const envName = env.text.trim();
+          if (cmd === 'begin') {
+            if (envName === 'pmatrix') out += '(';
+            else if (envName === 'bmatrix') out += '[';
+            else if (envName === 'vmatrix') out += '|';
+            else if (envName === 'Vmatrix') out += '‖';
+            else if (envName === 'Bmatrix' || envName === 'cases') out += '{ ';
+          } else {
+            if (envName === 'pmatrix') out += ')';
+            else if (envName === 'bmatrix') out += ']';
+            else if (envName === 'vmatrix') out += '|';
+            else if (envName === 'Vmatrix') out += '‖';
+            else if (envName === 'Bmatrix') out += ' }';
+          }
+          continue;
+        }
+        if (LATEX_SIZING_MODIFIERS.has(cmd)) {
+          if (cmd === 'left' || cmd === 'right') {
+            let k = i;
+            while (k < str.length && (str[k] === ' ' || str[k] === '\t')) k++;
+            if (str[k] === '.') i = k + 1; // invisible delimiter \left. / \right.
+          }
+          continue;
+        }
+        if (cmd === 'not') {
+          let k = i;
+          while (k < str.length && (str[k] === ' ' || str[k] === '\t')) k++;
+          if (str[k] === '\\') {
+            const relMatch = str.slice(k + 1).match(/^[A-Za-z]+/);
+            if (relMatch && LATEX_NEGATED_RELATIONS[relMatch[0]]) {
+              out += LATEX_NEGATED_RELATIONS[relMatch[0]];
+              i = k + 1 + relMatch[0].length;
+              continue;
+            }
+          } else if (k < str.length && LATEX_NEGATED_RELATIONS[str[k]]) {
+            out += LATEX_NEGATED_RELATIONS[str[k]];
+            i = k + 1;
+            continue;
+          }
+          out += '¬';
+          continue;
+        }
+        if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac' || cmd === 'cfrac') {
+          const numArg = readLatexGroup(str, i);
+          const denArg = readLatexGroup(str, numArg.next);
+          i = denArg.next;
+          const num = parse(numArg.text, depth + 1).trim();
+          const den = parse(denArg.text, depth + 1).trim();
+          const numOut = needsFractionParens(num) ? `(${num})` : num;
+          const denOut = needsFractionParens(den) ? `(${den})` : den;
+          out += `${numOut}/${denOut}`;
+          continue;
+        }
+        if (cmd === 'binom' || cmd === 'dbinom' || cmd === 'tbinom') {
+          const topArg = readLatexGroup(str, i);
+          const botArg = readLatexGroup(str, topArg.next);
+          i = botArg.next;
+          const top = parse(topArg.text, depth + 1).trim();
+          const bot = parse(botArg.text, depth + 1).trim();
+          out += `C(${top}, ${bot})`;
+          continue;
+        }
+        if (cmd === 'sqrt') {
+          const opt = readLatexOptionalBracket(str, i);
+          let rootPrefix = '';
+          if (opt) {
+            i = opt.next;
+            rootPrefix = tryConvertScript(parse(opt.text, depth + 1), LATEX_SUPERSCRIPT, '^');
+            if (rootPrefix.startsWith('^')) rootPrefix = rootPrefix.slice(1);
+          }
+          const bodyArg = readLatexGroup(str, i);
+          i = bodyArg.next;
+          const body = parse(bodyArg.text, depth + 1).trim();
+          const plainBody = stripVTControlCharacters(body);
+          const bodyOut = [...plainBody].length > 1 ? `(${body})` : body;
+          out += `${rootPrefix}√${bodyOut}`;
+          continue;
+        }
+        if (cmd === 'pmod') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          out += ` (mod ${parse(arg.text, depth + 1).trim()})`;
+          continue;
+        }
+        if (cmd === 'mathbb' || cmd === 'Bbb') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          out += mapUnicodeAlphabet(parse(arg.text, depth + 1), LATEX_BLACKBOARD);
+          continue;
+        }
+        if (cmd === 'mathcal' || cmd === 'mathscr') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          out += mapUnicodeAlphabet(parse(arg.text, depth + 1), LATEX_MATHCAL);
+          continue;
+        }
+        if (cmd === 'mathfrak') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          out += mapUnicodeAlphabet(parse(arg.text, depth + 1), LATEX_MATHFRAK);
+          continue;
+        }
+        if (cmd === 'mathbf' || cmd === 'boldsymbol' || cmd === 'bm' || cmd === 'textbf') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          const inner = cmd === 'textbf' ? renderLatexTextArg(arg.text) : parse(arg.text, depth + 1);
+          out += style.bold(inner);
+          continue;
+        }
+        if (cmd === 'mathit' || cmd === 'textit' || cmd === 'emph') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          const inner = cmd === 'mathit' ? parse(arg.text, depth + 1) : renderLatexTextArg(arg.text);
+          out += style.italic(inner);
+          continue;
+        }
+        if (cmd === 'texttt') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          out += style.hex('#67E8F9')(renderLatexTextArg(arg.text));
+          continue;
+        }
+        if (cmd === 'text' || cmd === 'textrm' || cmd === 'textsf' || cmd === 'mbox') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          out += renderLatexTextArg(arg.text);
+          continue;
+        }
+        if (cmd === 'mathrm' || cmd === 'mathsf' || cmd === 'operatorname' || cmd === 'operatorname*') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          out += parse(arg.text, depth + 1);
+          continue;
+        }
+        if (cmd === 'underbrace' || cmd === 'overbrace' || cmd === 'underline') {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          out += parse(arg.text, depth + 1);
+          continue;
+        }
+        if (LATEX_COMBINING_ACCENTS[cmd]) {
+          const arg = readLatexGroup(str, i);
+          i = arg.next;
+          const inner = parse(arg.text, depth + 1);
+          out += applyCombiningAccent(inner, LATEX_COMBINING_ACCENTS[cmd]);
+          continue;
+        }
+        if (Object.prototype.hasOwnProperty.call(LATEX_MATH_SYMBOLS, cmd)) {
+          out += LATEX_MATH_SYMBOLS[cmd];
+          continue;
+        }
+        // Unknown LaTeX command: render command name cleanly without raw backslash.
+        out += cmd;
+        continue;
+      }
+
+      if (ch === '^' || ch === '_') {
+        const arg = readLatexGroup(str, i + 1);
+        i = arg.next;
+        const inner = parse(arg.text, depth + 1);
+        out += tryConvertScript(
+          inner,
+          ch === '^' ? LATEX_SUPERSCRIPT : LATEX_SUBSCRIPT,
+          ch,
+        );
+        continue;
+      }
+
+      if (ch === '{') {
+        const group = readLatexGroup(str, i);
+        i = group.next;
+        out += parse(group.text, depth + 1);
+        continue;
+      }
+      if (ch === '}') {
+        i++;
+        continue;
+      }
+      if (ch === '~') {
+        out += ' ';
+        i++;
+        continue;
+      }
+      if (ch === '&') {
+        out += ' ';
+        i++;
+        continue;
+      }
+
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
+  return parse(src, 0).replace(/[ \t]{2,}/g, m => (m.length >= 4 ? '  ' : ' ')).trim();
+}
+
+function replaceInlineLatexMath(text, c, stash) {
+  let out = String(text);
+
+  // 1. Inline display math `$$...$$` on a single line
+  out = out.replace(/(?<!\\)\$\$(?!\s)([^\n]+?)(?<!\s)(?<!\\)\$\$/g, (_m, expr) =>
+    stash(renderLatexMath(expr, c)),
+  );
+
+  // 2. Explicit LaTeX delimiters `\[...\]` and `\(...\)`
+  out = out.replace(/(?<!\\)\\\[([^\n]+?)(?<!\\)\\\]/g, (_m, expr) =>
+    stash(renderLatexMath(expr, c)),
+  );
+  out = out.replace(/(?<!\\)\\\(([^\n]+?)(?<!\\)\\\)/g, (_m, expr) =>
+    stash(renderLatexMath(expr, c)),
+  );
+
+  // 3. Currency-safe inline `$...$` (Pandoc tex_math_dollars rules + shell-var guard):
+  //    - opening `$` cannot be escaped, preceded by `$` or alphanumeric, or followed by whitespace
+  //    - closing `$` cannot be escaped, preceded by whitespace, or followed by a digit (blocks `$5+$10`, `$5,$10`)
+  //    - also skip shell-variable patterns like `$FOO/$BAR`
+  let result = '';
+  let idx = 0;
+  while (idx < out.length) {
+    const open = out.indexOf('$', idx);
+    if (open < 0) {
+      result += out.slice(idx);
+      break;
+    }
+    const prevCh = open > 0 ? out[open - 1] : '';
+    const afterOpen = open + 1 < out.length ? out[open + 1] : '';
+    if (
+      prevCh === '\\' ||
+      prevCh === '$' ||
+      /[A-Za-z0-9_]/.test(prevCh) ||
+      !afterOpen ||
+      /\s/.test(afterOpen) ||
+      afterOpen === '$'
+    ) {
+      result += out.slice(idx, open + 1);
+      idx = open + 1;
+      continue;
+    }
+    // Search for matching unescaped closing `$` on the same line
+    let close = -1;
+    for (let j = open + 1; j < out.length; j++) {
+      if (out[j] === '\\' && j + 1 < out.length) {
+        j++;
+        continue;
+      }
+      if (out[j] === '\n') break;
+      if (out[j] === '$') {
+        close = j;
+        break;
+      }
+    }
+    if (close < 0) {
+      result += out.slice(idx, open + 1);
+      idx = open + 1;
+      continue;
+    }
+    const inner = out.slice(open + 1, close);
+    const beforeClose = inner[inner.length - 1] || '';
+    const afterClose = close + 1 < out.length ? out[close + 1] : '';
+    const looksLikeCurrencyOrShell =
+      /\s/.test(beforeClose) ||
+      /[0-9]/.test(afterClose) ||
+      afterClose === '$' ||
+      (/^[A-Za-z_][A-Za-z0-9_]*[/:=,+*-]$/.test(inner) && /[A-Za-z_]/.test(afterClose));
+    if (!inner || looksLikeCurrencyOrShell) {
+      result += out.slice(idx, open + 1);
+      idx = open + 1;
+      continue;
+    }
+    result += out.slice(idx, open) + stash(renderLatexMath(inner, c));
+    idx = close + 1;
+  }
+
+  return result;
+}
+
 function renderInlineMarkdown(text, c) {
   const placeholders = [];
   const stash = value => {
@@ -2787,6 +3353,10 @@ function renderInlineMarkdown(text, c) {
     }
     return stash(`${c.underline.hex('#60A5FA')(label)} ${c.dim(`(${url})`)}`);
   });
+
+  // 2.5. LaTeX math ($...$, $$...$$, \(...\), \[...\]) rendered to crisp Unicode + Chalk bold/italic
+  //      and stashed BEFORE markdown emphasis/unescaping so `*`, `_`, and `\` inside math stay intact.
+  out = replaceInlineLatexMath(out, c, stash);
 
   // 3. Bold, strikethrough, and italic (avoiding underscore italics so snake_case stays intact)
   out = out.replace(/\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*/g, (_m, inner) => c.bold(inner));
@@ -3020,6 +3590,9 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
   let inCodeBlock = false;
   let codeIndent = '';
   let codeLang = '';
+  let inMathBlock = false;
+  let mathCloseDelim = '';
+  let mathIndent = '';
   let tableBuffer = [];
   let prevEmittedNonEmpty = false;
   let consecutiveBlanks = 0;
@@ -3169,6 +3742,75 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
       prevEmittedNonEmpty = true;
       consecutiveBlanks = 0;
       return;
+    }
+
+    if (inMathBlock) {
+      const trimmed = line.trim();
+      if (trimmed === mathCloseDelim) {
+        inMathBlock = false;
+        mathCloseDelim = '';
+        mathIndent = '';
+        prevEmittedNonEmpty = true;
+        consecutiveBlanks = 0;
+        return;
+      }
+      let content = line;
+      let closesHere = false;
+      if (trimmed.endsWith(mathCloseDelim)) {
+        const endIdx = line.lastIndexOf(mathCloseDelim);
+        content = line.slice(0, endIdx);
+        closesHere = true;
+      }
+      if (content.trim()) {
+        const renderedMath = renderLatexMath(content, c);
+        const prefix = `${lineIndent}${mathIndent}  ${c.dim.hex('#A78BFA')('│')} `;
+        write(`${formatWrappedBlock(prefix, prefix, renderedMath, mathIndent.length + 4)}${trailingNewline ? '\n' : ''}`);
+        prevEmittedNonEmpty = true;
+        consecutiveBlanks = 0;
+      }
+      if (closesHere) {
+        inMathBlock = false;
+        mathCloseDelim = '';
+        mathIndent = '';
+      }
+      return;
+    }
+
+    // Standalone single-line display math (`$$ ... $$` or `\[ ... \]`)
+    const singleDisplayMath = line.match(/^(\s*)(?:\$\$(.+?)\$\$|\\\[(.+?)\\\])\s*$/);
+    if (singleDisplayMath) {
+      flushTable();
+      const lead = singleDisplayMath[1] || '';
+      const expr = singleDisplayMath[2] ?? singleDisplayMath[3] ?? '';
+      const renderedMath = renderLatexMath(expr, c);
+      const prefix = `${lineIndent}${lead}  ${c.dim.hex('#A78BFA')('│')} `;
+      write(`${formatWrappedBlock(prefix, prefix, renderedMath, lead.length + 4)}${trailingNewline ? '\n' : ''}`);
+      prevEmittedNonEmpty = true;
+      consecutiveBlanks = 0;
+      return;
+    }
+
+    // Multi-line display math opener (`$$` or `\[` on its own line, or `$$ expr` without closing on same line)
+    const openDisplayMath = line.match(/^(\s*)(\$\$|\\\[)(.*)$/);
+    if (openDisplayMath) {
+      const lead = openDisplayMath[1] || '';
+      const delim = openDisplayMath[2];
+      const rest = openDisplayMath[3] || '';
+      const expectedClose = delim === '$$' ? '$$' : '\\]';
+      if (!rest.includes(expectedClose)) {
+        flushTable();
+        inMathBlock = true;
+        mathCloseDelim = expectedClose;
+        mathIndent = lead;
+        if (rest.trim()) {
+          const renderedMath = renderLatexMath(rest, c);
+          const prefix = `${lineIndent}${mathIndent}  ${c.dim.hex('#A78BFA')('│')} `;
+          write(`${formatWrappedBlock(prefix, prefix, renderedMath, mathIndent.length + 4)}${trailingNewline ? '\n' : ''}`);
+          prevEmittedNonEmpty = true;
+          consecutiveBlanks = 0;
+        }
+        return;
+      }
     }
 
     if (/^\s*\|.*\|\s*$/.test(line)) {
@@ -3346,16 +3988,26 @@ function wrapAnsiLine(line, maxWidth) {
   while ((match = ansiRe.exec(str)) !== null) {
     const chunk = str.slice(lastIndex, match.index);
     for (const ch of chunk) {
-      units.push({ ch, w: displayWidth(ch), seqs: pendingSeqs });
-      pendingSeqs = [];
+      const w = displayWidth(ch);
+      if (w === 0 && units.length && !pendingSeqs.length) {
+        units[units.length - 1].ch += ch;
+      } else {
+        units.push({ ch, w, seqs: pendingSeqs });
+        pendingSeqs = [];
+      }
     }
     pendingSeqs.push({ raw: match[0], codes: match[1] });
     lastIndex = ansiRe.lastIndex;
   }
   const tail = str.slice(lastIndex);
   for (const ch of tail) {
-    units.push({ ch, w: displayWidth(ch), seqs: pendingSeqs });
-    pendingSeqs = [];
+    const w = displayWidth(ch);
+    if (w === 0 && units.length && !pendingSeqs.length) {
+      units[units.length - 1].ch += ch;
+    } else {
+      units.push({ ch, w, seqs: pendingSeqs });
+      pendingSeqs = [];
+    }
   }
   const trailingSeqs = pendingSeqs;
 

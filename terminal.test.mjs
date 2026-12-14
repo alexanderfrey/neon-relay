@@ -2413,3 +2413,98 @@ test('formatQueuedItemLine and createStatusBar pile queued and steer messages at
   assert.equal(afterSubmit.includes('queued follow-up'), false, 'suppressed echo should not lift queued prompt above live block');
   assert.ok(afterSubmit.includes('Working'), 'live block should remain intact');
 });
+
+test('renderMarkdown and renderLatexMath render inline and display LaTeX math into clean Unicode while preserving code, currency, and shell variables', async () => {
+  const { renderMarkdown, renderLatexMath, displayWidth } = await import('./terminal.mjs');
+
+  // 1. User-reported group-theory / ML bullet snippet renders crisply with bold \mathbf values
+  const snippet = [
+    '- Abelian U(1) can only represent 1D characters ($\\mathbb{Z}_2$ parity, 2 states) $\\Rightarrow 2 / 24 = \\mathbf{8.3\\%}$ forever — literally what abelian_u1_lock_c8 hit (8.4 / 9.4 / 8.2%).',
+    '  - A 2D U(2) block\'s unique 2D linear irrep of $S_4$ factors through $S_4 / V_4 \\cong S_3$ (6 states) $\\Rightarrow 6 / 24 = \\mathbf{25.0\\%}$ forever — literally what wave_u2_lock_c8',
+  ].join('\n');
+  const rendered = renderMarkdown(snippet, { width: 120, colorLevel: 3, wrap: true, indent: '  ' });
+  const plain = stripVTControlCharacters(rendered);
+  const flat = plain.replace(/\s+/g, ' ');
+  assert.ok(flat.includes('(ℤ₂ parity, 2 states)'), `expected ℤ₂ in:\n${plain}`);
+  assert.ok(flat.includes('⇒ 2 / 24 = 8.3%'), `expected ⇒ 2 / 24 = 8.3% in:\n${plain}`);
+  assert.ok(flat.includes('irrep of S₄ factors through S₄ / V₄ ≅ S₃'), `expected S₄ / V₄ ≅ S₃ in:\n${plain}`);
+  assert.ok(flat.includes('⇒ 6 / 24 = 25.0%'), `expected ⇒ 6 / 24 = 25.0% in:\n${plain}`);
+  assert.equal(plain.includes('\\mathbb'), false);
+  assert.equal(plain.includes('\\Rightarrow'), false);
+  assert.equal(plain.includes('\\mathbf'), false);
+  assert.equal(plain.includes('$'), false);
+  // \mathbf should emit bold ANSI codes around 8.3% and 25.0%
+  assert.match(rendered, /\x1b\[1m8\.3%\x1b\[22m/);
+  assert.match(rendered, /\x1b\[1m25\.0%\x1b\[22m/);
+
+  // 2. Direct math constructs: fractions, roots, binomials, blackboard/mathcal/mathfrak, accents, negations, scripts
+  assert.equal(
+    renderLatexMath('\\mathcal{L}(\\theta) = -\\frac{1}{N} \\sum_{i=1}^{N} y_i \\log \\hat{p}_i'),
+    'ℒ(θ) = -1/N ∑ᵢ₌₁ᴺ yᵢ log p̂ᵢ',
+  );
+  assert.equal(
+    renderLatexMath('A^{\\dagger} A = I, \\quad x^{-1}, \\quad \\sqrt{a^2 + b^2}, \\quad \\sqrt[3]{x}'),
+    'A† A = I,  x⁻¹,  √(a² + b²),  ³√x',
+  );
+  assert.equal(
+    renderLatexMath('\\mathfrak{su}(2) \\cong \\mathfrak{so}(3), \\quad \\text{SO}(3) \\rtimes \\mathbb{R}^3'),
+    '𝔰𝔲(2) ≅ 𝔰𝔬(3),  SO(3) ⋊ ℝ³',
+  );
+  assert.equal(
+    renderLatexMath('\\frac{a + b}{c - d}, \\quad \\binom{n}{k}, \\quad x \\not\\in \\emptyset'),
+    '(a + b)/(c - d),  C(n, k),  x ∉ ∅',
+  );
+  // Combining accents have 0 terminal column width so table alignment stays exact
+  assert.equal(displayWidth('p̂'), 1);
+  assert.equal(displayWidth('v⃗'), 1);
+
+  // 3. Explicit \(...\) inline math, single-line and multi-line display blocks ($$...$$ and \[...\])
+  const displayDoc = [
+    'Inline \\(\\alpha + \\beta = \\gamma\\) and **$S_4$** bold math.',
+    '',
+    '$$\\mathbb{Z}_2 \\times \\mathbb{Z}_2 \\cong V_4$$',
+    '',
+    '$$',
+    'S_4 / V_4 \\cong S_3 \\Rightarrow \\frac{6}{24} = \\mathbf{25.0\\%}',
+    '$$',
+    '',
+    '\\[',
+    'e^{i\\pi} + 1 = 0',
+    '\\]',
+  ].join('\n');
+  const displayPlain = stripVTControlCharacters(renderMarkdown(displayDoc, { width: 100, colorLevel: 3 }));
+  assert.ok(displayPlain.includes('Inline α + β = γ and S₄ bold math.'), displayPlain);
+  assert.ok(displayPlain.includes('│ ℤ₂ × ℤ₂ ≅ V₄'), displayPlain);
+  assert.ok(displayPlain.includes('│ S₄ / V₄ ≅ S₃ ⇒ 6/24 = 25.0%'), displayPlain);
+  assert.ok(displayPlain.includes('│ e^(iπ) + 1 = 0'), displayPlain);
+
+  // 4. Math inside Markdown tables renders cleanly with aligned borders
+  const tableDoc = [
+    '| Group | Quotient | Acc |',
+    '| --- | --- | --- |',
+    '| $S_4$ | $S_4 / V_4 \\cong S_3$ | $\\mathbf{25.0\\%}$ |',
+    '| $\\hat{p}$ | $\\mathbb{Z}_2$ | $\\mathbf{8.3\\%}$ |',
+  ].join('\n');
+  const tablePlain = stripVTControlCharacters(renderMarkdown(tableDoc, { width: 100, colorLevel: 3 }));
+  assert.ok(tablePlain.includes('S₄ / V₄ ≅ S₃'), tablePlain);
+  assert.ok(tablePlain.includes('ℤ₂'), tablePlain);
+  assert.ok(tablePlain.includes('p̂'), tablePlain);
+  const tableLines = tablePlain.split('\n').filter(l => l.trim().length > 0);
+  const widths = new Set(tableLines.map(l => displayWidth(l)));
+  assert.equal(widths.size, 1, `table rows must stay pixel-aligned even with accented math:\n${tablePlain}`);
+
+  // 5. Currency, shell variables, inline code spans, and fenced code blocks must NEVER be altered
+  const safeDoc = [
+    'Costs $5 to $10 per month (prices: $5, $10, $25; total $5+$10=$15).',
+    'Shell vars: $HOME/$USER and $host:$port stay literal.',
+    'Inline code `$\\mathbb{Z}_2$` stays raw.',
+    '```latex',
+    '$$\\mathbb{Z}_2$$',
+    '```',
+  ].join('\n');
+  const safePlain = stripVTControlCharacters(renderMarkdown(safeDoc, { width: 100, colorLevel: 3 }));
+  assert.ok(safePlain.includes('Costs $5 to $10 per month (prices: $5, $10, $25; total $5+$10=$15).'), safePlain);
+  assert.ok(safePlain.includes('Shell vars: $HOME/$USER and $host:$port stay literal.'), safePlain);
+  assert.ok(safePlain.includes('Inline code $\\mathbb{Z}_2$ stays raw.'), safePlain);
+  assert.ok(safePlain.includes('$$\\mathbb{Z}_2$$'), safePlain);
+});
