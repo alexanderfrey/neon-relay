@@ -173,7 +173,7 @@ test('resolveBackendConfig resolves Gemini, OpenRouter, and vLLM with /v1/models
   assert.equal(orAuto.provider, 'openrouter');
   assert.equal(orAuto.baseUrl, 'https://openrouter.ai/api/v1');
   assert.equal(orAuto.model, 'anthropic/claude-sonnet-4');
-  assert.equal(orAuto.contextLimit, 128_000);
+  assert.equal(orAuto.contextLimit, 256_000);
 
   // 3. vLLM auto-discovers served model ID and max_model_len without requiring an API key
   const vllm = await resolveBackendConfig({

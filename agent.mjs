@@ -594,7 +594,7 @@ export async function resolveBackendConfig({
 
   const contextLimit = explicitContextLimit
     ?? discoveredContextLimit
-    ?? (provider === 'gemini' ? compressionThreshold : 128_000);
+    ?? (provider === 'gemini' ? compressionThreshold : provider === 'openrouter' ? 256_000 : 128_000);
 
   return {
     provider,
