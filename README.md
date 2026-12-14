@@ -255,7 +255,13 @@ Export offline (no API key required) into **4 training dataset formats**:
 neon --export-audit ~/.neon/audit \
   --export-format trajectories \
   --only-completed --verified-only \
-  --context-mode exact --min-version 0.1.21 \
+  --context-mode exact --min-version 0.1.23 \
+  --export-out sft-verified.jsonl
+
+#    Or export strictly gold-tier trajectories only
+neon --export-audit ~/.neon/audit \
+  --export-format trajectories \
+  --gold-only --context-mode exact --min-version 0.1.23 \
   --export-out sft-gold.jsonl
 
 # 2. DPO / critic preference pairs (reviewer loops, mid-turn steers, /undo, declined approvals)
@@ -377,7 +383,7 @@ Slash commands execute immediately — even while a task is running:
 | `--export-audit <file\|dir>` | — | — | Export raw audit JSONL file(s) to training JSONL and exit (offline) |
 | `--export-format <fmt>` | — | `trajectories` | Export format: `trajectories`, `shell`, `edit-steps`, or `preference` |
 | `--export-out <file>` | — | `stdout` | Output file for `--export-audit` |
-| `--only-completed`, `--verified-only`, `--verdict <v>`, `--label <tag>`, `--min-turns <n>`, `--min-version <ver>`, `--context-mode <full\|exact>` | — | — | Quality/version filters & exact post-compaction context replay for `--export-audit` |
+| `--only-completed`, `--verified-only`, `--gold-only`, `--verdict <v>`, `--label <tag>`, `--min-turns <n>`, `--min-version <ver>`, `--context-mode <full\|exact>` | — | — | Quality/version filters & exact post-compaction context replay for `--export-audit` |
 | `--update` / `-v, --version` / `-h, --help` | — | — | Self-update standalone binary, print version, or print CLI help |
 | — | `NEON_POST_EDIT_CHECK` | `1` | Fast post-edit check (`node --check`, `JSON.parse`, `ruff` / `py_compile`), `0` to disable, or custom command |
 | — | `NEON_OFFLINE_WAIT_SECONDS` | `1800` | Seconds to wait & auto-resume on network disconnect (`0` to disable, `infinite` to wait forever) |

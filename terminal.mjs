@@ -2599,7 +2599,7 @@ export function helpText(output) {
   ];
   return style.accent('Neon') + '\n  neon [--provider gemini|openrouter|vllm|openai] [-m MODEL] [--compact-model MODEL] [--base-url URL] [--workspace DIR] [--add-dir DIR]... [--effort LEVEL] [--reviewer codex|api] [--resume [latest|FILE]] [--confirm] ["prompt"]\n' +
     '  neon --telegram [--provider ...] [-m MODEL] [--base-url URL] [--workspace DIR] [--add-dir DIR]... [--telegram-user ID] [--confirm]\n' +
-    '  neon --export-audit PATH [--export-format trajectories|shell|edit-steps|preference] [--min-version VER] [--export-out FILE]\n\n' +
+    '  neon --export-audit PATH [--export-format trajectories|shell|edit-steps|preference] [--only-completed] [--verified-only] [--gold-only] [--min-version VER] [--export-out FILE]\n\n' +
     'Type or paste a message, then press Enter (Shift+Enter / Alt+Enter for a newline). While a task is running, Enter steers it live (Tab + Enter queues a follow-up); press Esc to cancel.\n' +
     commands.map(([key, description]) => output.columns && output.columns < 52
       ? '  ' + style.accent(key) + '\n    ' + description

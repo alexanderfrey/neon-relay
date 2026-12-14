@@ -410,7 +410,7 @@ export function createBackgroundCompactor(run, { threshold = compressionThreshol
       .then(result => {
         if (gen !== generation) return;
         active = null;
-        if (result) onUpdate?.(result.context, result.notice || null);
+        if (result) onUpdate?.(result.context, result.notice || null, result);
         else onSettled?.();
       })
       .catch(() => {

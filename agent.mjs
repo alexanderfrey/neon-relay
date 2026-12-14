@@ -902,12 +902,21 @@ export async function loadWorkspaceContext(workspace, { maxInstructionBytes = 24
 }
 
 const auditPausedSymbol = Symbol.for('neon.auditPaused');
+const beforeStatesSymbol = Symbol.for('neon.beforeStates');
 
 function isAuditPaused(audit) {
   if (typeof audit === 'boolean') return audit;
   if (!audit || typeof audit !== 'object') return false;
+  if (typeof audit.paused === 'boolean') return audit.paused;
   if (typeof audit.isPaused === 'function') return Boolean(audit.isPaused());
   return Boolean(audit.stats?.()?.paused);
+}
+
+function getAuditPauseCount(audit) {
+  if (!audit || typeof audit !== 'object') return 0;
+  if (typeof audit.pauseCount === 'number' && Number.isFinite(audit.pauseCount)) return audit.pauseCount;
+  const statsCount = audit.stats?.()?.pauseCount;
+  return typeof statsCount === 'number' && Number.isFinite(statsCount) ? statsCount : 0;
 }
 
 function markAuditPaused(msg, audit) {
@@ -922,6 +931,36 @@ function contextHasPausedMessages(contents) {
   return Array.isArray(contents) && contents.some(msg => Boolean(msg && typeof msg === 'object' && msg[auditPausedSymbol]));
 }
 
+function redactJoinedFragments(rawFragments, redactText) {
+  if (!rawFragments.length) return '';
+  if (rawFragments.length === 1) return redactText(rawFragments[0]);
+  // Prevent word-boundary erasure (`"inspect"` + `"API_KEY=abc"` + `"def"`) by pre-redacting any
+  // fragment whose standalone secret would lose its leading word boundary upon concatenation,
+  // including any contiguous non-whitespace continuation fragments of that secret, while still
+  // catching secrets split across fragments (`"API_KEY=abcde"` + `"fghijklmnop"`).
+  const prepared = [];
+  for (let i = 0; i < rawFragments.length; i++) {
+    const cur = rawFragments[i];
+    const prev = i > 0 ? rawFragments[i - 1] : '';
+    const losesWordBoundary = Boolean(prev && /[A-Za-z0-9_]$/.test(prev) && /^[A-Za-z0-9_]/.test(cur));
+    if (losesWordBoundary && redactText(cur) !== cur) {
+      let group = cur;
+      while (
+        i + 1 < rawFragments.length &&
+        rawFragments[i + 1] &&
+        !/^\s/.test(rawFragments[i + 1]) &&
+        redactText(rawFragments[i + 1]) === rawFragments[i + 1]
+      ) {
+        group += rawFragments[++i];
+      }
+      prepared.push(redactText(group));
+    } else {
+      prepared.push(cur);
+    }
+  }
+  return redactText(prepared.join(''));
+}
+
 function redactSplitPartStream(parts, predicate, redactFn) {
   const matching = [];
   for (let i = 0; i < parts.length; i++) {
@@ -933,9 +972,9 @@ function redactSplitPartStream(parts, predicate, redactFn) {
     parts[matching[0]].text = redactText(parts[matching[0]].text);
     return;
   }
-  const joined = matching.map(i => parts[i].text).join('');
-  const redactedJoined = redactText(joined);
-  const perPartRedacted = matching.map(i => redactText(parts[i].text));
+  const rawFragments = matching.map(i => parts[i].text);
+  const perPartRedacted = rawFragments.map(t => redactText(t));
+  const redactedJoined = redactJoinedFragments(rawFragments, redactText);
   if (perPartRedacted.join('') === redactedJoined) {
     // No secret crossed a part boundary: keep exact fragment positions and redact individually.
     for (let k = 0; k < matching.length; k++) {
@@ -953,7 +992,9 @@ function redactSplitPartStream(parts, predicate, redactFn) {
 
 function coalescePartsForAudit(parts, redactFn) {
   if (!Array.isArray(parts)) return [];
+  const redactText = text => sanitizeValue(redactFn ? redactFn(text) : text, redactFn);
   const out = [];
+  const rawGroups = [];
   for (const part of parts) {
     if (!part || typeof part !== 'object') continue;
     // Merge adjacent text/thought fragments even across thoughtSignature boundaries
@@ -969,7 +1010,7 @@ function coalescePartsForAudit(parts, redactFn) {
       Boolean(prev.thought) === Boolean(part.thought),
     );
     if (isTextOnly && prevIsCompatible) {
-      prev.text += part.text;
+      rawGroups[rawGroups.length - 1].push(part.text);
       if (part.thoughtSignature !== undefined) {
         if (prev.thoughtSignature === undefined) {
           prev.thoughtSignature = part.thoughtSignature;
@@ -981,6 +1022,12 @@ function coalescePartsForAudit(parts, redactFn) {
       }
     } else {
       out.push({ ...part });
+      rawGroups.push(typeof part.text === 'string' ? [part.text] : null);
+    }
+  }
+  for (let i = 0; i < out.length; i++) {
+    if (rawGroups[i] && rawGroups[i].length > 1) {
+      out[i].text = redactJoinedFragments(rawGroups[i], redactText);
     }
   }
   // Cross-fragment stream redaction across all visible-text parts and all thought parts
@@ -998,7 +1045,96 @@ function coalescePartsForAudit(parts, redactFn) {
   return out.filter(p => !(p.text === '' && Object.keys(p).every(k => k === 'text' || k === 'thought')));
 }
 
-function sanitizeContentsForAudit(contents, redactFn) {
+function sanitizeReasoningDetailsForAudit(details, redactFn) {
+  if (!Array.isArray(details) || !details.length) return [];
+  const redactText = text => sanitizeValue(redactFn ? redactFn(text) : text, redactFn);
+  const out = details.map(item => (item && typeof item === 'object' ? { ...item } : item));
+
+  // Snapshot ALL original string reasoning slots (both text & summary in entry order) BEFORE
+  // mutating any entry, so a secret split across mixed fields (e.g. reasoning.text -> reasoning.summary)
+  // is caught cleanly without losing its prefix during per-field sanitization.
+  const allSlots = [];
+  const byField = { text: [], summary: [] };
+  for (let i = 0; i < out.length; i++) {
+    const entry = out[i];
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.text === 'string') {
+      const slot = { i, field: 'text', raw: entry.text };
+      allSlots.push(slot);
+      byField.text.push(slot);
+    }
+    if (typeof entry.summary === 'string') {
+      const slot = { i, field: 'summary', raw: entry.summary };
+      allSlots.push(slot);
+      byField.summary.push(slot);
+    }
+  }
+  if (!allSlots.length) return out;
+
+  const allRaw = allSlots.map(s => s.raw);
+  const perSlotRedacted = allRaw.map(t => redactText(t));
+  const redactedAllJoined = redactJoinedFragments(allRaw, redactText);
+
+  if (allSlots.length > 1 && perSlotRedacted.join('') !== redactedAllJoined) {
+    // A secret crossed entry or field boundaries inside reasoning_details: consolidate onto
+    // the first slot and blank out remaining slots so raw fragments can never survive.
+    out[allSlots[0].i][allSlots[0].field] = redactedAllJoined;
+    for (let k = 1; k < allSlots.length; k++) {
+      out[allSlots[k].i][allSlots[k].field] = '';
+    }
+    return out;
+  }
+
+  // Also check same-field streams (e.g. two text entries separated by a summary entry)
+  for (const field of ['text', 'summary']) {
+    const slots = byField[field];
+    if (slots.length > 1) {
+      const fieldRaw = slots.map(s => s.raw);
+      const perField = fieldRaw.map(t => redactText(t));
+      const redactedField = redactJoinedFragments(fieldRaw, redactText);
+      if (perField.join('') !== redactedField) {
+        out[slots[0].i][field] = redactedField;
+        for (let k = 1; k < slots.length; k++) {
+          out[slots[k].i][field] = '';
+        }
+        continue;
+      }
+    }
+    for (const s of slots) {
+      out[s.i][field] = redactText(s.raw);
+    }
+  }
+  return out;
+}
+
+function extractReasoningDetailsJoinedText(details) {
+  if (!Array.isArray(details) || !details.length) return '';
+  let out = '';
+  for (const item of details) {
+    if (!item || typeof item !== 'object') continue;
+    if (typeof item.text === 'string' && item.text) out += item.text;
+    else if (typeof item.summary === 'string' && item.summary) out += item.summary;
+  }
+  return out;
+}
+
+function alignThoughtPartsWithReasoningDetails(parts, rawDetails, safeDetails) {
+  if (!Array.isArray(parts) || !Array.isArray(rawDetails) || !rawDetails.length || !Array.isArray(safeDetails)) return;
+  const rawJoined = extractReasoningDetailsJoinedText(rawDetails);
+  const safeJoined = extractReasoningDetailsJoinedText(safeDetails);
+  if (!rawJoined || rawJoined === safeJoined) return;
+  // If `parts` holds the raw pre-concatenated reasoning_details stream whose word boundaries were
+  // already erased before `coalescePartsForAudit` ran, align it with the sanitized `safeDetails`.
+  const thoughtParts = parts.filter(p => p && p.thought && typeof p.text === 'string');
+  if (!thoughtParts.length) return;
+  const partsJoined = thoughtParts.map(p => p.text).join('');
+  if (partsJoined === rawJoined) {
+    thoughtParts[0].text = safeJoined;
+    for (let i = 1; i < thoughtParts.length; i++) thoughtParts[i].text = '';
+  }
+}
+
+export function sanitizeContentsForAudit(contents, redactFn) {
   if (!Array.isArray(contents)) return { messages: [], hadPausedMessages: false };
   let hadPausedMessages = false;
   const messages = [];
@@ -1011,6 +1147,7 @@ function sanitizeContentsForAudit(contents, redactFn) {
     messages.push({
       ...msg,
       ...(Array.isArray(msg.parts) ? { parts: coalescePartsForAudit(msg.parts, redactFn) } : {}),
+      ...(Array.isArray(msg.reasoningDetails) ? { reasoningDetails: sanitizeReasoningDetailsForAudit(msg.reasoningDetails, redactFn) } : {}),
     });
   }
   return { messages, hadPausedMessages };
@@ -2454,7 +2591,7 @@ export async function executeAuditedShellCommand(command, workspace, signal, {
   secrets = [],
   onOutput = null,
 } = {}) {
-  const trackFiles = Boolean(trackFileChanges || (audit?.enabled && !audit.paused));
+  const trackFiles = Boolean(trackFileChanges || (audit?.enabled && !isAuditPaused(audit)));
   let beforeSnap = null;
   if (trackFiles) {
     if (snapshotCache?.snapshot) {
@@ -3046,15 +3183,19 @@ export function createAgentSession({
 
   const bgCompactor = createBackgroundCompactor(async (snapshot, signal) => {
     let notice = null;
+    const stagedAuditEvents = [];
     const snapshotHadPaused = contextHasPausedMessages(snapshot.contents);
     const pruned = pruneStaleToolOutputs(snapshot);
     if (pruned.prunedCount > 0 && pruned.prunedItems.length > 0) {
-      audit?.record('context.pruned', {
-        mode: 'background',
-        prunedCount: pruned.prunedItems.length,
-        bytesSaved: pruned.bytesSaved,
-        tokensAfter: pruned.context.tokens,
-        prunedItems: pruned.prunedItems,
+      stagedAuditEvents.push({
+        type: 'context.pruned',
+        data: {
+          mode: 'background',
+          prunedCount: pruned.prunedItems.length,
+          bytesSaved: pruned.bytesSaved,
+          tokensAfter: pruned.context.tokens,
+          prunedItems: pruned.prunedItems,
+        },
       });
     }
     const working = pruned.prunedCount > 0 ? pruned.context : snapshot;
@@ -3066,14 +3207,17 @@ export function createAgentSession({
         notice = 'Context compressed · ' + before.toLocaleString('en-US') + ' → ' + after.toLocaleString('en-US') + ' tokens';
         const safeKept = sanitizeContentsForAudit(detail.keptMessages ?? [], redact);
         const includesPaused = snapshotHadPaused || safeKept.hadPausedMessages;
-        audit?.record('context.compressed', {
-          mode: 'background',
-          tokensBefore: before,
-          tokensAfter: after,
-          summary: includesPaused ? '[omitted: includes audit-paused conversation]' : summary,
-          keptCount: safeKept.messages.length,
-          keptMessages: safeKept.messages,
-          ...(includesPaused ? { hadPausedMessages: true, pausedContentOmitted: true } : {}),
+        stagedAuditEvents.push({
+          type: 'context.compressed',
+          data: {
+            mode: 'background',
+            tokensBefore: before,
+            tokensAfter: after,
+            summary: includesPaused ? '[omitted: includes audit-paused conversation]' : summary,
+            keptCount: safeKept.messages.length,
+            keptMessages: safeKept.messages,
+            ...(includesPaused ? { hadPausedMessages: true, pausedContentOmitted: true } : {}),
+          },
         });
       },
     });
@@ -3081,19 +3225,23 @@ export function createAgentSession({
       markAuditPaused(next.contents[0], true);
       markAuditPaused(next.contents[1], true);
     }
-    return { context: next, notice };
+    return { context: next, notice, auditEvents: stagedAuditEvents };
   }, { threshold: effectiveThreshold });
 
-  async function defaultRunTool(call, { auditMeta, step, emit, signal, hooks, reportFileChanges, recordCheckpoint, recordUndoOp, planAutonomous = false, onAutoPlanStarted = null }) {
+  const liveAudit = audit;
+  async function defaultRunTool(call, { auditMeta, step, emit, signal, hooks, reportFileChanges, recordCheckpoint, recordUndoOp, planAutonomous = false, onAutoPlanStarted = null, originPaused = false }) {
     const { name, args, id } = call;
     const callId = id || null;
     const callMeta = auditMeta ? { turnId: auditMeta.turnId, round: auditMeta.round, callIndex: auditMeta.callIndex } : {};
     const eventMeta = { step, emit, callId, callIndex: auditMeta?.callIndex ?? 0 };
+    const callOriginPaused = Boolean(originPaused || isAuditPaused(liveAudit));
+    const audit = callOriginPaused ? null : liveAudit;
     audit?.record('tool.call', {
       tool: name,
       callId,
       args: args ?? {},
       ...(call.rawArgs !== undefined ? { rawArgs: call.rawArgs } : {}),
+      ...(call.rawTruncated ? { rawTruncated: true } : {}),
       cwd: workspace,
       parallel: Boolean(auditMeta?.parallel),
       totalCalls: auditMeta?.totalCalls ?? 1,
@@ -3261,6 +3409,8 @@ export function createAgentSession({
       }
 
       const trackFileChanges = Boolean(shouldTrackFileChanges?.());
+      const shellStartPauseCount = getAuditPauseCount(liveAudit);
+      const pausedBeforeShell = callOriginPaused || isAuditPaused(liveAudit);
       const shellStartedAt = Date.now();
       const { pid: shellPid, modelResult, auditDetail, durationMs, fileChanges } = await executeAuditedShellCommand(command, workspace, signal, {
         audit,
@@ -3273,6 +3423,15 @@ export function createAgentSession({
           hooks?.onToolEvent?.({ phase: 'output', tool: 'shell', command, line, ...eventMeta });
         },
       });
+      const shellHadPause = pausedBeforeShell || isAuditPaused(liveAudit) || getAuditPauseCount(liveAudit) !== shellStartPauseCount;
+      if (shellHadPause) {
+        reportFileChanges?.({
+          command,
+          ...(fileChanges || { hasChanges: false, files: [] }),
+          _auditPaused: true,
+          _pausedUnmonitoredShell: !fileChanges,
+        });
+      }
       if (!signal?.aborted && !auditDetail.timedOut && shellPid) {
         const trackedBg = await bgManager.detectSurvivingPgid(shellPid, { command, cwd: execCwd, startedAt: shellStartedAt }).catch(() => []);
         if (trackedBg.length) {
@@ -3289,18 +3448,20 @@ export function createAgentSession({
         }
       }
       if (signal?.aborted) {
-        audit?.record('tool.result', {
-          tool: 'shell',
-          callId,
-          command,
-          cwd: execCwd,
-          status: 'cancelled',
-          durationMs,
-          ...(changedCount ? { filesChanged: changedCount } : {}),
-          ...auditDetail,
-        }, callMeta);
-        recordShellFileChanges(audit, { callId, command, workspace: execCwd, fileChanges, callMeta });
-        if (fileChanges?.hasChanges) reportFileChanges?.({ command, ...fileChanges });
+        if (!shellHadPause) {
+          audit?.record('tool.result', {
+            tool: 'shell',
+            callId,
+            command,
+            cwd: execCwd,
+            status: 'cancelled',
+            durationMs,
+            ...(changedCount ? { filesChanged: changedCount } : {}),
+            ...auditDetail,
+          }, callMeta);
+          recordShellFileChanges(audit, { callId, command, workspace: execCwd, fileChanges, callMeta });
+          if (fileChanges?.hasChanges) reportFileChanges?.({ command, ...fileChanges });
+        }
         hooks?.onToolEvent?.({
           phase: 'cancelled',
           tool: 'shell',
@@ -3313,21 +3474,26 @@ export function createAgentSession({
         });
         throw new CancelledError();
       }
-      audit?.record('tool.result', {
-        tool: 'shell',
-        callId,
-        command,
-        cwd: execCwd,
-        status: modelResult.exitCode === 0 ? 'ok' : 'error',
-        durationMs,
-        ...(changedCount ? { filesChanged: changedCount } : {}),
-        ...(Array.isArray(modelResult.backgroundJobs) && modelResult.backgroundJobs.length ? { backgroundJobs: modelResult.backgroundJobs } : {}),
-        ...(modelResult.stdout !== auditDetail.stdout ? { modelStdout: modelResult.stdout } : {}),
-        ...(modelResult.stderr !== auditDetail.stderr ? { modelStderr: modelResult.stderr } : {}),
-        ...auditDetail,
-      }, callMeta);
-      recordShellFileChanges(audit, { callId, command, workspace: execCwd, fileChanges, callMeta });
-      if (fileChanges?.hasChanges) reportFileChanges?.({ command, ...fileChanges });
+      if (!shellHadPause) {
+        audit?.record('tool.result', {
+          tool: 'shell',
+          callId,
+          command,
+          cwd: execCwd,
+          status: modelResult.exitCode === 0 ? 'ok' : 'error',
+          durationMs,
+          ...(changedCount ? { filesChanged: changedCount } : {}),
+          ...(Array.isArray(modelResult.backgroundJobs) && modelResult.backgroundJobs.length ? { backgroundJobs: modelResult.backgroundJobs } : {}),
+          ...(modelResult.stdout !== auditDetail.stdout ? { modelStdout: modelResult.stdout } : {}),
+          ...(modelResult.stderr !== auditDetail.stderr ? { modelStderr: modelResult.stderr } : {}),
+          ...auditDetail,
+        }, callMeta);
+        recordShellFileChanges(audit, { callId, command, workspace: execCwd, fileChanges, callMeta });
+        if (fileChanges?.hasChanges) reportFileChanges?.({ command, ...fileChanges });
+      }
+      if (shellHadPause) {
+        Object.defineProperty(modelResult, '_auditPaused', { value: true, enumerable: false, configurable: true });
+      }
       hooks?.onToolEvent?.({
         phase: 'done',
         tool: 'shell',
@@ -4181,12 +4347,23 @@ export function createAgentSession({
       hooks?.onToolEvent?.({ phase: 'start', tool: name, question, path: focusPath, ...eventMeta });
       const subInstruction = 'You are a focused read-only codebase researcher. Use list_directory, find_files, search_files, and read_file (including outline: true and filesOnly: true) to answer the question accurately and concisely. Cite exact file paths and 1-based line numbers. Do not invent facts.';
       const subEvents = [];
-      const subAudit = audit?.enabled && !audit.paused
+      const startPauseCount = getAuditPauseCount(liveAudit);
+      let subHadPausedEvents = Boolean(callOriginPaused || isAuditPaused(liveAudit));
+      const subAudit = liveAudit?.enabled
         ? {
             enabled: true,
-            paused: false,
+            get paused() {
+              return callOriginPaused || isAuditPaused(liveAudit);
+            },
+            get pauseCount() {
+              return getAuditPauseCount(liveAudit);
+            },
             record(type, data = {}, meta = {}) {
-              subEvents.push({ type, data, ...meta });
+              if (callOriginPaused || isAuditPaused(liveAudit) || getAuditPauseCount(liveAudit) !== startPauseCount) {
+                subHadPausedEvents = true;
+                return;
+              }
+              subEvents.push({ type, data: sanitizeValue(data), ...meta });
             },
           }
         : null;
@@ -4239,7 +4416,13 @@ export function createAgentSession({
           onStateChange?.();
         }
         const traceDurationMs = Math.round(performance.now() - toolStart);
-        if (subAudit && subEvents.length) {
+        if (callOriginPaused || isAuditPaused(liveAudit) || getAuditPauseCount(liveAudit) !== startPauseCount) {
+          subHadPausedEvents = true;
+        }
+        if (subHadPausedEvents && subError && typeof subError === 'object') {
+          Object.defineProperty(subError, '_auditPaused', { value: true, enumerable: false, configurable: true });
+        }
+        if (subAudit && (subEvents.length || subHadPausedEvents)) {
           const subMessages = [{ role: 'system', content: subInstruction }, { role: 'user', content: promptText }];
           const callIdMapByRound = new Map();
           const pendingToolResults = new Map();
@@ -4252,19 +4435,21 @@ export function createAgentSession({
                 role: 'tool',
                 tool_call_id: item.callId,
                 name: item.tool,
-                content: JSON.stringify(item.result),
+                content: JSON.stringify(sanitizeValue(item.result)),
               });
             }
             pendingToolResults.delete(roundKey);
           };
           let lastRoundKey = null;
           let syntheticSubCallCounter = 0;
+          let subHadTruncation = false;
           for (const ev of subEvents) {
             const rKey = ev.round ?? 0;
             if (ev.type === 'model.response') {
               if (lastRoundKey !== null) flushPendingSubResults(lastRoundKey);
               lastRoundKey = rKey;
               const rawCalls = Array.isArray(ev.data?.toolCalls) ? ev.data.toolCalls : [];
+              if (ev.data?.truncated || rawCalls.some(tc => tc?.rawTruncated)) subHadTruncation = true;
               const mappedCalls = rawCalls.map((tc, idx) => {
                 const resolvedId = tc.id || `subcall_${rKey}_${idx}_${++syntheticSubCallCounter}`;
                 return {
@@ -4272,8 +4457,10 @@ export function createAgentSession({
                   type: 'function',
                   function: {
                     name: tc.name || 'unknown',
-                    arguments: JSON.stringify(tc.args ?? {}),
+                    arguments: tc.rawArgs !== undefined ? sanitizeValue(String(tc.rawArgs)) : JSON.stringify(sanitizeValue(tc.args ?? {})),
                   },
+                  ...(tc.invalidArgsError ? { invalidArgsError: tc.invalidArgsError } : {}),
+                  ...(tc.rawTruncated ? { rawTruncated: true } : {}),
                 };
               });
               callIdMapByRound.set(rKey, mappedCalls.map(c => c.id));
@@ -4281,6 +4468,9 @@ export function createAgentSession({
                 role: 'assistant',
                 content: typeof ev.data?.text === 'string' ? ev.data.text : '',
                 ...(ev.data?.thoughts ? { reasoning: ev.data.thoughts } : {}),
+                ...(Array.isArray(ev.data?.reasoningDetails) && ev.data.reasoningDetails.length ? { reasoningDetails: ev.data.reasoningDetails } : {}),
+                ...(ev.data?.finishReason ? { finishReason: ev.data.finishReason } : {}),
+                ...(ev.data?.truncated ? { truncated: true } : {}),
                 ...(mappedCalls.length ? { tool_calls: mappedCalls } : {}),
               });
             } else if (ev.type === 'tool.result') {
@@ -4288,32 +4478,43 @@ export function createAgentSession({
               const cIdx = Number.isInteger(ev.callIndex) ? ev.callIndex : (pendingToolResults.get(rKey)?.length || 0);
               const resolvedId = ev.data?.callId || idsForRound[cIdx] || `subcall_${rKey}_${cIdx}`;
               const bucket = pendingToolResults.get(rKey) || [];
+              const subResultPayload = ev.data?.result !== undefined
+                ? ev.data.result
+                : {
+                    ...(ev.data?.status && ev.data.status !== 'error' ? { status: ev.data.status } : {}),
+                    error: ev.data?.error || ev.data?.reason || 'Tool failed.',
+                  };
               bucket.push({
                 callIndex: cIdx,
                 callId: resolvedId,
                 tool: ev.data?.tool || 'unknown',
-                result: ev.data?.result ?? { error: ev.data?.error || 'Tool failed.' },
+                result: subResultPayload,
               });
               pendingToolResults.set(rKey, bucket);
             }
           }
           if (lastRoundKey !== null) flushPendingSubResults(lastRoundKey);
-          audit?.record('subagent.trace', {
-            parentCallId: callId,
-            tool: name,
-            model: resolvedCompactModel,
-            question,
-            path: focusPath,
-            status: subStatus,
-            ...(subError ? { error: subError.message } : {}),
-            ...(subRes?.pendingCallsCount ? { pendingCallsCount: subRes.pendingCallsCount } : {}),
-            rounds: subRes?.rounds ?? subEvents.filter(e => e.type === 'model.response').length,
-            toolCalls: subRes?.toolCalls ?? subEvents.filter(e => e.type === 'tool.call').length,
-            durationMs: traceDurationMs,
-            usage: subUsage,
-            tools: readOnlyDeclarations,
-            messages: subMessages,
-          }, callMeta);
+          const pausedAtFlush = isAuditPaused(liveAudit);
+          if (!pausedAtFlush) {
+            liveAudit?.record('subagent.trace', {
+              parentCallId: callId,
+              tool: name,
+              model: resolvedCompactModel,
+              question: subHadPausedEvents ? '[omitted: audit paused during subagent]' : question,
+              path: subHadPausedEvents ? '[omitted: audit paused during subagent]' : focusPath,
+              status: subStatus,
+              ...(subError ? { error: subHadPausedEvents ? '[omitted: audit paused during subagent]' : subError.message } : {}),
+              ...(subRes?.pendingCallsCount ? { pendingCallsCount: subRes.pendingCallsCount } : {}),
+              ...(subHadTruncation ? { truncated: true } : {}),
+              ...(subHadPausedEvents ? { pausedContentOmitted: true } : {}),
+              rounds: subRes?.rounds ?? subEvents.filter(e => e.type === 'model.response').length,
+              toolCalls: subRes?.toolCalls ?? subEvents.filter(e => e.type === 'tool.call').length,
+              durationMs: traceDurationMs,
+              usage: subUsage,
+              tools: readOnlyDeclarations,
+              messages: subHadPausedEvents ? [] : subMessages,
+            }, callMeta);
+          }
         }
       }
       const durationMs = Math.round(performance.now() - toolStart);
@@ -4325,7 +4526,22 @@ export function createAgentSession({
         model: resolvedCompactModel,
         ...(subRes.reachedRoundCap ? { reachedRoundCap: true, status: 'max_rounds' } : {}),
       };
-      audit?.record('tool.result', { tool: name, callId, status: 'ok', durationMs, question, path: focusPath, result: payload }, callMeta);
+      if (subHadPausedEvents) {
+        Object.defineProperty(payload, '_auditPaused', { value: true, enumerable: false, configurable: true });
+      }
+      const auditedPayload = subHadPausedEvents
+        ? { ...payload, answer: '[omitted: audit paused during subagent]', pausedContentOmitted: true }
+        : payload;
+      liveAudit?.record('tool.result', {
+        tool: name,
+        callId,
+        status: 'ok',
+        durationMs,
+        question: subHadPausedEvents ? '[omitted: audit paused during subagent]' : question,
+        path: subHadPausedEvents ? '[omitted: audit paused during subagent]' : focusPath,
+        ...(subHadPausedEvents ? { pausedContentOmitted: true } : {}),
+        result: auditedPayload,
+      }, callMeta);
       hooks?.onToolEvent?.({ phase: 'done', tool: name, question, rounds: subRes.rounds, toolCalls: subRes.toolCalls, durationMs, ...eventMeta });
       return payload;
     }
@@ -4431,11 +4647,16 @@ export function createAgentSession({
       }));
     const hasMultimodalInput = inputMedia.length > 0;
     let hasMultimodalObservation = false;
+    const auditParts = coalescePartsForAudit(parts, redact);
     const userText = (Array.isArray(parts) ? parts : [])
       .map(p => (typeof p?.text === 'string' ? p.text : p?.inlineData ? `[inline ${p.inlineData.mimeType || 'media'}]` : ''))
       .filter(Boolean)
       .join('\n');
-    const redactedUserText = redact(userText);
+    const coalescedUserText = auditParts
+      .map(p => (typeof p?.text === 'string' ? p.text : p?.inlineData ? `[inline ${p.inlineData.mimeType || 'media'}]` : ''))
+      .filter(Boolean)
+      .join('\n');
+    const redactedUserText = sanitizeValue(redact(coalescedUserText || userText), redact);
     const computeSafeLabel = rawLabel => {
       if (rawLabel === null || rawLabel === undefined) return null;
       const str = String(rawLabel);
@@ -4444,13 +4665,13 @@ export function createAgentSession({
       if (compactPrompt && rawStripped.length >= 8 && compactPrompt.startsWith(rawStripped)) {
         return truncateLabel(redactedUserText, Math.max(80, str.length));
       }
-      return redact(str);
+      return sanitizeValue(redact(str), redact);
     };
     const baseTurnMeta = { turnId, ...(turnMeta.taskId !== undefined && { taskId: turnMeta.taskId }) };
     audit?.record('turn.start', {
       inputSource: turnMeta.inputSource || 'agent',
       label: computeSafeLabel(turnMeta.label),
-      parts,
+      parts: auditParts,
       hasMultimodalInput,
       ...(inputMedia.length ? { inputMedia } : {}),
       effort,
@@ -4467,23 +4688,61 @@ export function createAgentSession({
     let toolCallsCount = 0;
     let shellCommandsCount = 0;
     let finalReply = '';
+    let turnHadPausedReply = false;
+    let turnHadPausedError = false;
     const collectedReplies = [];
     const turnSteps = [];
     const turnShellOutputs = [];
     const turnFileChanges = [];
     const turnCheckpointFiles = new Map();
+    const pausedCheckpointPaths = new Set();
+    let hadPausedUnmonitoredShell = false;
     const turnUndoOps = [];
     const failureCounts = new Map();
     const reportFileChanges = entry => {
-      if (entry?.hasChanges) turnFileChanges.push(entry);
+      if (!entry) return;
+      const pausedNow = Boolean(entry._auditPaused || isAuditPaused(audit));
+      if (entry._pausedUnmonitoredShell || (pausedNow && entry.command && !entry.hasChanges)) {
+        hadPausedUnmonitoredShell = true;
+      }
+      if (!entry.hasChanges) return;
+      if (pausedNow) {
+        for (const f of entry.files || []) {
+          if (f?.path) pausedCheckpointPaths.add(f.path);
+        }
+      }
+      turnFileChanges.push(pausedNow ? { ...entry, _auditPaused: true } : entry);
+      const bsMap = entry[beforeStatesSymbol];
+      if (bsMap instanceof Map) {
+        for (const [relPath, bs] of bsMap.entries()) {
+          if (!relPath || !bs || typeof bs !== 'object') continue;
+          if (pausedNow) pausedCheckpointPaths.add(relPath);
+          recordCheckpoint(relPath, {
+            absPath: resolve(workspace, relPath),
+            existed: Boolean(bs.exists),
+            text: typeof bs.text === 'string' ? bs.text : null,
+            binary: Boolean(bs.binary),
+            tooLarge: Boolean(bs.tooLarge),
+            beforeBytes: bs.bytes ?? null,
+            incompleteSnapshot: Boolean(bs.exists && !bs.binary && !bs.tooLarge && typeof bs.text !== 'string'),
+          });
+        }
+      }
     };
     const recordCheckpoint = (relPath, state) => {
-      if (!relPath || turnCheckpointFiles.has(relPath)) return;
+      if (!relPath) return;
+      if (isAuditPaused(audit)) pausedCheckpointPaths.add(relPath);
+      if (turnCheckpointFiles.has(relPath)) return;
       if (turnCheckpointFiles.size >= 100) return;
       turnCheckpointFiles.set(relPath, state);
     };
     const recordUndoOp = op => {
       if (!op) return;
+      if (isAuditPaused(audit)) {
+        if (op.relPath) pausedCheckpointPaths.add(op.relPath);
+        if (op.fromRelPath) pausedCheckpointPaths.add(op.fromRelPath);
+        if (op.toRelPath) pausedCheckpointPaths.add(op.toRelPath);
+      }
       if (turnUndoOps.length >= 200) {
         turnUndoOps.push({ type: 'irreversible', relPath: op.relPath || op.toRelPath || '', reason: 'Turn exceeded undo operation cap.' });
         return;
@@ -4503,15 +4762,34 @@ export function createAgentSession({
         if (turnCheckpoints.length > 10) turnCheckpoints.shift();
       }
 
-      if (!audit?.enabled || audit.paused) return;
-      if (!turnCheckpointFiles.size && !turnFileChanges.length) return;
+      if (!audit?.enabled || isAuditPaused(audit)) return;
+      if (!turnCheckpointFiles.size && !turnFileChanges.length && !pausedCheckpointPaths.size && !hadPausedUnmonitoredShell) return;
+      if (hadPausedUnmonitoredShell) {
+        // A shell command executed while auditing was paused without snapshot diffing;
+        // any checkpointed file on disk could contain private paused mutations, so conservatively omit the net patch.
+        audit.record('turn.patch', {
+          summary: { total: 0, added: 0, modified: 0, deleted: 0 },
+          files: [],
+          totalDiffBytes: 0,
+          diffTruncated: false,
+          pausedContentOmitted: true,
+          pausedFilesOmitted: Math.max(pausedCheckpointPaths.size, turnCheckpointFiles.size, 1),
+        }, baseTurnMeta);
+        return;
+      }
       const patchFiles = [];
       const coveredPaths = new Set();
+      let pausedOmittedCount = 0;
       let totalDiffBytes = 0;
       let diffTruncated = false;
       const workspaceReal = await realpath(workspace).catch(() => resolve(workspace));
       for (const [relPath, before] of turnCheckpointFiles.entries()) {
         if (protectedPath(relPath)) continue;
+        if (pausedCheckpointPaths.has(relPath)) {
+          coveredPaths.add(relPath);
+          pausedOmittedCount++;
+          continue;
+        }
         const afterLstat = await lstat(before.absPath).catch(() => null);
         if (afterLstat && afterLstat.isSymbolicLink()) {
           coveredPaths.add(relPath);
@@ -4571,6 +4849,21 @@ export function createAgentSession({
           } catch {
             continue;
           }
+          if (before.tooLarge || before.incompleteSnapshot) {
+            coveredPaths.add(relPath);
+            patchFiles.push({
+              path: relPath,
+              change: before.existed ? 'modified' : 'added',
+              ...(before.tooLarge ? { beforeTooLarge: true } : {}),
+              ...(before.beforeBytes != null ? { beforeBytes: before.beforeBytes } : {}),
+              ...(before.incompleteSnapshot ? { incompleteSnapshot: true } : {}),
+              afterBytes,
+              additions: null,
+              deletions: null,
+              diff: null,
+            });
+            continue;
+          }
           if (afterBinary || before.binary) {
             coveredPaths.add(relPath);
             patchFiles.push({
@@ -4615,6 +4908,19 @@ export function createAgentSession({
         // File does not exist after turn: genuinely deleted (or added then deleted -> no net change).
         coveredPaths.add(relPath);
         if (!before.existed) continue;
+        if (before.tooLarge || before.incompleteSnapshot) {
+          patchFiles.push({
+            path: relPath,
+            change: 'deleted',
+            ...(before.tooLarge ? { beforeTooLarge: true } : {}),
+            ...(before.beforeBytes != null ? { beforeBytes: before.beforeBytes } : {}),
+            ...(before.incompleteSnapshot ? { incompleteSnapshot: true } : {}),
+            additions: null,
+            deletions: null,
+            diff: null,
+          });
+          continue;
+        }
         if (before.binary || typeof before.text !== 'string') {
           patchFiles.push({
             path: relPath,
@@ -4642,11 +4948,39 @@ export function createAgentSession({
           diff: diffInfo.diff,
         });
       }
-      // Also fold in files modified via shell commands during this turn.
+      // Also fold in files modified via shell commands during this turn that were not covered by checkpoints.
+      // Group by path so sequential shell edits without a pre-turn snapshot never emit a stale first diff.
+      const uncoveredByPath = new Map();
       for (const changeEvent of turnFileChanges) {
         if (!Array.isArray(changeEvent?.files)) continue;
         for (const f of changeEvent.files) {
-          if (!f?.path || coveredPaths.has(f.path) || !f.diff || f.redacted) continue;
+          if (!f?.path || coveredPaths.has(f.path) || f.redacted) continue;
+          if (changeEvent._auditPaused || pausedCheckpointPaths.has(f.path)) {
+            coveredPaths.add(f.path);
+            pausedOmittedCount++;
+            continue;
+          }
+          if (!uncoveredByPath.has(f.path)) uncoveredByPath.set(f.path, []);
+          uncoveredByPath.get(f.path).push(f);
+        }
+      }
+      for (const [relPath, entries] of uncoveredByPath.entries()) {
+        coveredPaths.add(relPath);
+        if (entries.length === 1) {
+          const f = entries[0];
+          if (!f.diff) {
+            patchFiles.push({
+              path: f.path,
+              change: f.change || 'modified',
+              ...(f.binary ? { binary: true } : {}),
+              ...(f.tooLarge ? { tooLarge: true } : {}),
+              ...(f.afterBytes != null ? { afterBytes: f.afterBytes } : {}),
+              additions: f.additions ?? null,
+              deletions: f.deletions ?? null,
+              diff: null,
+            });
+            continue;
+          }
           const bytes = Buffer.byteLength(String(f.diff), 'utf8');
           if (totalDiffBytes + bytes > 131072) {
             diffTruncated = true;
@@ -4654,7 +4988,6 @@ export function createAgentSession({
           }
           totalDiffBytes += bytes;
           if (f.diffTruncated) diffTruncated = true;
-          coveredPaths.add(f.path);
           patchFiles.push({
             path: f.path,
             change: f.change || 'modified',
@@ -4662,14 +4995,31 @@ export function createAgentSession({
             deletions: f.deletions ?? null,
             diff: f.diff,
           });
+          continue;
         }
+        const firstChange = entries[0]?.change || 'modified';
+        const lastEntry = entries[entries.length - 1];
+        const lastChange = lastEntry?.change || 'modified';
+        if (firstChange === 'added' && lastChange === 'deleted') {
+          continue;
+        }
+        patchFiles.push({
+          path: relPath,
+          change: firstChange === 'added' ? 'added' : lastChange,
+          incompleteSnapshot: true,
+          ...(lastEntry?.afterBytes != null ? { afterBytes: lastEntry.afterBytes } : {}),
+          additions: null,
+          deletions: null,
+          diff: null,
+        });
       }
-      if (patchFiles.length) {
+      if (patchFiles.length || pausedOmittedCount > 0) {
         audit.record('turn.patch', {
           files: patchFiles,
           totalFiles: patchFiles.length,
           totalDiffBytes,
           diffTruncated,
+          ...(pausedOmittedCount > 0 ? { pausedContentOmitted: true, pausedFilesOmitted: pausedOmittedCount } : {}),
         }, baseTurnMeta);
       }
     }
@@ -4699,6 +5049,8 @@ export function createAgentSession({
           hasSummary: pending.hasSummary,
         }, roundMeta);
 
+        const roundStartPauseCount = getAuditPauseCount(audit);
+        const roundStartedPaused = isAuditPaused(audit);
         try {
           const onUsageUpdate = update => {
             Object.assign(usage, update);
@@ -4847,31 +5199,42 @@ export function createAgentSession({
             }
           }
         } catch (error) {
-          const rawPartialParts = Array.isArray(error?.partialContent?.parts) ? error.partialContent.parts : [];
-          const partialParts = coalescePartsForAudit(rawPartialParts, redact);
-          const partialThoughts = partialParts.filter(p => p?.thought && typeof p?.text === 'string').map(p => p.text).join('');
-          const partialText = partialParts.filter(p => !p?.thought && typeof p?.text === 'string').map(p => p.text).join('');
-          const partialReasoningDetails = Array.isArray(error?.partialContent?.reasoningDetails) ? error.partialContent.reasoningDetails : [];
-          const partialCalls = partialParts.map(p => p?.functionCall).filter(Boolean).map(c => ({
-            id: c.id || null,
-            name: c.name,
-            args: c.args ?? {},
-            ...(c.invalidArgsError ? { invalidArgsError: c.invalidArgsError } : {}),
-            ...(c.rawArgs !== undefined ? { rawArgs: c.rawArgs } : {}),
-            ...(c.rawTruncated ? { rawTruncated: true } : {}),
-          }));
-          audit?.record('model.error', {
-            durationMs: Math.round(performance.now() - roundStart),
-            retries,
-            cancelled: isCancelled(error, signal),
-            error: error.message,
-            ...(error?.finishReason ? { finishReason: error.finishReason } : {}),
-            ...(partialThoughts ? { partialThoughts } : {}),
-            ...(partialText ? { partialText } : {}),
-            ...(partialReasoningDetails.length ? { partialReasoningDetails } : {}),
-            ...(partialCalls.length ? { partialToolCalls: partialCalls } : {}),
-            ...(partialParts.length ? { partialParts } : {}),
-          }, roundMeta);
+          const roundHadPauseOnError = roundStartedPaused || isAuditPaused(audit) || getAuditPauseCount(audit) !== roundStartPauseCount;
+          if (roundHadPauseOnError) {
+            turnHadPausedError = true;
+          } else {
+            const rawPartialParts = Array.isArray(error?.partialContent?.parts) ? error.partialContent.parts : [];
+            const partialParts = coalescePartsForAudit(rawPartialParts, redact);
+            const rawPartialReasoningDetails = Array.isArray(error?.partialContent?.reasoningDetails)
+              ? error.partialContent.reasoningDetails
+              : [];
+            const partialReasoningDetails = rawPartialReasoningDetails.length
+              ? sanitizeReasoningDetailsForAudit(rawPartialReasoningDetails, redact)
+              : [];
+            alignThoughtPartsWithReasoningDetails(partialParts, rawPartialReasoningDetails, partialReasoningDetails);
+            const partialThoughts = partialParts.filter(p => p?.thought && typeof p?.text === 'string').map(p => p.text).join('');
+            const partialText = partialParts.filter(p => !p?.thought && typeof p?.text === 'string').map(p => p.text).join('');
+            const partialCalls = partialParts.map(p => p?.functionCall).filter(Boolean).map(c => ({
+              id: c.id || null,
+              name: c.name,
+              args: c.args ?? {},
+              ...(c.invalidArgsError ? { invalidArgsError: c.invalidArgsError } : {}),
+              ...(c.rawArgs !== undefined ? { rawArgs: c.rawArgs } : {}),
+              ...(c.rawTruncated ? { rawTruncated: true } : {}),
+            }));
+            audit?.record('model.error', {
+              durationMs: Math.round(performance.now() - roundStart),
+              retries,
+              cancelled: isCancelled(error, signal),
+              error: error.message,
+              ...(error?.finishReason ? { finishReason: error.finishReason } : {}),
+              ...(partialThoughts ? { partialThoughts } : {}),
+              ...(partialText ? { partialText } : {}),
+              ...(partialReasoningDetails.length ? { partialReasoningDetails } : {}),
+              ...(partialCalls.length ? { partialToolCalls: partialCalls } : {}),
+              ...(partialParts.length ? { partialParts } : {}),
+            }, roundMeta);
+          }
           throw error;
         } finally {
           usageTracker.record(usage);
@@ -4879,14 +5242,22 @@ export function createAgentSession({
           hooks?.onStreamEnd?.({ turnId, round: rounds });
         }
 
+        const roundHadPause = roundStartedPaused || isAuditPaused(audit) || getAuditPauseCount(audit) !== roundStartPauseCount;
         const rawVisibleText = content.parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
         const calls = content.parts.map(p => p.functionCall).filter(Boolean);
         if (rawVisibleText) {
+          if (roundHadPause) turnHadPausedReply = true;
           finalReply = redact(rawVisibleText);
           collectedReplies.push(finalReply);
         }
-        if (audit?.enabled) {
+        if (audit?.enabled && !roundHadPause) {
           const coalescedParts = coalescePartsForAudit(content.parts, redact);
+          const safeReasoningDetails = Array.isArray(content.reasoningDetails)
+            ? sanitizeReasoningDetailsForAudit(content.reasoningDetails, redact)
+            : null;
+          if (safeReasoningDetails && safeReasoningDetails.length) {
+            alignThoughtPartsWithReasoningDetails(coalescedParts, content.reasoningDetails, safeReasoningDetails);
+          }
           const thoughts = coalescedParts.filter(p => p.thought && typeof p.text === 'string').map(p => p.text).join('');
           const auditVisibleText = coalescedParts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
           audit.record('model.response', {
@@ -4896,7 +5267,7 @@ export function createAgentSession({
             thoughts,
             text: auditVisibleText,
             parts: coalescedParts,
-            ...(content.reasoningDetails ? { reasoningDetails: content.reasoningDetails } : {}),
+            ...(safeReasoningDetails && safeReasoningDetails.length ? { reasoningDetails: safeReasoningDetails } : {}),
             ...(content.finishReason ? { finishReason: content.finishReason } : {}),
             ...(content.truncated ? { truncated: true } : {}),
             toolCalls: calls.map(c => ({
@@ -4911,19 +5282,35 @@ export function createAgentSession({
           }, roundMeta);
         }
 
-        pending = appendMessage(pending, markAuditPaused(content, audit), usage);
+        pending = appendMessage(pending, markAuditPaused(content, roundHadPause || isAuditPaused(audit)), usage);
         onStateChange?.();
 
         const reachedRoundCap = Number.isSafeInteger(maxRounds) && maxRounds > 0 && rounds >= maxRounds;
         if (!calls.length || reachedRoundCap) {
           // If the user sent a mid-turn steering note right before the model tried to finish, honor it now!
           if (!reachedRoundCap && pendingSteers.length > 0 && !signal?.aborted) {
-            const notes = pendingSteers.splice(0, pendingSteers.length);
+            const steerEntries = pendingSteers.splice(0, pendingSteers.length);
             onStateChange?.();
+            const notes = steerEntries.map(e => e.text);
+            const pausedNow = isAuditPaused(audit);
+            const anySteerPaused = pausedNow || steerEntries.some(e => e.paused);
+            const loggableNotes = pausedNow ? [] : steerEntries.filter(e => !e.paused).map(e => e.text);
+            const omittedCount = steerEntries.length - loggableNotes.length;
             const steerText = notes.map(n => `[Mid-turn user steering]: ${n}`).join('\n');
-            audit?.record('turn.steer', { notes }, roundMeta);
+            if (loggableNotes.length) {
+              audit?.record('turn.steer', {
+                notes: loggableNotes,
+                ...(omittedCount > 0 ? { pausedNotesOmitted: omittedCount, pausedContentOmitted: true } : {}),
+              }, roundMeta);
+            } else if (anySteerPaused && !pausedNow && audit?.enabled) {
+              audit.record('turn.steer', {
+                notes: [],
+                pausedNotesOmitted: omittedCount,
+                pausedContentOmitted: true,
+              }, roundMeta);
+            }
             hooks?.onSteerApplied?.(notes, { turnId, round: rounds });
-            pending = appendMessage(pending, markAuditPaused({ role: 'user', parts: [{ text: steerText }] }, audit));
+            pending = appendMessage(pending, markAuditPaused({ role: 'user', parts: [{ text: steerText }] }, anySteerPaused));
             continue;
           }
 
@@ -4942,7 +5329,8 @@ export function createAgentSession({
             shellCommands: shellCommandsCount,
             filesChanged: filesChangedCount,
             durationMs,
-            finalReply: replyText,
+            finalReply: turnHadPausedReply ? '' : replyText,
+            ...(turnHadPausedReply ? { pausedContentOmitted: true } : {}),
             contextTokens: context.tokens,
             hasMultimodalInput,
             hasMultimodalObservation,
@@ -4950,8 +5338,13 @@ export function createAgentSession({
           }, baseTurnMeta);
           if (enableBackgroundCompaction && hooks?.shouldStartBackgroundCompact?.() !== false) {
             bgCompactor.start(context, {
-              onUpdate(next, notice) {
+              onUpdate(next, notice, result) {
                 context = next;
+                if (Array.isArray(result?.auditEvents)) {
+                  for (const ev of result.auditEvents) {
+                    audit?.record(ev.type, ev.data, ev.meta);
+                  }
+                }
                 onStateChange?.();
                 hooks?.onBackgroundCompactUpdate?.(next, notice);
               },
@@ -5023,9 +5416,13 @@ export function createAgentSession({
               emit,
               signal,
               hooks,
-              reportFileChanges,
-              recordCheckpoint,
-              recordUndoOp,
+              originPaused: roundHadPause,
+              reportFileChanges: entry => reportFileChanges(roundHadPause && entry ? { ...entry, _auditPaused: true } : entry),
+              recordCheckpoint: (relPath, state) => {
+                if (roundHadPause && relPath) pausedCheckpointPaths.add(relPath);
+                recordCheckpoint(relPath, state);
+              },
+              recordUndoOp: op => recordUndoOp(roundHadPause && op ? { ...op, _auditPaused: true } : op),
               planAutonomous: Boolean(turnMeta?.planAutonomous),
               onAutoPlanStarted: info => { pendingAutoPlan = info; },
             });
@@ -5040,6 +5437,12 @@ export function createAgentSession({
               hooks?.onBatchStart?.(batch, total, pending);
             },
             onSkipped(call, index, skippedResult) {
+              if (roundHadPause || isAuditPaused(audit)) {
+                if (skippedResult && typeof skippedResult === 'object') {
+                  Object.defineProperty(skippedResult, '_auditPaused', { value: true, enumerable: false, configurable: true });
+                }
+                return;
+              }
               const skippedMeta = { ...roundMeta, callIndex: index };
               const skippedArgs = call.args ?? {};
               audit?.record('tool.call', {
@@ -5066,6 +5469,19 @@ export function createAgentSession({
             },
             onError(error, call, index, emit) {
               hooks?.onToolError?.(error, call, index, calls.length, emit);
+              const errPaused = Boolean(roundHadPause || error?._auditPaused || isAuditPaused(audit));
+              if (errPaused) {
+                audit?.record('tool.result', {
+                  tool: call.name,
+                  callId: call.id || null,
+                  status: 'error',
+                  error: '[omitted: audit paused]',
+                  pausedContentOmitted: true,
+                }, { ...roundMeta, callIndex: index });
+                const pausedErrResult = { error: error.message };
+                Object.defineProperty(pausedErrResult, '_auditPaused', { value: true, enumerable: false, configurable: true });
+                return pausedErrResult;
+              }
               audit?.record('tool.result', {
                 tool: call.name,
                 callId: call.id || null,
@@ -5193,32 +5609,69 @@ export function createAgentSession({
             resultParts.push({ inlineData: att.inlineData });
           }
         }
+        let anySteerPaused = false;
         if (pendingSteers.length > 0 && !signal?.aborted) {
-          const notes = pendingSteers.splice(0, pendingSteers.length);
+          const steerEntries = pendingSteers.splice(0, pendingSteers.length);
           onStateChange?.();
+          const notes = steerEntries.map(e => e.text);
+          const pausedNow = isAuditPaused(audit);
+          anySteerPaused = pausedNow || steerEntries.some(e => e.paused);
+          const loggableNotes = pausedNow ? [] : steerEntries.filter(e => !e.paused).map(e => e.text);
+          const omittedCount = steerEntries.length - loggableNotes.length;
           const steerText = notes.map(n => `[Mid-turn user steering]: ${n}`).join('\n');
-          audit?.record('turn.steer', { notes }, roundMeta);
+          if (loggableNotes.length) {
+            audit?.record('turn.steer', {
+              notes: loggableNotes,
+              ...(omittedCount > 0 ? { pausedNotesOmitted: omittedCount, pausedContentOmitted: true } : {}),
+            }, roundMeta);
+          } else if (anySteerPaused && !pausedNow && audit?.enabled) {
+            audit.record('turn.steer', {
+              notes: [],
+              pausedNotesOmitted: omittedCount,
+              pausedContentOmitted: true,
+            }, roundMeta);
+          }
           hooks?.onSteerApplied?.(notes, { turnId, round: rounds });
           resultParts.push({ text: steerText });
         }
-        pending = appendMessage(pending, markAuditPaused({ role: 'user', parts: resultParts }, audit));
+        const anyToolPaused = roundHadPause || toolResults.some(r => Boolean(r?._auditPaused));
+        pending = appendMessage(pending, markAuditPaused({ role: 'user', parts: resultParts }, isAuditPaused(audit) || anySteerPaused || anyToolPaused));
         lastCompletedToolRoundContext = pending;
       }
     } catch (error) {
       const cancelled = isCancelled(error, signal);
-      const unappliedSteers = pendingSteers.length ? pendingSteers.splice(0, pendingSteers.length) : [];
-      if (unappliedSteers.length) {
+      const rawUnapplied = pendingSteers.length ? pendingSteers.splice(0, pendingSteers.length) : [];
+      const pausedAtEnd = isAuditPaused(audit);
+      const unappliedSteers = pausedAtEnd ? [] : rawUnapplied.filter(e => !e.paused).map(e => e.text);
+      const omittedUnapplied = rawUnapplied.length - unappliedSteers.length;
+      if (rawUnapplied.length) {
         onStateChange?.();
-        audit?.record('turn.steer.unapplied', { notes: unappliedSteers, reason: cancelled ? 'cancelled' : 'error' }, baseTurnMeta);
+        if (unappliedSteers.length) {
+          audit?.record('turn.steer.unapplied', {
+            notes: unappliedSteers,
+            ...(omittedUnapplied > 0 ? { pausedNotesOmitted: omittedUnapplied, pausedContentOmitted: true } : {}),
+            reason: cancelled ? 'cancelled' : 'error',
+          }, baseTurnMeta);
+        } else if (!pausedAtEnd && omittedUnapplied > 0 && audit?.enabled) {
+          audit.record('turn.steer.unapplied', {
+            notes: [],
+            pausedNotesOmitted: omittedUnapplied,
+            pausedContentOmitted: true,
+            reason: cancelled ? 'cancelled' : 'error',
+          }, baseTurnMeta);
+        }
       }
       await finalizeTurnCheckpointAndPatch().catch(() => {});
       // Preserve completed tool rounds so files already modified on disk aren't forgotten by the agent.
+      const endErrorPaused = Boolean(turnHadPausedError || error?._auditPaused || isAuditPaused(audit));
       let rollbackNote = null;
       if (lastCompletedToolRoundContext) {
         rollbackNote = cancelled
           ? '[Previous turn was cancelled after completing the tool steps above.]'
-          : `[Previous turn stopped after an error (${truncateLabel(redact(error.message), 120)}) following the tool steps above.]`;
-        context = appendMessage(lastCompletedToolRoundContext, markAuditPaused({ role: 'model', parts: [{ text: rollbackNote }] }, audit));
+          : endErrorPaused
+            ? '[Previous turn stopped after an error following the tool steps above.]'
+            : `[Previous turn stopped after an error (${truncateLabel(redact(error.message), 120)}) following the tool steps above.]`;
+        context = appendMessage(lastCompletedToolRoundContext, markAuditPaused({ role: 'model', parts: [{ text: rollbackNote }] }, endErrorPaused || isAuditPaused(audit)));
         onStateChange?.();
       }
       audit?.record('turn.end', {
@@ -5228,7 +5681,8 @@ export function createAgentSession({
         shellCommands: shellCommandsCount,
         filesChanged: turnFileChanges.reduce((sum, item) => sum + (Number(item?.summary?.total) || 0), 0),
         durationMs: Math.round(performance.now() - turnStart),
-        error: error.message,
+        error: endErrorPaused ? '[omitted: audit paused]' : error.message,
+        ...(endErrorPaused ? { pausedContentOmitted: true } : {}),
         preservedProgress: Boolean(lastCompletedToolRoundContext),
         ...(rollbackNote ? { rollbackNote } : {}),
         ...(unappliedSteers.length ? { unappliedSteers } : {}),
@@ -5368,6 +5822,9 @@ export function createAgentSession({
           virtualPresent.set(op.absPath, op.type === 'write_text');
         }
       }
+      // Cancel any in-flight background compaction before mutating disk/context so a stale
+      // pre-undo compaction job can never overwrite context or emit a stale context.compressed after turn.undo.
+      bgCompactor.cancel();
       const restored = [];
       for (let i = ops.length - 1; i >= 0; i--) {
         const op = ops[i];
@@ -5425,7 +5882,7 @@ export function createAgentSession({
         ...(undoContextNote ? { contextNote: undoContextNote } : {}),
       }, { turnId: cp.turnId });
       if (undoContextNote) {
-        const pausedNow = Boolean(audit?.isPaused?.());
+        const pausedNow = isAuditPaused(audit);
         context = appendMessage(context, markAuditPaused({
           role: 'user',
           parts: [{ text: undoContextNote.user }],
@@ -5445,11 +5902,11 @@ export function createAgentSession({
       onStateChange?.();
       return context;
     },
-    getPendingSteers: () => [...pendingSteers],
+    getPendingSteers: () => pendingSteers.map(item => item.text),
     steer(message) {
       const text = String(message ?? '').trim();
       if (!text) return 0;
-      pendingSteers.push(text);
+      pendingSteers.push({ text, paused: isAuditPaused(audit) });
       onStateChange?.();
       return pendingSteers.length;
     },
@@ -5521,10 +5978,12 @@ export function createAgentSession({
           filePath: resumed.filePath || null,
           turnsRestored: resumed.turnsRestored ?? 0,
           hadSummary: Boolean(resumed.hadSummary),
+          ...(resumed.pausedContentOmitted ? { pausedContentOmitted: true } : {}),
         },
         tokensRestored: context.tokens,
         planCount: currentPlan.length,
         restoredContents: safeRestored.messages,
+        ...(safeRestored.hadPausedMessages || resumed.pausedContentOmitted ? { pausedContentOmitted: true } : {}),
       });
       onStateChange?.();
       return context;

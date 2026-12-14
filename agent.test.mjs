@@ -10,7 +10,7 @@ import {
   createBackgroundProcessManager,
   loadWorkspaceContext,
 } from './agent.mjs';
-import { createAuditLogger, parseAuditJsonl } from './audit.mjs';
+import { buildTrajectories, createAuditLogger, loadAuditSessionContext, parseAuditJsonl } from './audit.mjs';
 
 function makeOpenAiSse(chunks) {
   const body = chunks.map(c => `data: ${typeof c === 'string' ? c : JSON.stringify(c)}\n\n`).join('');
@@ -1295,4 +1295,895 @@ test('Milestone 5 round-3 hardening: cross-thought/signature-only split credenti
   });
   const codeTurn = await codeSession.turn([{ text: 'Show JS snippet' }]);
   assert.equal(codeTurn.replyText, 'const token = parseToken(input);');
+});
+
+test('Milestone 1 (v0.1.23): real audit logger preserves code idempotently, redacts split reasoningDetails, tags paused /undo, and preserves paused /steer provenance', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agent-m1-v23-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'app.js'), 'export const value = 1;\n', 'utf8');
+
+  const { createAuditLogger, parseAuditJsonl } = await import('./audit.mjs');
+  const { createRedactor } = await import('./agent.mjs');
+  const auditFile = join(dir, 'session.jsonl');
+  const customSecret = 'SUPER_CUSTOM_TOKEN_9876543210XYZ';
+  const redact = createRedactor([customSecret]);
+  const audit = createAuditLogger({ filePath: auditFile, sessionId: 'm1-v23', redact });
+
+  const codeReply = [
+    'const token = tokens[i];',
+    'bos_token = tokenizer.bos_token',
+    'pad_token = "[PAD]"',
+    'API_KEY=sk-proj-abc123456789012345678901',
+  ].join('\n');
+
+  let reqCount = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    key: 'sk-or-v1-testkey000000000000000000000',
+    autoApprove: true,
+    redact,
+    audit,
+    fetchImpl: async () => {
+      reqCount++;
+      // Turn 1: code preservation + idempotence + split secret across OpenRouter reasoning_details indices
+      if (reqCount === 1) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_details: [{ type: 'reasoning.text', index: 0, text: 'Checking key ' + customSecret.slice(0, 12) }] } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_details: [{ type: 'reasoning.text', index: 1, text: customSecret.slice(12) + ' done' }] } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: codeReply }, finish_reason: 'stop' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      // Turn 2: edit app.js so we can test paused /undo with real createAuditLogger
+      if (reqCount === 2) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_edit_1', function: { name: 'edit_file', arguments: JSON.stringify({ path: 'app.js', oldText: 'value = 1', newText: 'value = 2' }) } }] }, finish_reason: 'tool_calls' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (reqCount === 3) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Updated app.js' }, finish_reason: 'stop' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      // Turn 3: pause audit, queue steer while paused, resume audit BEFORE model finishes -> steer must NOT leak!
+      if (reqCount === 4) {
+        audit.pause();
+        session.steer('PAUSED_STEER_SECRET_4242');
+        audit.resume();
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'First draft before steer' }, finish_reason: 'stop' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (reqCount === 5) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Applied steer cleanly' }, finish_reason: 'stop' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      // Turn 4: stream drops with split secret in partialReasoningDetails
+      const brokenSse = [
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_details: [{ type: 'reasoning.text', index: 0, text: 'Partial ' + customSecret.slice(0, 14) }] } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_details: [{ type: 'reasoning.text', index: 1, text: customSecret.slice(14) + ' tail' }] } }] })}\n\n`,
+      ].join('');
+      return new Response(brokenSse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+
+  // 1. Turn 1: identical code preservation in model.response.text & turn.end.finalReply + split reasoningDetails redacted
+  await session.turn([{ text: 'Show tokenizer snippet' }]);
+
+  // 2. Turn 2 + paused /undo on real createAuditLogger + resumeSession must NOT leak paused undo note
+  await session.turn([{ text: 'Bump value to 2' }]);
+  audit.pause();
+  const undoRes = await session.undoLastTurn();
+  assert.equal(undoRes.undone, true);
+  audit.resume();
+  session.resumeSession({
+    sessionId: 'snap',
+    filePath: '/tmp/snap.jsonl',
+    turnsRestored: 2,
+    hadSummary: false,
+    context: session.getContext(),
+  });
+
+  // 3. Turn 3: steer queued while paused, then resumed before consumption -> must NOT appear in turn.steer or resumed context
+  await session.turn([{ text: 'Test paused steer provenance' }]);
+  session.resumeSession({
+    sessionId: 'snap2',
+    filePath: '/tmp/snap2.jsonl',
+    turnsRestored: 3,
+    hadSummary: false,
+    context: session.getContext(),
+  });
+
+  // 4. Turn 4: broken stream with split secret in partialReasoningDetails
+  await assert.rejects(session.turn([{ text: 'Trigger partial error' }]));
+
+  await audit.flush({ strict: true });
+  const rawLog = await readFile(auditFile, 'utf8');
+  const events = parseAuditJsonl(rawLog);
+
+  // Check Turn 1: model.response.text === turn.end.finalReply, normal code preserved, no `[redacted]]`, no split secret in reasoningDetails
+  const turn1Model = events.find(e => e.type === 'model.response' && e.turnId === 1);
+  const turn1End = events.find(e => e.type === 'turn.end' && e.turnId === 1);
+  assert.ok(turn1Model && turn1End);
+  assert.equal(turn1Model.data.text, turn1End.data.finalReply, 'model.response.text and turn.end.finalReply must match identically');
+  assert.ok(turn1Model.data.text.includes('const token = tokens[i];'));
+  assert.ok(turn1Model.data.text.includes('bos_token = tokenizer.bos_token'));
+  assert.ok(turn1Model.data.text.includes('pad_token = "[PAD]"'));
+  assert.ok(turn1Model.data.text.includes('API_KEY=[redacted]'));
+  assert.equal(turn1Model.data.text.includes('[redacted]]'), false, 'must not produce double bracket [redacted]]');
+  const joinedDetails = (turn1Model.data.reasoningDetails || []).map(d => d.text || d.summary || '').join('');
+  assert.equal(joinedDetails.includes(customSecret), false, 'split secret must not survive across reasoningDetails entries');
+
+  // Check Turn 2 paused /undo: undo note must NOT leak into session.resumed restoredContents
+  const resumed1 = events.find(e => e.type === 'session.resumed' && e.data?.resumedFrom?.sessionId === 'snap');
+  assert.ok(resumed1);
+  assert.equal(JSON.stringify(resumed1.data).includes('User ran /undo'), false, 'paused /undo contextNote must not leak after resume');
+
+  // Check Turn 3 paused /steer: PAUSED_STEER_SECRET_4242 must NEVER appear anywhere in raw log
+  assert.equal(rawLog.includes('PAUSED_STEER_SECRET_4242'), false, 'steer queued while paused must never leak after resume');
+  const steerEv = events.find(e => e.type === 'turn.steer' && e.turnId === 3);
+  assert.ok(steerEv);
+  assert.equal(steerEv.data.pausedContentOmitted, true);
+  assert.deepEqual(steerEv.data.notes, []);
+
+  // Check Turn 4 partialReasoningDetails: split secret must NOT survive
+  const modelErr = events.find(e => e.type === 'model.error' && e.turnId === 4);
+  assert.ok(modelErr);
+  const joinedPartialDetails = (modelErr.data.partialReasoningDetails || []).map(d => d.text || d.summary || '').join('');
+  assert.equal(joinedPartialDetails.includes(customSecret), false, 'split secret must not survive across partialReasoningDetails entries');
+  assert.equal(rawLog.includes(customSecret), false, 'customSecret must never appear anywhere in audit log');
+});
+
+test('Milestone 2 (v0.1.23): transactional bgCompactor suppresses phantom events on cancel/failure and shell turn.patch emits exact net diffs for A->B->C and A->B->A', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agent-m2-v23-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'multi.txt'), 'line-A\n', 'utf8');
+  await writeFile(join(dir, 'revert.txt'), 'orig-A\n', 'utf8');
+  await writeFile(join(dir, 'big.txt'), 'X'.repeat(4000) + '\n', 'utf8');
+
+  // 1. Multi-step shell net patches: A->B->C and A->B->A within a single turn
+  const patchEvents = [];
+  const patchAudit = {
+    enabled: true,
+    paused: false,
+    record: (type, data, meta) => patchEvents.push({ type, data, meta }),
+  };
+  let patchReq = 0;
+  const patchSession = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    key: 'sk-or-v1-testkey000000000000000000000',
+    autoApprove: true,
+    audit: patchAudit,
+    fetchImpl: async () => {
+      patchReq++;
+      if (patchReq === 1) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'sh_1', function: { name: 'shell', arguments: JSON.stringify({ command: "printf 'line-B\\n' > multi.txt && printf 'temp-B\\n' > revert.txt" }) } }] }, finish_reason: 'tool_calls' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (patchReq === 2) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'sh_2', function: { name: 'shell', arguments: JSON.stringify({ command: "printf 'line-C\\n' > multi.txt && printf 'orig-A\\n' > revert.txt" }) } }] }, finish_reason: 'tool_calls' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      const sse = [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'Shell edits done.' }, finish_reason: 'stop' }] })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join('');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+
+  await patchSession.turn([{ text: 'Run two shell edits' }]);
+  const turnPatch = patchEvents.find(e => e.type === 'turn.patch');
+  assert.ok(turnPatch, 'turn.patch should be emitted');
+  const multiPatch = turnPatch.data.files.find(f => f.path === 'multi.txt');
+  const revertPatch = turnPatch.data.files.find(f => f.path === 'revert.txt');
+  assert.ok(multiPatch && multiPatch.diff, 'multi.txt should have a net diff');
+  assert.ok(multiPatch.diff.includes('-line-A'), 'net diff should start from original A');
+  assert.ok(multiPatch.diff.includes('+line-C'), 'net diff should end at final C');
+  assert.equal(multiPatch.diff.includes('line-B'), false, 'net diff should not stop at intermediate B');
+  assert.equal(revertPatch, undefined, 'A->B->A reverted file must be omitted from turn.patch');
+
+  // 2. Transactional bgCompactor: failed/cancelled background compaction emits ZERO phantom context.pruned / context.compressed events
+  await writeFile(join(dir, 'small.txt'), 'Y'.repeat(300) + '\n', 'utf8');
+  const bgEvents = [];
+  const bgAudit = {
+    enabled: true,
+    paused: false,
+    record: (type, data, meta) => bgEvents.push({ type, data, meta }),
+  };
+  let bgReq = 0;
+  let releaseSummary = null;
+  let failSummary = true;
+  let holdSummary = false;
+  let settledCount = 0;
+  let summaryCalled = 0;
+  const bgSession = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    key: 'sk-or-v1-testkey000000000000000000000',
+    autoApprove: true,
+    audit: bgAudit,
+    enableBackgroundCompaction: true,
+    contextLimit: 3500,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const isSummaryCall = Array.isArray(body.messages) && body.messages.some(m => typeof m.content === 'string' && m.content.includes('Write a concise factual handoff'));
+      if (isSummaryCall) {
+        summaryCalled++;
+        if (failSummary) {
+          return new Response('upstream error', { status: 400 });
+        }
+        if (holdSummary) {
+          await new Promise((resolvePromise, rejectPromise) => {
+            releaseSummary = resolvePromise;
+            init.signal?.addEventListener('abort', () => rejectPromise(Object.assign(Error('Aborted'), { name: 'AbortError' })), { once: true });
+          });
+        }
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Committed bg summary' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        );
+      }
+      bgReq++;
+      // Final reply pushes both upperBound and estimated token count (~bytes/4) over effectiveThreshold (2975) right as turn ends
+      const sse = [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: `Reply #${bgReq}: ` + 'Z'.repeat(14000) }, finish_reason: 'stop' }] })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join('');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+
+  // Fail case: background worker summarize returns HTTP 400 -> settles with ZERO phantom events
+  let settledResolve;
+  const settledPromise = new Promise(r => { settledResolve = r; });
+  await bgSession.turn([{ text: 'Trigger failing bg compaction' }], undefined, {}, {
+    onBackgroundCompactSettled: () => {
+      settledCount++;
+      settledResolve();
+    },
+  });
+  await Promise.race([settledPromise, new Promise(r => setTimeout(r, 500))]);
+  assert.ok(settledCount >= 1 && summaryCalled >= 1, 'background compactor should run and settle after failed summarize');
+  const phantomBgEvents = bgEvents.filter(e => (e.type === 'context.pruned' || e.type === 'context.compressed') && e.data?.mode === 'background');
+  assert.equal(phantomBgEvents.length, 0, 'failed background compaction must not emit phantom context.pruned or context.compressed');
+
+  // Cancel-in-flight case: reset session, run turn triggering bg compaction while summary is held, then cancel via resetContext()
+  bgSession.resetContext();
+  failSummary = false;
+  holdSummary = true;
+  await bgSession.turn([{ text: 'Trigger cancelled bg compaction' }]);
+  await new Promise(r => setTimeout(r, 30));
+  bgSession.resetContext();
+  releaseSummary?.();
+  await new Promise(r => setTimeout(r, 30));
+  const phantomAfterCancel = bgEvents.filter(e => (e.type === 'context.pruned' || e.type === 'context.compressed') && e.data?.mode === 'background');
+  assert.equal(phantomAfterCancel.length, 0, 'cancelled background compaction must not emit phantom context.pruned or context.compressed');
+
+  // Success case: when background compaction commits via onUpdate, context.compressed IS recorded
+  holdSummary = false;
+  let updatedResolve;
+  const updatedPromise = new Promise(r => { updatedResolve = r; });
+  await bgSession.turn([{ text: 'Trigger committed bg compaction' }], undefined, {}, {
+    onBackgroundCompactUpdate: () => updatedResolve(),
+  });
+  await Promise.race([updatedPromise, new Promise(r => setTimeout(r, 500))]);
+  const committedBg = bgEvents.filter(e => e.type === 'context.compressed' && e.data?.mode === 'background');
+  assert.equal(committedBg.length, 1, 'committed background compaction must record context.compressed');
+});
+
+test('Milestone 4 (v0.1.23): subagent.trace preserves rawArgs, invalidArgsError, reasoningDetails, finishReason, and truncated', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agent-m4-v23-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'sample.txt'), 'hello world\n', 'utf8');
+
+  const events = [];
+  const audit = {
+    enabled: true,
+    paused: false,
+    record: (type, data, meta) => events.push({ type, data, meta }),
+  };
+
+  let callNum = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    key: 'sk-or-v1-testkey000000000000000000000',
+    autoApprove: true,
+    audit,
+    fetchImpl: async () => {
+      callNum++;
+      // Parent round 1: invoke delegate_explore
+      if (callNum === 1) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'parent_de_1', function: { name: 'delegate_explore', arguments: JSON.stringify({ question: 'Inspect sample.txt' }) } }] }, finish_reason: 'tool_calls' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      // Subagent round 1: malformed tool-call JSON
+      if (callNum === 2) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'sub_bad_1', function: { name: 'read_file', arguments: '{"path":' } }] }, finish_reason: 'tool_calls' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      // Subagent round 2: truncated reply (finish_reason: 'length') with reasoning_details summary
+      if (callNum === 3) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_details: [{ type: 'reasoning.summary', summary: 'Checked sample file.' }], content: 'Partial finding cut off' }, finish_reason: 'length' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      // Parent round 2: final answer
+      const sse = [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'Subagent finished.' }, finish_reason: 'stop' }] })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join('');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+
+  await session.turn([{ text: 'Explore the repo' }]);
+  const trace = events.find(e => e.type === 'subagent.trace');
+  assert.ok(trace, 'expected subagent.trace event');
+  assert.equal(trace.data.truncated, true, 'subagent.trace must flag truncated when a subagent response hit length limit');
+  const subAssistants = trace.data.messages.filter(m => m.role === 'assistant');
+  assert.equal(subAssistants.length, 2);
+  assert.equal(subAssistants[0].tool_calls[0].function.arguments, '{"path":', 'subagent must preserve raw malformed JSON arguments');
+  assert.ok(subAssistants[0].tool_calls[0].invalidArgsError, 'subagent must preserve invalidArgsError');
+  assert.equal(subAssistants[1].finishReason, 'length');
+  assert.equal(subAssistants[1].truncated, true);
+  assert.ok(Array.isArray(subAssistants[1].reasoningDetails) && subAssistants[1].reasoningDetails[0].summary === 'Checked sample file.');
+});
+
+test('Milestone 5 (v0.1.23): paused file edits, paused subagent traces, mixed-field reasoningDetails, and /undo canceling in-flight bgCompactor', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agent-m5-v23-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'seed.txt'), 'seed\n');
+
+  const { createAuditLogger, parseAuditJsonl, buildTrajectories } = await import('./audit.mjs');
+
+  // 1. P0-2a: Paused file edit must NEVER leak into turn.patch after resuming mid-turn
+  const editLog = join(dir, 'paused-edit.jsonl');
+  const editAudit = createAuditLogger({ filePath: editLog, sessionId: 'm5-paused-edit' });
+  editAudit.record('session.start', { model: 'gemini-3-pro-preview', environment: { workspace: dir } });
+  let editCall = 0;
+  const editSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-3-pro-preview',
+    key: 'AIzaSyFakeTestKey0000000000000000000000000',
+    autoApprove: true,
+    audit: editAudit,
+    fetchImpl: async () => {
+      editCall++;
+      if (editCall === 1) {
+        editAudit.pause();
+        const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'w1', name: 'write_file', args: { path: 'x.txt', content: 'PAUSED_EDIT_45555\n' } } }] }, finishReason: 'STOP' }] })}\n\n`;
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      editAudit.resume();
+      const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Wrote x.txt.' }] }, finishReason: 'STOP' }] })}\n\n`;
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  await editSession.turn([{ text: 'Create x.txt' }]);
+  await editAudit.close();
+  const editRaw = await readFile(editLog, 'utf8');
+  assert.equal(editRaw.includes('PAUSED_EDIT_45555'), false, 'paused write_file diff must never leak into turn.patch');
+  const editEvents = parseAuditJsonl(editRaw);
+  const patchEv = editEvents.find(e => e.type === 'turn.patch');
+  assert.ok(patchEv && patchEv.data.pausedContentOmitted === true && patchEv.data.pausedFilesOmitted === 1);
+  const [editTraj] = buildTrajectories(editEvents);
+  assert.equal(editTraj.signals.hadAuditPause, true);
+  assert.notEqual(editTraj.signals.tier, 'gold');
+
+  // 2. P0-2b: Paused subagent activity must NEVER leak into subagent.trace after parent resumes
+  const subLog = join(dir, 'paused-sub.jsonl');
+  const subAudit = createAuditLogger({ filePath: subLog, sessionId: 'm5-paused-sub' });
+  subAudit.record('session.start', { model: 'gemini-3-pro-preview', environment: { workspace: dir } });
+  let subCall = 0;
+  const subSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-3-pro-preview',
+    key: 'AIzaSyFakeTestKey0000000000000000000000000',
+    autoApprove: true,
+    audit: subAudit,
+    fetchImpl: async () => {
+      subCall++;
+      if (subCall === 1) {
+        const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'de1', name: 'delegate_explore', args: { question: 'Inspect seed.txt' } } }] }, finishReason: 'STOP' }] })}\n\n`;
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (subCall === 2) {
+        subAudit.pause();
+        const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'r1', name: 'read_file', args: { path: 'seed.txt' } } }] }, finishReason: 'STOP' }] })}\n\n`;
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (subCall === 3) {
+        const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Found PAUSED_CHILD_439 in seed.txt' }] }, finishReason: 'STOP' }] })}\n\n`;
+        // Resume parent right as child finishes — child ALREADY had paused events!
+        subAudit.resume();
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Exploration complete.' }] }, finishReason: 'STOP' }] })}\n\n`;
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  await subSession.turn([{ text: 'Explore seed' }]);
+  await subAudit.close();
+  const subRaw = await readFile(subLog, 'utf8');
+  assert.equal(subRaw.includes('PAUSED_CHILD_439'), false, 'paused child output must never leak into subagent.trace');
+  const subEvents = parseAuditJsonl(subRaw);
+  const subTraceEv = subEvents.find(e => e.type === 'subagent.trace');
+  assert.ok(subTraceEv && subTraceEv.data.pausedContentOmitted === true);
+  const [subTraj] = buildTrajectories(subEvents);
+  assert.equal(subTraj.signals.hadAuditPause, true);
+
+  // 3. P0-3: Mixed-field OpenRouter reasoningDetails (text + summary) redacts full split secret on both normal & interrupted streams
+  const mixLog = join(dir, 'mixed-reasoning.jsonl');
+  const mixAudit = createAuditLogger({ filePath: mixLog, sessionId: 'm5-mixed-reasoning' });
+  mixAudit.record('session.start', { model: 'anthropic/claude-sonnet-4', environment: { workspace: dir } });
+  let mixCall = 0;
+  const mixSession = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    key: 'sk-or-v1-testkey000000000000000000000',
+    autoApprove: true,
+    audit: mixAudit,
+    fetchImpl: async () => {
+      mixCall++;
+      if (mixCall === 1) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_details: [{ type: 'reasoning.text', text: 'API_KEY=abcde' }] } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_details: [{ type: 'reasoning.summary', summary: 'fghijklmnop' }] } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'Done.' }, finish_reason: 'stop' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      // Interrupted stream mid-response: delay stream error so chunks are genuinely parsed into partialReasoningDetails
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_details: [{ type: 'reasoning.text', text: 'API_KEY=11111' }] } }] })}\n\n`));
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_details: [{ type: 'reasoning.summary', summary: '222223333344444' }] } }] })}\n\n`));
+          setTimeout(() => controller.error(new Error('stream dropped')), 20);
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  await mixSession.turn([{ text: 'Check mixed reasoning' }]);
+  await assert.rejects(() => mixSession.turn([{ text: 'Drop mid-stream' }]));
+  await mixAudit.close();
+  const mixRaw = await readFile(mixLog, 'utf8');
+  const mixEvents = parseAuditJsonl(mixRaw);
+  const mixErrEv = mixEvents.find(e => e.type === 'model.error');
+  assert.ok(mixErrEv && Array.isArray(mixErrEv.data?.partialReasoningDetails) && mixErrEv.data.partialReasoningDetails.length === 2, 'interrupted stream must genuinely capture partialReasoningDetails');
+  assert.equal(mixRaw.includes('fghijklmnop'), false, 'suffix of mixed text+summary secret leaked into model.response');
+  assert.equal(mixRaw.includes('11111'), false, 'numeric prefix of split API_KEY leaked into model.error');
+  assert.equal(mixRaw.includes('222223333344444'), false, 'numeric suffix of mixed text+summary secret leaked into model.error');
+
+  // 3b. P0-2 (shell pause) & P0-3 (mid-stream pause/resume inside subagent & parent stream + path omission)
+  const shellPauseLog = join(dir, 'paused-shell.jsonl');
+  const shellPauseAudit = createAuditLogger({ filePath: shellPauseLog, sessionId: 'm5-paused-shell' });
+  shellPauseAudit.record('session.start', { model: 'gemini-3-pro-preview', environment: { workspace: dir } });
+  let shCall = 0;
+  const shSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-3-pro-preview',
+    key: 'AIzaSyFakeTestKey0000000000000000000000000',
+    autoApprove: true,
+    audit: shellPauseAudit,
+    fetchImpl: async () => {
+      shCall++;
+      if (shCall === 1) {
+        const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'w1', name: 'write_file', args: { path: 'probe.txt', content: 'public\n' } } }] }, finishReason: 'STOP' }] })}\n\n`;
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (shCall === 2) {
+        shellPauseAudit.pause();
+        const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'sh1', name: 'shell', args: { command: 'echo HIDDEN_SHELL_999 > probe.txt' } } }] }, finishReason: 'STOP' }] })}\n\n`;
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      shellPauseAudit.resume();
+      const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Done updating probe.' }] }, finishReason: 'STOP' }] })}\n\n`;
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  await shSession.turn([{ text: 'Update probe.txt' }]);
+  await shellPauseAudit.close();
+  const shRaw = await readFile(shellPauseLog, 'utf8');
+  assert.equal(shRaw.includes('HIDDEN_SHELL_999'), false, 'paused shell overwrite of checkpointed file must never leak into turn.patch');
+  const shPatch = parseAuditJsonl(shRaw).find(e => e.type === 'turn.patch');
+  assert.ok(shPatch && shPatch.data.pausedContentOmitted === true);
+
+  // Mid-stream pause-and-resume inside a single delegate_explore SSE response must omit path, answer, and messages
+  const midStreamLog = join(dir, 'midstream-pause.jsonl');
+  const midStreamAudit = createAuditLogger({ filePath: midStreamLog, sessionId: 'm5-midstream-pause' });
+  midStreamAudit.record('session.start', { model: 'gemini-3-pro-preview', environment: { workspace: dir } });
+  let msCall = 0;
+  const msSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-3-pro-preview',
+    key: 'AIzaSyFakeTestKey0000000000000000000000000',
+    autoApprove: true,
+    audit: midStreamAudit,
+    fetchImpl: async () => {
+      msCall++;
+      if (msCall === 1) {
+        const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'de1', name: 'delegate_explore', args: { question: 'Check secret dir', path: 'private/secret-dir' } } }] }, finishReason: 'STOP' }] })}\n\n`;
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (msCall === 2) {
+        // Pause and resume completely BETWEEN two SSE chunks during the child stream!
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'First ' }] } }] })}\n\n`));
+            setTimeout(() => {
+              midStreamAudit.pause();
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'HIDDEN_MIDSTREAM_CHUNK ' }] } }] })}\n\n`));
+              midStreamAudit.resume();
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'done.' }] }, finishReason: 'STOP' }] })}\n\n`));
+              controller.close();
+            }, 10);
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Finished exploring.' }] }, finishReason: 'STOP' }] })}\n\n`;
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  await msSession.turn([{ text: 'Explore private dir' }]);
+  await midStreamAudit.close();
+  const msRaw = await readFile(midStreamLog, 'utf8');
+  assert.equal(msRaw.includes('HIDDEN_MIDSTREAM_CHUNK'), false, 'mid-stream pause+resume in subagent must never leak into subagent.trace or tool.result');
+  const msEvents = parseAuditJsonl(msRaw);
+  const msTrace = msEvents.find(e => e.type === 'subagent.trace');
+  const msToolRes = msEvents.find(e => e.type === 'tool.result' && e.data?.tool === 'delegate_explore');
+  assert.equal(msTrace.data.pausedContentOmitted, true);
+  assert.equal(msTrace.data.path.includes('secret-dir'), false, 'paused subagent.trace must omit path');
+  assert.equal(msToolRes.data.path.includes('secret-dir'), false, 'paused delegate_explore tool.result must omit path');
+
+  // 3c. Round-3 P0-B regressions: (1) parent emits delegate_explore while paused then resumes before execution,
+  //     (2) child SSE error during pause, (3) parent SSE error during pause
+  const p0bLog = join(dir, 'p0b-pause-prov.jsonl');
+  const p0bAudit = createAuditLogger({ filePath: p0bLog, sessionId: 'm5-p0b' });
+  p0bAudit.record('session.start', { model: 'gemini-3-pro-preview', environment: { workspace: dir } });
+  let p0bCall = 0;
+  const p0bSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-3-pro-preview',
+    key: 'AIzaSyFakeTestKey0000000000000000000000000',
+    autoApprove: true,
+    audit: p0bAudit,
+    fetchImpl: async () => {
+      p0bCall++;
+      if (p0bCall === 1) {
+        // Parent emits delegate_explore while paused, then resumes right before tool executes
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            p0bAudit.pause();
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'de_p', name: 'delegate_explore', args: { question: 'SECRET_Q_881', path: 'secret/sub_881' } } }] }, finishReason: 'STOP' }] })}\n\n`));
+            p0bAudit.resume();
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (p0bCall === 2) {
+        // Child fails with sensitive SSE error while paused, then resumes before error surfaces
+        const stream = new ReadableStream({
+          start(controller) {
+            setTimeout(() => {
+              p0bAudit.pause();
+              p0bAudit.resume();
+              controller.error(new Error('CHILD_PRIVATE_ERR_882'));
+            }, 5);
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      if (p0bCall === 3) {
+        // Parent recovers after child error
+        const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Handled subagent error.' }] }, finishReason: 'STOP' }] })}\n\n`;
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      // Turn 2: Parent receives SSE error during pause, then resumes before catch records turn.end
+      const stream = new ReadableStream({
+        start(controller) {
+          setTimeout(() => {
+            p0bAudit.pause();
+            p0bAudit.resume();
+            controller.error(new Error('PARENT_PRIVATE_ERR_883'));
+          }, 5);
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  await p0bSession.turn([{ text: 'Run turn 1' }]);
+  await assert.rejects(() => p0bSession.turn([{ text: 'Run turn 2' }]));
+  await p0bAudit.close();
+  const p0bRaw = await readFile(p0bLog, 'utf8');
+  assert.equal(p0bRaw.includes('SECRET_Q_881'), false, 'question from paused originating round must never leak');
+  assert.equal(p0bRaw.includes('secret/sub_881'), false, 'path from paused originating round must never leak');
+  assert.equal(p0bRaw.includes('CHILD_PRIVATE_ERR_882'), false, 'paused child SSE error must never leak');
+  assert.equal(p0bRaw.includes('PARENT_PRIVATE_ERR_883'), false, 'paused parent SSE error must never leak into turn.end');
+
+  // 4. P1-6: /undo must cancel an in-flight bgCompactor job so stale compaction never overwrites the undo note
+  const undoLog = join(dir, 'undo-bg.jsonl');
+  const undoAudit = createAuditLogger({ filePath: undoLog, sessionId: 'm5-undo-bg' });
+  undoAudit.record('session.start', { model: 'anthropic/claude-sonnet-4', environment: { workspace: dir } });
+  let releaseSummary;
+  const summaryGate = new Promise(resolve => { releaseSummary = resolve; });
+  let bgStartedResolve;
+  const bgStarted = new Promise(resolve => { bgStartedResolve = resolve; });
+  let undoCall = 0;
+  const undoSession = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'anthropic/claude-sonnet-4',
+    key: 'sk-or-v1-testkey000000000000000000000',
+    autoApprove: true,
+    audit: undoAudit,
+    enableBackgroundCompaction: true,
+    contextLimit: 3500,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init?.body || '{}');
+      const isSummaryCall = Array.isArray(body.messages) && body.messages.some(m => typeof m.content === 'string' && m.content.includes('Write a concise factual handoff'));
+      if (isSummaryCall) {
+        bgStartedResolve();
+        await summaryGate;
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'STALE_PRE_UNDO_SUMMARY' }, finish_reason: 'stop' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      undoCall++;
+      if (undoCall === 1) {
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'e1', function: { name: 'write_file', arguments: JSON.stringify({ path: 'target.txt', content: 'EDITED ' + 'X'.repeat(600) }) } }] }, finish_reason: 'tool_calls' }] })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      const sse = [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'Edited target.txt ' + 'Y'.repeat(5000) }, finish_reason: 'stop' }] })}\n\n`,
+        'data: [DONE]\n\n',
+      ].join('');
+      return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  await undoSession.turn([{ text: 'Edit target.txt ' + 'Z'.repeat(6000) }]);
+  await bgStarted;
+  const undoRes = await undoSession.undoLastTurn();
+  assert.equal(undoRes.undone, true);
+  assert.match(JSON.stringify(undoSession.getContext().contents), /User ran \/undo/);
+  releaseSummary();
+  await new Promise(r => setTimeout(r, 40));
+  assert.match(JSON.stringify(undoSession.getContext().contents), /User ran \/undo/, 'stale bgCompactor must not overwrite live undo note');
+  assert.doesNotMatch(JSON.stringify(undoSession.getContext().contents), /STALE_PRE_UNDO_SUMMARY/);
+  await undoAudit.close();
+  const undoEvents = parseAuditJsonl(await readFile(undoLog, 'utf8'));
+  assert.equal(undoEvents.some(e => e.type === 'context.compressed'), false, 'cancelled pre-undo bgCompactor must not emit context.compressed');
+
+  // 5. Round-8 & Round-9 P0-2 / P1-1: real createAuditLogger end-to-end verification for delegate_explore -> read_file
+  //    (both credential redaction AND source preservation) AND malformed OpenRouter tool rawArgs containing JSON-escaped credentials.
+  await writeFile(
+    join(dir, 'creds-fixture.txt'),
+    'TOKEN="SECRETACCESSVALUE"\n{"token":"SECRETACCESSVALUE"}\nconst prompt = "Password: "; const password = "SECRETACCESSVALUE";\nservice_pwd=SECRETACCESSVALUE\n',
+    'utf8',
+  );
+  await writeFile(
+    join(dir, 'source-fixture.js'),
+    'const prompt = "Password: ";\nconst url = "/login?token=" + encodeURIComponent(token);\nconst token = accessToken;\nconst token2 = await getToken();\nconst password = getUserPassword(request);\n',
+    'utf8',
+  );
+  const subCredLog = join(dir, 'subagent-creds.jsonl');
+  const subCredAudit = createAuditLogger({ filePath: subCredLog, sessionId: 'm5-r8-subcred' });
+  subCredAudit.record('session.start', { model: 'openai/gpt-5', provider: 'openrouter', environment: { workspace: dir } });
+  let scCall = 0;
+  const subCredSession = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'openai/gpt-5',
+    key: 'sk-or-v1-test-key-000000000000000000000000',
+    autoApprove: true,
+    audit: subCredAudit,
+    fetchImpl: async () => {
+      scCall++;
+      if (scCall === 1) {
+        // Parent calls delegate_explore
+        return makeOpenAiSse([
+          { choices: [{ delta: { tool_calls: [{ index: 0, id: 'de_sec', function: { name: 'delegate_explore', arguments: JSON.stringify({ question: 'Read creds-fixture.txt and source-fixture.js' }) } }] }, finish_reason: 'tool_calls' }] },
+          '[DONE]',
+        ]);
+      }
+      if (scCall === 2) {
+        // Child calls read_file on both fixtures
+        return makeOpenAiSse([
+          { choices: [{ delta: { tool_calls: [
+            { index: 0, id: 'rf_sec', function: { name: 'read_file', arguments: JSON.stringify({ path: 'creds-fixture.txt' }) } },
+            { index: 1, id: 'rf_src', function: { name: 'read_file', arguments: JSON.stringify({ path: 'source-fixture.js' }) } },
+          ] }, finish_reason: 'tool_calls' }] },
+          '[DONE]',
+        ]);
+      }
+      if (scCall === 3) {
+        // Child finishes
+        return makeOpenAiSse([
+          { choices: [{ delta: { content: 'Read completed.' }, finish_reason: 'stop' }] },
+          '[DONE]',
+        ]);
+      }
+      if (scCall === 4) {
+        // Parent emits a malformed OpenRouter tool call combining a Password: prompt and single-quoted double-quote with JSON-escaped credentials in rawArgs
+        const malformedWithPrompt = JSON.stringify({
+          path: 'out.txt',
+          content: 'const s = \'"\';\nconst prompt = "Password: ";\nTOKEN="SECRETACCESSVALUE"\n{"token":"SECRETACCESSVALUE"}',
+        }).slice(0, -1);
+        return makeOpenAiSse([
+          { choices: [{ delta: { tool_calls: [{ index: 0, id: 'bad_json', function: { name: 'write_file', arguments: malformedWithPrompt } }] }, finish_reason: 'tool_calls' }] },
+          '[DONE]',
+        ]);
+      }
+      return makeOpenAiSse([
+        { choices: [{ delta: { content: 'Finished safely.' }, finish_reason: 'stop' }] },
+        '[DONE]',
+      ]);
+    },
+  });
+  await subCredSession.turn([{ text: 'Inspect creds fixture via subagent' }]);
+  await subCredAudit.close();
+  const subCredRaw = await readFile(subCredLog, 'utf8');
+  assert.equal(subCredRaw.includes('SECRETACCESSVALUE'), false, 'delegate_explore read_file and malformed rawArgs must NEVER leak credentials into real JSONL audit');
+  const subCredEvents = parseAuditJsonl(subCredRaw);
+  const subCredTraceEv = subCredEvents.find(e => e.type === 'subagent.trace');
+  assert.ok(subCredTraceEv, 'expected subagent.trace event');
+  assert.equal(JSON.stringify(subCredTraceEv).includes('SECRETACCESSVALUE'), false);
+  const [subCredTraj] = buildTrajectories(subCredEvents);
+  assert.ok(subCredTraj && subCredTraj.subagentTraces.length === 1);
+  assert.equal(JSON.stringify(subCredTraj).includes('SECRETACCESSVALUE'), false, 'exported trajectory subagentTraces must never contain leaked credentials');
+  const srcToolMsg = subCredTraj.subagentTraces[0].messages.find(m => m.role === 'tool' && m.tool_call_id === 'rf_src');
+  assert.ok(srcToolMsg, 'expected delegated read_file result for source-fixture.js');
+  const parsedSrcResult = JSON.parse(srcToolMsg.content);
+  assert.equal(
+    parsedSrcResult.text,
+    'const prompt = "Password: ";\nconst url = "/login?token=" + encodeURIComponent(token);\nconst token = accessToken;\nconst token2 = await getToken();\nconst password = getUserPassword(request);\n',
+    'delegated source-fixture.js must not be corrupted by escaped-quote or JSON-boundary redaction',
+  );
+
+  // 6. Round-10 P0-4: real createAgentSession + real inline compaction with split user credentials across multipart text
+  //    (and across an intervening attachment) must redact in turn.start AND restore cleanly without leaking, duplicating, or [Restored prior context.].
+  await writeFile(join(dir, 'big-fixture.txt'), 'line of text for inline compaction\n'.repeat(160), 'utf8');
+  for (const [variant, promptParts] of [
+    ['split-text', [{ text: 'inspect token=' }, { text: 'SECRETACCESSVALUE' }]],
+    ['split-attach', [{ text: 'inspect token=' }, { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }, { text: 'SECRETACCESSVALUE' }]],
+    ['boundary-text', [{ text: 'inspect' }, { text: 'API_KEY=SECRETACCESSVALUE' }]],
+    ['boundary-attach', [{ text: 'inspect' }, { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } }, { text: 'API_KEY=SECRETACCESSVALUE' }]],
+  ]) {
+    const splitLog = join(dir, `r10-${variant}.jsonl`);
+    const splitAudit = createAuditLogger({ filePath: splitLog, sessionId: `r10-${variant}` });
+    splitAudit.record('session.start', { model: 'openai/gpt-5', provider: 'openrouter', environment: { workspace: dir } });
+    let streamCall = 0;
+    const splitSession = createAgentSession({
+      workspace: dir,
+      provider: 'openrouter',
+      modelName: 'openai/gpt-5',
+      key: 'sk-or-v1-test-key-000000000000000000000000',
+      autoApprove: true,
+      audit: splitAudit,
+      contextLimit: 2400,
+      fetchImpl: async (_url, init) => {
+        const body = init?.body ? JSON.parse(init.body) : {};
+        if (body.stream === false) {
+          return new Response(JSON.stringify({
+            choices: [{ message: { content: 'Compacted summary.' } }],
+            usage: { prompt_tokens: 100, completion_tokens: 10 },
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        streamCall++;
+        if (streamCall === 1) {
+          return makeOpenAiSse([
+            { choices: [{ delta: { content: 'Warmup ' + 'r'.repeat(2200) }, finish_reason: 'stop' }], usage: { prompt_tokens: 600, completion_tokens: 500 } },
+            '[DONE]',
+          ]);
+        }
+        if (streamCall === 2) {
+          return makeOpenAiSse([
+            { choices: [{ delta: { tool_calls: [{ index: 0, id: 'rf1', function: { name: 'read_file', arguments: JSON.stringify({ path: 'big-fixture.txt' }) } }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 1500, completion_tokens: 40 } },
+            '[DONE]',
+          ]);
+        }
+        return makeOpenAiSse([
+          { choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 300, completion_tokens: 10 } },
+          '[DONE]',
+        ]);
+      },
+    });
+    await splitSession.turn([{ text: 'Warmup ' + 'w'.repeat(2400) }]);
+    await splitSession.turn(promptParts);
+    await splitAudit.close();
+    const rawJsonl = await readFile(splitLog, 'utf8');
+    assert.equal(rawJsonl.includes('SECRETACCESSVALUE'), false, `${variant}: split user credential must never appear in audit JSONL`);
+    const splitEvents = parseAuditJsonl(rawJsonl);
+    assert.ok(splitEvents.some(e => e.type === 'context.compressed' && e.data?.mode === 'inline'), `${variant}: expected real inline compaction event`);
+    const loaded = await loadAuditSessionContext(splitLog, { workspace: dir });
+    const restoredJson = JSON.stringify(loaded.context.contents);
+    assert.equal(restoredJson.includes('SECRETACCESSVALUE'), false, `${variant}: split user credential must never appear in restored context`);
+    assert.equal(restoredJson.includes('[Restored prior context.]'), false, `${variant}: must not insert spurious [Restored prior context.]`);
+    const lastTurn = loaded.recentTurns.at(-1);
+    assert.ok(lastTurn, `${variant}: expected restored turn`);
+    assert.equal(lastTurn.actionCount, 1, `${variant}: pre-compaction read_file must count as 1 action`);
+    assert.equal(loaded.lastReply, 'done', `${variant}: lastReply`);
+  }
+
+  // 7. Monotonicity of reasoningDetails redaction: joining slots without spaces (`"inspect" + "API_KEY=SECRET"`)
+  //    must NEVER un-redact a credential that was already redacted in its own slot.
+  const monoLog = join(dir, 'mono-reasoning.jsonl');
+  const monoAudit = createAuditLogger({ filePath: monoLog, sessionId: 'm5-mono-rd' });
+  monoAudit.record('session.start', { model: 'openai/gpt-5', provider: 'openrouter', environment: { workspace: dir } });
+  const monoSession = createAgentSession({
+    workspace: dir,
+    provider: 'openrouter',
+    modelName: 'openai/gpt-5',
+    key: 'sk-or-v1-test-key-000000000000000000000000',
+    autoApprove: true,
+    audit: monoAudit,
+    fetchImpl: async () => makeOpenAiSse([
+      {
+        choices: [{
+          delta: {
+            reasoning_details: [
+              { type: 'reasoning.text', text: 'inspect' },
+              { type: 'reasoning.summary', summary: 'API_KEY=SECRETACCESSVALUE' },
+            ],
+            content: 'ok',
+          },
+          finish_reason: 'stop',
+        }],
+      },
+      '[DONE]',
+    ]),
+  });
+  await monoSession.turn([{ text: 'Check reasoning monotonicity' }]);
+  await monoAudit.close();
+  const monoRaw = await readFile(monoLog, 'utf8');
+  assert.equal(monoRaw.includes('SECRETACCESSVALUE'), false, 'reasoningDetails slot redaction must be monotone and never un-redact across slot joins');
 });

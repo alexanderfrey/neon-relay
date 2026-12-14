@@ -7,6 +7,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { buildShellEnv, buildWorkspaceSystemInstruction, createAgentSession, executeShellCommand, loadWorkspaceContext } from './agent.mjs';
 import {
+  auditSanitizationVersion,
   auditSchemaVersion,
   buildEditSteps,
   buildPreferencePairs,
@@ -2422,7 +2423,9 @@ test('Milestone 5 round-3 audit fixes: quoted/commented/backgrounded verifiers, 
     { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
     { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:02Z', type: 'review.request', data: { reviewId: 1, backend: 'codex' } },
     { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:03Z', type: 'review.error', data: { reviewId: 1, error: 'timeout' } },
-    { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:03Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done', toolCalls: [] } },
     { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:05Z', type: 'review.request', data: { reviewId: 2, backend: 'codex' } },
     { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:06Z', type: 'review.result', data: { reviewId: 2, verdict: 'lgtm', turnIds: [] } },
     { schema: auditSchemaVersion, sessionId: 're', ts: '2026-04-02T00:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
@@ -2461,12 +2464,16 @@ test('Milestone 5 round-3 audit fixes: quoted/commented/backgrounded verifiers, 
   const histRevEvents = [
     { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:00Z', type: 'session.start', data: { model: 'm' } },
     { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit 1' }] } },
-    { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:02Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:01Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:02Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:02Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done 1', toolCalls: [] } },
     { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:03Z', type: 'review.request', data: { reviewId: 1 } },
     { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:04Z', type: 'review.result', data: { reviewId: 1, verdict: 'lgtm', turnIds: [1] } },
     { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done 1' } },
     { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:06Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Edit 2' }] } },
-    { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:07Z', type: 'tool.result', turnId: 2, round: 1, callIndex: 0, data: { tool: 'edit_file', path: 'b.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:06Z', type: 'model.response', turnId: 2, round: 1, data: { text: '', toolCalls: [{ id: 'e2', name: 'edit_file', args: { path: 'b.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:07Z', type: 'tool.result', turnId: 2, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e2', path: 'b.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:07Z', type: 'model.response', turnId: 2, round: 2, data: { text: 'Done 2', toolCalls: [] } },
     { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:08Z', type: 'review.request', data: { reviewId: 2 } },
     { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:09Z', type: 'review.result', data: { reviewId: 2, verdict: 'lgtm', turnIds: [] } },
     { schema: auditSchemaVersion, sessionId: 'hr', ts: '2026-04-02T00:00:10Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'Done 2' } },
@@ -2547,4 +2554,1722 @@ test('appVersion propagation across all exporters, listAuditSessions, and --min-
     exportAuditFile(dir, { format: 'trajectories', minVersion: 'invalid' }),
     /invalid --min-version/i,
   );
+});
+
+test('Milestone 1 (v0.1.23): source-code preservation, real credential coverage, strict idempotence, and sanitizationVersion propagation', async t => {
+  // 1. Source-code corpus MUST remain untouched across JS, Python, TS, ML/NLP tokenizer code, and prose
+  const codeSamples = [
+    'const token = tokens[i];',
+    'const token = parseToken(input);',
+    'const max_token = 4096;',
+    'eos_token = "</s>"',
+    'pad_token = "[PAD]"',
+    'bos_token = tokenizer.bos_token',
+    'sep_token = "[SEP]"',
+    'cls_token = "[CLS]"',
+    'unk_token = "[UNK]"',
+    'mask_token = "[MASK]"',
+    'pwd = os.getcwd()',
+    'const password = formData.get("password");',
+    'const secret = computeHash(data);',
+    'const api_key = config.get("key");',
+    'const cookie = document.cookie;',
+    'const auth_token = req.headers.get("x-auth");',
+    'const x = { token: "IDENTIFIER", type: "KEYWORD", auth: "oauth2", pwd: "/workspace/app" };',
+    'token = ${API_TOKEN}',
+    'let apiKey = apiKeyFlag?.trim() || "";',
+    'apiKey = geminiKeyEnv;',
+    'apiKey = getConfigValue(["OPENROUTER_API_KEY", "OPENAI_API_KEY"], env, localEnv);',
+    'Basic authentication is enabled for local testing.',
+    'password: null and secret: false and api_key: process.env.API_KEY',
+  ];
+  for (const sample of codeSamples) {
+    assert.equal(sanitizeValue(sample), sample, `Code sample was unexpectedly altered: ${sample}`);
+  }
+
+  // Safe structured object fields MUST remain untouched
+  const safeObj = {
+    pwd: '/workspace/app',
+    auth: 'oauth2',
+    token: 'IDENTIFIER',
+    pad_token: '[PAD]',
+    bos_token: '<s>',
+    max_tokens: 4096,
+  };
+  assert.deepEqual(sanitizeValue(safeObj), safeObj);
+
+  // 2. Real credential formats MUST be redacted AND strictly idempotent (zero `[redacted]]` growth)
+  const secretCases = [
+    { input: 'API_KEY=sk-proj-abc123456789012345678901', leak: 'sk-proj-', expected: 'API_KEY=[redacted]' },
+    { input: 'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY', leak: 'wJalrXUtnFEMI', expected: 'AWS_SECRET_ACCESS_KEY=[redacted]' },
+    { input: 'Authorization: Basic dXNlcjpwYXNz', leak: 'dXNlcjpwYXNz', expected: 'Authorization: Basic [redacted]' },
+    { input: 'Basic dXNlcjpwYXNz', leak: 'dXNlcjpwYXNz', expected: 'Basic [redacted]' },
+    { input: 'Cookie: a=1; session=supersecret99; sid=xyz9876', leak: 'supersecret99', expected: 'Cookie: a=[redacted]; session=[redacted]; sid=[redacted]' },
+    { input: 'Set-Cookie: sid=xyz9876; Path=/; HttpOnly; Secure; SameSite=Lax', leak: 'xyz9876', expected: 'Set-Cookie: sid=[redacted]; Path=/; HttpOnly; Secure; SameSite=Lax' },
+    { input: '{"password":"ab"}', leak: '"ab"', expected: '{"password":"[redacted]"}' },
+    { input: 'DB_PASS=pw1', leak: 'pw1', expected: 'DB_PASS=[redacted]' },
+    { input: 'password: "12"', leak: '"12"', expected: 'password: "[redacted]"' },
+    { input: 'Server=db.local;User Id=sa;Pwd=ConnPass99;', leak: 'ConnPass99', expected: 'Server=db.local;User Id=sa;Pwd=[redacted];' },
+    { input: 'DATABASE_URL=postgres://admin:supersecret@db.internal:5432/prod', leak: 'supersecret', expected: 'DATABASE_URL=postgres://admin:[redacted]@db.internal:5432/prod' },
+    { input: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', leak: 'eyJhbGci', expected: '[redacted]' },
+  ];
+  for (const tc of secretCases) {
+    const pass1 = sanitizeValue(tc.input);
+    const pass2 = sanitizeValue(pass1);
+    const pass3 = sanitizeValue(pass2);
+    assert.equal(pass1.includes(tc.leak), false, `Credential leaked in: ${tc.input}`);
+    assert.equal(pass1, tc.expected, `Unexpected redaction for: ${tc.input}`);
+    assert.equal(pass2, pass1, `sanitizeValue not idempotent on pass 2 for: ${tc.input}`);
+    assert.equal(pass3, pass1, `sanitizeValue not idempotent on pass 3 for: ${tc.input}`);
+  }
+
+  // Object-level idempotence across mixed code & secrets
+  const complexObj = {
+    code: codeSamples.join('\n'),
+    headers: { Authorization: 'Basic dXNlcjpwYXNz', Cookie: 'a=1; session=secret123' },
+    aws_secret_access_key: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    password: 'ab',
+    token: 'tok_abc12345',
+    auth: 'Basic dXNlcjpwYXNz',
+    safe: safeObj,
+  };
+  const once = sanitizeValue(complexObj);
+  const twice = sanitizeValue(once);
+  assert.deepEqual(twice, once, 'sanitizeValue(sanitizeValue(obj)) must equal sanitizeValue(obj)');
+  assert.equal(once.password, '[redacted]');
+  assert.equal(once.token, '[redacted]');
+  assert.equal(once.aws_secret_access_key, '[redacted]');
+  assert.equal(once.auth, 'Basic [redacted]');
+  assert.deepEqual(once.safe, safeObj);
+
+  // 3. sanitizationVersion propagates across builders and listAuditSessions (null on legacy logs)
+  const dir = await mkdtemp(join(tmpdir(), 'neon-audit-sanver-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const eventsV2 = [
+    { schema: auditSchemaVersion, sessionId: 'sv2', ts: '2026-04-03T00:00:00Z', type: 'session.start', data: { appVersion: '0.1.23', sanitizationVersion: auditSanitizationVersion, model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, sessionId: 'sv2', ts: '2026-04-03T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit & test' }] } },
+    { schema: auditSchemaVersion, sessionId: 'sv2', ts: '2026-04-03T00:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'sv2', ts: '2026-04-03T00:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'c1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'sv2', ts: '2026-04-03T00:00:04Z', type: 'turn.steer', turnId: 1, round: 1, data: { notes: ['Also run tests'] } },
+    { schema: auditSchemaVersion, sessionId: 'sv2', ts: '2026-04-03T00:00:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 'c2', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'sv2', ts: '2026-04-03T00:00:06Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'c2', command: 'npm test', status: 'ok', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 'sv2', ts: '2026-04-03T00:00:07Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'Done', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'sv2', ts: '2026-04-03T00:00:08Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
+  ];
+  assert.equal(auditSanitizationVersion, 2);
+  assert.equal(buildTrajectories(eventsV2)[0].sanitizationVersion, 2);
+  assert.equal(buildShellSteps(eventsV2)[0].sanitizationVersion, 2);
+  assert.equal(buildEditSteps(eventsV2)[0].sanitizationVersion, 2);
+  assert.equal(buildPreferencePairs(eventsV2)[0].sanitizationVersion, 2);
+  await writeFile(join(dir, 'v2.jsonl'), eventsV2.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  const listed = await listAuditSessions({ auditDirs: [dir], workspace: dir });
+  assert.equal(listed[0].sanitizationVersion, 2);
+});
+
+test('Milestone 2 (v0.1.23): exact-mode rollback across inline compaction, startup --resume restoredContents, and pausedContentOmitted handling', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-audit-m2-v23-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Inline compaction followed by unpreserved error rollback -> exact mode restores pre-turn context
+  const inlineRollbackEvents = [
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:00Z', type: 'session.start', data: { systemInstruction: 'SYS', model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'First prompt' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: 'First reply', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:03Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'First reply' } },
+    // Turn 2 compacts inline, then errors without preservedProgress -> live agent keeps Turn 1 context untouched
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:04Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Doomed prompt' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:05Z', type: 'context.compressed', turnId: 2, round: 1, data: { mode: 'inline', summary: 'UNCOMMITTED_SUMMARY', keptMessages: [{ role: 'user', parts: [{ text: 'Doomed prompt' }] }] } },
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:06Z', type: 'turn.end', turnId: 2, data: { status: 'error', preservedProgress: false, error: 'boom' } },
+    // Turn 3 completes cleanly
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:07Z', type: 'turn.start', turnId: 3, data: { parts: [{ text: 'Third prompt' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:08Z', type: 'model.response', turnId: 3, round: 1, data: { text: 'Third reply', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 's-rb', ts: '2026-04-04T00:00:09Z', type: 'turn.end', turnId: 3, data: { status: 'completed', finalReply: 'Third reply' } },
+  ];
+  const [rbTraj] = buildTrajectories(inlineRollbackEvents, { contextMode: 'exact' });
+  const rbContents = rbTraj.messages.map(m => `${m.role}:${m.content}`);
+  assert.deepEqual(rbContents, [
+    'system:SYS',
+    'user:First prompt',
+    'assistant:First reply',
+    'user:Third prompt',
+    'assistant:Third reply',
+  ], 'exact mode must roll back uncommitted inline compaction from failed turn');
+
+  // 2. Inline compaction in round 2 after completed round 1 tool call, then cancel with preservedProgress -> keeps round 1 checkpoint + rollback note
+  const round2CancelEvents = [
+    { schema: auditSchemaVersion, sessionId: 's-rb2', ts: '2026-04-04T00:00:00Z', type: 'session.start', data: { systemInstruction: 'SYS', model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 's-rb2', ts: '2026-04-04T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Do work' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-rb2', ts: '2026-04-04T00:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 't1', name: 'read_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 's-rb2', ts: '2026-04-04T00:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 't1', status: 'ok', result: { text: 'hello' } } },
+    { schema: auditSchemaVersion, sessionId: 's-rb2', ts: '2026-04-04T00:00:04Z', type: 'context.compressed', turnId: 1, round: 2, data: { mode: 'inline', summary: 'ROUND2_UNCOMMITTED_SUMMARY', keptMessages: [] } },
+    { schema: auditSchemaVersion, sessionId: 's-rb2', ts: '2026-04-04T00:00:05Z', type: 'turn.end', turnId: 1, data: { status: 'cancelled', preservedProgress: true, rollbackNote: '[Cancelled after round 1]' } },
+  ];
+  const [rb2Traj] = buildTrajectories(round2CancelEvents, { contextMode: 'exact' });
+  assert.equal(JSON.stringify(rb2Traj.messages).includes('ROUND2_UNCOMMITTED_SUMMARY'), false);
+  assert.equal(rb2Traj.messages.some(m => m.role === 'tool' && m.name === 'read_file'), true);
+  assert.equal(rb2Traj.messages.at(-1).content, '[Cancelled after round 1]');
+
+  // 3. Startup --resume with restoredContents replays full exact context and allows gold; legacy missing restoredContents flags missingResumedContext
+  const resumedWithContents = [
+    {
+      schema: auditSchemaVersion,
+      sessionId: 's-res-ok',
+      ts: '2026-04-04T00:01:00Z',
+      type: 'session.start',
+      data: {
+        systemInstruction: 'SYS',
+        model: 'm',
+        resumedFrom: { sessionId: 'parent-1', turnsRestored: 1, hadSummary: false },
+        restoredContents: [
+          { role: 'user', parts: [{ text: 'Prior question' }] },
+          { role: 'model', parts: [{ text: 'Prior answer' }] },
+        ],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 's-res-ok', ts: '2026-04-04T00:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Fix bug' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-res-ok', ts: '2026-04-04T00:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'x.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 's-res-ok', ts: '2026-04-04T00:01:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', status: 'ok', path: 'x.js' } },
+    { schema: auditSchemaVersion, sessionId: 's-res-ok', ts: '2026-04-04T00:01:04Z', type: 'file.changes', turnId: 1, round: 1, data: { summary: { total: 1 }, files: [{ path: 'x.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-res-ok', ts: '2026-04-04T00:01:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 's1', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 's-res-ok', ts: '2026-04-04T00:01:06Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 's1', command: 'npm test', status: 'ok', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 's-res-ok', ts: '2026-04-04T00:01:07Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'Fixed', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 's-res-ok', ts: '2026-04-04T00:01:08Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Fixed' } },
+  ];
+  const [resOkTraj] = buildTrajectories(resumedWithContents, { contextMode: 'exact' });
+  assert.equal(resOkTraj.signals.missingResumedContext, false);
+  assert.equal(resOkTraj.signals.tier, 'gold');
+  assert.equal(resOkTraj.messages[1].content, 'Prior question');
+  assert.equal(resOkTraj.messages[2].content, 'Prior answer');
+
+  const legacyMissingResume = resumedWithContents.map((e, i) =>
+    i === 0 ? { ...e, sessionId: 's-res-legacy', data: { ...e.data, restoredContents: undefined } } : { ...e, sessionId: 's-res-legacy' },
+  );
+  const [resLegacyTraj] = buildTrajectories(legacyMissingResume, { contextMode: 'exact' });
+  assert.equal(resLegacyTraj.signals.missingResumedContext, true);
+  assert.equal(resLegacyTraj.signals.textOnlyComplete, false);
+  assert.notEqual(resLegacyTraj.signals.tier, 'gold');
+
+  // 4. pausedContentOmitted on context.compressed (without preceding audit.paused event) must set hadAuditPause, block gold, and never inject placeholder into messages or resume context
+  const pausedCompressEvents = [
+    { schema: auditSchemaVersion, sessionId: 's-pc', ts: '2026-04-04T00:02:00Z', type: 'session.start', data: { systemInstruction: 'SYS', model: 'm', environment: { workspace: dir } } },
+    {
+      schema: auditSchemaVersion,
+      sessionId: 's-pc',
+      ts: '2026-04-04T00:02:01Z',
+      type: 'context.compressed',
+      data: {
+        mode: 'manual',
+        summary: '[omitted: includes audit-paused conversation]',
+        hadPausedMessages: true,
+        pausedContentOmitted: true,
+        keptMessages: [{ role: 'user', parts: [{ text: 'Safe kept prompt' }] }, { role: 'model', parts: [{ text: 'Safe kept reply' }] }],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 's-pc', ts: '2026-04-04T00:02:02Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit and test' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-pc', ts: '2026-04-04T00:02:03Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 's-pc', ts: '2026-04-04T00:02:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', status: 'ok', path: 'a.js' } },
+    { schema: auditSchemaVersion, sessionId: 's-pc', ts: '2026-04-04T00:02:05Z', type: 'file.changes', turnId: 1, round: 1, data: { summary: { total: 1 }, files: [{ path: 'a.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-pc', ts: '2026-04-04T00:02:06Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 's1', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 's-pc', ts: '2026-04-04T00:02:07Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 's1', command: 'npm test', status: 'ok', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 's-pc', ts: '2026-04-04T00:02:08Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'Done', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 's-pc', ts: '2026-04-04T00:02:09Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
+  ];
+  const [pcTraj] = buildTrajectories(pausedCompressEvents, { contextMode: 'exact' });
+  assert.equal(pcTraj.signals.hadAuditPause, true);
+  assert.notEqual(pcTraj.signals.tier, 'gold');
+  assert.equal(JSON.stringify(pcTraj.messages).includes('[omitted: includes audit-paused conversation]'), false, 'omission placeholder must never enter trajectory messages');
+  assert.equal(pcTraj.messages.some(m => m.content === 'Safe kept prompt'), true);
+
+  const pcFile = join(dir, 'paused-compress.jsonl');
+  await writeFile(pcFile, pausedCompressEvents.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  const resumedPc = await loadAuditSessionContext(pcFile, { workspace: dir });
+  assert.equal(resumedPc.pausedContentOmitted, true);
+  assert.equal(resumedPc.hadSummary, false);
+  assert.equal(JSON.stringify(resumedPc.context.contents).includes('[omitted: includes audit-paused conversation]'), false, 'omission placeholder must never enter resumed context');
+});
+
+test('Milestone 3 (v0.1.23): structural validation, torn-line quarantine, undo verification invalidation, refined verifiers, and strict export filtering', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-audit-m3-v23-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const makeCleanSession = (sessionId, shellCmd, shellExit = 0) => [
+    { schema: auditSchemaVersion, sessionId, seq: 1, ts: '2026-04-05T00:00:00Z', type: 'session.start', data: { appVersion: '0.1.23', systemInstruction: 'SYS', model: 'm' } },
+    { schema: auditSchemaVersion, sessionId, seq: 2, ts: '2026-04-05T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Fix & test' }] } },
+    { schema: auditSchemaVersion, sessionId, seq: 3, ts: '2026-04-05T00:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId, seq: 4, ts: '2026-04-05T00:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId, seq: 5, ts: '2026-04-05T00:00:04Z', type: 'file.changes', turnId: 1, round: 1, data: { summary: { total: 1 }, files: [{ path: 'a.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId, seq: 6, ts: '2026-04-05T00:00:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 's1', name: 'shell', args: { command: shellCmd } }] } },
+    { schema: auditSchemaVersion, sessionId, seq: 7, ts: '2026-04-05T00:00:06Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 's1', command: shellCmd, status: shellExit === 0 ? 'ok' : 'error', exitCode: shellExit } },
+    { schema: auditSchemaVersion, sessionId, seq: 8, ts: '2026-04-05T00:00:07Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'Done', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId, seq: 9, ts: '2026-04-05T00:00:08Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
+  ];
+
+  // 1. Compound `git diff --check && npm test` passes verification; `--help` and `npx tsx script.ts` are rejected
+  const [gitDiffPass] = buildTrajectories(makeCleanSession('v-gitdiff', 'git diff --check && npm test', 0));
+  assert.equal(gitDiffPass.signals.verifiedAfterLastEdit, true);
+  assert.equal(gitDiffPass.signals.structurallyValid, true);
+  assert.equal(gitDiffPass.signals.tier, 'gold');
+
+  const [helpReject] = buildTrajectories(makeCleanSession('v-help', 'npm test -- --help', 0));
+  assert.equal(helpReject.signals.verifiedAfterLastEdit, false);
+
+  const [tsxReject] = buildTrajectories(makeCleanSession('v-tsx', 'npx tsx script.ts', 0));
+  assert.equal(tsxReject.signals.verifiedAfterLastEdit, false);
+
+  // 2. Failing compound verifier (`git status && npm test` or `git diff --check && npm test` with exitCode 1) invalidates prior passing `npm test`
+  const failAfterPassEvents = [
+    ...makeCleanSession('v-fail-compound', 'npm test', 0).slice(0, -2),
+    { schema: auditSchemaVersion, sessionId: 'v-fail-compound', seq: 8, ts: '2026-04-05T00:00:07Z', type: 'model.response', turnId: 1, round: 3, data: { text: '', toolCalls: [{ id: 's2', name: 'shell', args: { command: 'git status && npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'v-fail-compound', seq: 9, ts: '2026-04-05T00:00:08Z', type: 'tool.result', turnId: 1, round: 3, callIndex: 0, data: { tool: 'shell', callId: 's2', command: 'git status && npm test', status: 'error', exitCode: 1 } },
+    { schema: auditSchemaVersion, sessionId: 'v-fail-compound', seq: 10, ts: '2026-04-05T00:00:09Z', type: 'model.response', turnId: 1, round: 4, data: { text: 'Oops', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'v-fail-compound', seq: 11, ts: '2026-04-05T00:00:10Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Oops' } },
+  ];
+  const [failAfterPass] = buildTrajectories(failAfterPassEvents);
+  assert.equal(failAfterPass.signals.verifiedAfterLastEdit, false, 'failing compound verifier must invalidate prior passing verification');
+  assert.notEqual(failAfterPass.signals.tier, 'gold');
+
+  // 3. turn.undo invalidates verifiedAfterLastEdit
+  const undoEvents = [
+    ...makeCleanSession('v-undo', 'npm test', 0),
+    { schema: auditSchemaVersion, sessionId: 'v-undo', seq: 10, ts: '2026-04-05T00:00:09Z', type: 'turn.undo', turnId: 1, data: { files: [{ path: 'a.js', action: 'restored' }] } },
+  ];
+  const [undoTraj] = buildTrajectories(undoEvents);
+  assert.equal(undoTraj.signals.verifiedAfterLastEdit, false, 'turn.undo must invalidate prior verification');
+  assert.notEqual(undoTraj.signals.tier, 'gold');
+
+  // 4. Torn log with deleted model.response (orphaned tool result + seq gap) is quarantined from gold and strict exports
+  const cleanEvents = makeCleanSession('v-torn', 'npm test', 0);
+  const tornEvents = cleanEvents.filter(e => e.seq !== 3); // delete model.response for edit_file
+  const [tornTraj] = buildTrajectories(tornEvents);
+  assert.equal(tornTraj.signals.structurallyValid, false);
+  assert.ok(tornTraj.signals.orphanedToolResults >= 1);
+  assert.equal(tornTraj.signals.hasSequenceGap, true);
+  assert.notEqual(tornTraj.signals.tier, 'gold');
+
+  // 5. Summary-only compacted history (zero retained coding turns in exact mode) has hasRetainedSupervision: false
+  const summaryOnlyEvents = [
+    ...makeCleanSession('v-sumonly', 'npm test', 0),
+    { schema: auditSchemaVersion, sessionId: 'v-sumonly', seq: 10, ts: '2026-04-05T00:00:09Z', type: 'context.compressed', data: { mode: 'manual', summary: 'Earlier work summary', keptMessages: [] } },
+  ];
+  const [sumOnlyTraj] = buildTrajectories(summaryOnlyEvents, { contextMode: 'exact' });
+  assert.equal(sumOnlyTraj.signals.hasRetainedSupervision, false);
+  assert.notEqual(sumOnlyTraj.signals.tier, 'gold');
+
+  // 6. exportAuditFile strict filters (--only-completed --verified-only and --gold-only) quarantine torn, undone, truncated, paused, and summary-only logs while admitting clean gold
+  const batchDir = join(dir, 'batch');
+  await mkdir(batchDir, { recursive: true });
+  await writeFile(join(batchDir, '1-clean.jsonl'), makeCleanSession('clean-gold', 'git diff --check && npm test', 0).map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  await writeFile(join(batchDir, '2-torn.jsonl'), tornEvents.map(e => JSON.stringify(e)).join('\n') + '\n{broken_json_tail\n', 'utf8');
+  await writeFile(join(batchDir, '3-undo.jsonl'), undoEvents.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  await writeFile(join(batchDir, '4-sumonly.jsonl'), summaryOnlyEvents.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+  const outVerified = join(dir, 'verified.jsonl');
+  const verifiedRes = await exportAuditFile(batchDir, {
+    format: 'trajectories',
+    outputPath: outVerified,
+    onlyCompleted: true,
+    verifiedOnly: true,
+    contextMode: 'exact',
+  });
+  assert.equal(verifiedRes.count, 1, 'only the clean verified trajectory should survive strict verified export');
+  assert.equal(verifiedRes.tornLines, 1);
+  const exportedLines = (await readFile(outVerified, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+  assert.equal(exportedLines[0].sessionId, 'clean-gold');
+
+  const outGold = join(dir, 'gold.jsonl');
+  const goldRes = await exportAuditFile(batchDir, {
+    format: 'trajectories',
+    outputPath: outGold,
+    goldOnly: true,
+    contextMode: 'exact',
+  });
+  assert.equal(goldRes.count, 1);
+  assert.equal(JSON.parse((await readFile(outGold, 'utf8')).trim()).signals.tier, 'gold');
+});
+
+test('Milestone 4 (v0.1.23): preference-pair task-lineage filtering, compaction/rollback context alignment, and deduplicated trajectory assistant payloads', () => {
+  // 1. Unrelated follow-up after /undo must NOT produce a bogus user_undo preference pair
+  const unrelatedUndoEvents = [
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:00Z', type: 'session.start', data: { systemInstruction: 'SYS', model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Refactor auth middleware in app.js' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'app.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'app.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:04Z', type: 'turn.patch', turnId: 1, data: { files: [{ path: 'app.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Edited app.js' } },
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:06Z', type: 'turn.undo', turnId: 1, data: { undoneTurnId: 1, files: [{ path: 'app.js', action: 'restored' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:07Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'What is the weather in Tokyo?' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:08Z', type: 'model.response', turnId: 2, round: 1, data: { text: 'I cannot check live weather.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-unrel', ts: '2026-04-06T00:00:09Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'I cannot check live weather.' } },
+  ];
+  assert.equal(buildPreferencePairs(unrelatedUndoEvents).filter(p => p.source === 'user_undo').length, 0, 'unrelated follow-up after /undo must not emit user_undo pair');
+
+  // 2. Shared-file retry after /undo emits high-confidence user_undo pair with lineage metadata
+  const sharedFileUndoEvents = [
+    ...unrelatedUndoEvents.slice(0, 7),
+    { schema: auditSchemaVersion, sessionId: 'p-shared', ts: '2026-04-06T00:00:07Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Keep middleware synchronous in app.js' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-shared', ts: '2026-04-06T00:00:08Z', type: 'model.response', turnId: 2, round: 1, data: { text: '', toolCalls: [{ id: 'e2', name: 'edit_file', args: { path: 'app.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-shared', ts: '2026-04-06T00:00:09Z', type: 'tool.result', turnId: 2, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e2', path: 'app.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'p-shared', ts: '2026-04-06T00:00:10Z', type: 'turn.patch', turnId: 2, data: { files: [{ path: 'app.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-shared', ts: '2026-04-06T00:00:11Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'Updated synchronously.' } },
+  ].map(e => ({ ...e, sessionId: 'p-shared' }));
+  const sharedPairs = buildPreferencePairs(sharedFileUndoEvents).filter(p => p.source === 'user_undo');
+  assert.equal(sharedPairs.length, 1);
+  assert.equal(sharedPairs[0].lineage.reason, 'shared_files');
+  assert.deepEqual(sharedPairs[0].lineage.sharedFiles, ['app.js']);
+  assert.equal(sharedPairs[0].lineage.confidence, 'high');
+
+  // 3. Preference-pair contextMessages replays compaction and rolls back failed turns just like exact trajectories
+  const replayPrefEvents = [
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:00Z', type: 'session.start', data: { systemInstruction: 'SYS', model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Old turn 1' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: 'Old reply 1', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:03Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Old reply 1' } },
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:04Z', type: 'context.compressed', data: { mode: 'manual', summary: 'COMPACTED_SUMMARY_V1', keptMessages: [] } },
+    // Failed turn 2 that rolls back completely
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:05Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'FAILED_ROLLED_BACK_PROMPT' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:06Z', type: 'turn.end', turnId: 2, data: { status: 'error', preservedProgress: false, error: 'network' } },
+    // Steered turn 3 -> contextMessages must contain COMPACTED_SUMMARY_V1 and MUST NOT contain Old turn 1 or FAILED_ROLLED_BACK_PROMPT
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:07Z', type: 'turn.start', turnId: 3, data: { parts: [{ text: 'Implement feature' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:08Z', type: 'model.response', turnId: 3, round: 1, data: { text: 'Wrong plan', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:09Z', type: 'turn.steer', turnId: 3, round: 1, data: { notes: ['Use async helper'] } },
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:10Z', type: 'model.response', turnId: 3, round: 2, data: { text: 'Used async helper', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-ctx', ts: '2026-04-06T00:01:11Z', type: 'turn.end', turnId: 3, data: { status: 'completed', finalReply: 'Used async helper' } },
+  ];
+  const steerPairs = buildPreferencePairs(replayPrefEvents).filter(p => p.source === 'human_steer');
+  assert.equal(steerPairs.length, 1);
+  const ctxText = JSON.stringify(steerPairs[0].contextMessages);
+  assert.ok(ctxText.includes('COMPACTED_SUMMARY_V1'), 'preference contextMessages must replay compaction summary');
+  assert.equal(ctxText.includes('Old turn 1'), false, 'preference contextMessages must drop pre-compaction turns');
+  assert.equal(ctxText.includes('FAILED_ROLLED_BACK_PROMPT'), false, 'preference contextMessages must drop rolled-back failed turns');
+
+  // 4. Deduplicated exported assistant payloads: canonical parts/reasoningDetails omitted; non-trivial signatures/summaries preserved compactly
+  const dedupEvents = [
+    { schema: auditSchemaVersion, sessionId: 't-dedup', ts: '2026-04-06T00:02:00Z', type: 'session.start', data: { systemInstruction: 'SYS', model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 't-dedup', ts: '2026-04-06T00:02:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Write big file' }] } },
+    // Round 1: canonical thought -> text -> functionCall + matching plain reasoning.text -> parts & reasoningDetails omitted!
+    {
+      schema: auditSchemaVersion,
+      sessionId: 't-dedup',
+      ts: '2026-04-06T00:02:02Z',
+      type: 'model.response',
+      turnId: 1,
+      round: 1,
+      data: {
+        thoughts: 'Plan write',
+        text: 'Writing file.',
+        reasoningDetails: [{ type: 'reasoning.text', text: 'Plan write' }],
+        parts: [
+          { thought: true, text: 'Plan write' },
+          { text: 'Writing file.' },
+          { functionCall: { id: 'w1', name: 'write_file', args: { path: 'big.js', content: 'A'.repeat(2000) } } },
+        ],
+        toolCalls: [{ id: 'w1', name: 'write_file', args: { path: 'big.js', content: 'A'.repeat(2000) } }],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 't-dedup', ts: '2026-04-06T00:02:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'write_file', callId: 'w1', status: 'ok' } },
+    // Round 2: non-trivial thoughtSignature + distinct reasoning.summary -> compact parts & reasoningDetails preserved without duplicating args!
+    {
+      schema: auditSchemaVersion,
+      sessionId: 't-dedup',
+      ts: '2026-04-06T00:02:04Z',
+      type: 'model.response',
+      turnId: 1,
+      round: 2,
+      data: {
+        thoughts: 'Deep thought',
+        text: 'Checking again.',
+        reasoningDetails: [{ type: 'reasoning.summary', summary: 'Summary note' }],
+        parts: [
+          { thought: true, text: 'Deep thought', thoughtSignature: { omitted: true, sha256: 'abc' } },
+          { functionCall: { id: 'r1', name: 'read_file', args: { path: 'big.js' } } },
+          { text: 'Checking again.' },
+        ],
+        toolCalls: [{ id: 'r1', name: 'read_file', args: { path: 'big.js' } }],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 't-dedup', ts: '2026-04-06T00:02:05Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'read_file', callId: 'r1', status: 'ok', result: { text: 'ok' } } },
+    { schema: auditSchemaVersion, sessionId: 't-dedup', ts: '2026-04-06T00:02:06Z', type: 'subagent.trace', turnId: 1, round: 2, data: { question: 'check', truncated: true, messages: [{ role: 'assistant', content: 'cut', truncated: true }] } },
+    { schema: auditSchemaVersion, sessionId: 't-dedup', ts: '2026-04-06T00:02:07Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'All done', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 't-dedup', ts: '2026-04-06T00:02:08Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'All done' } },
+  ];
+  const [dedupTraj] = buildTrajectories(dedupEvents);
+  const assistants = dedupTraj.messages.filter(m => m.role === 'assistant');
+  assert.equal(assistants[0].parts, undefined, 'canonical assistant message should omit redundant parts');
+  assert.equal(assistants[0].reasoningDetails, undefined, 'identical plain reasoning.text detail should be omitted');
+  assert.equal(assistants[0].reasoning, 'Plan write');
+  assert.ok(assistants[0].tool_calls[0].function.arguments.includes('AAAA'));
+  assert.ok(Array.isArray(assistants[1].parts), 'non-trivial interleaved/signature parts must be preserved');
+  assert.equal(assistants[1].parts[1].functionCall.args, undefined, 'compact parts must not duplicate tool_calls args');
+  assert.equal(assistants[1].parts[1].functionCall.argsInToolCalls, true);
+  assert.ok(Array.isArray(assistants[1].reasoningDetails) && assistants[1].reasoningDetails[0].summary === 'Summary note');
+  assert.equal(dedupTraj.signals.hadSubagentTruncation, true);
+  assert.equal(dedupTraj.subagentTraces[0].truncated, true);
+});
+
+test('Milestone 5 (v0.1.23): P0-1/P1-1 redaction edge cases, P1-2 verifier hardening, P1-3/P1-4 strict validation/export gates, and P1-7 large-file snapshot hashing', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-m5-audit-a-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. P0-1 & P1-1: Every reported credential leak redacted & idempotent, every source-code line preserved
+  const mustRedact = [
+    ['AWS_SECRET_ACCESS_KEY=/' + 'A'.repeat(39), 'A'.repeat(39)],
+    ['password=x', 'password=x'],
+    ['PASSWORD = hunter', 'hunter'],
+    ['password=p@ss(w0rd)', 'p@ss(w0rd)'],
+    ['Cookie: a="secret"; sid=abcdef', 'secret'],
+    ['Cookie: a="secret"; sid=abcdef', 'abcdef'],
+    ['Set-Cookie: id="secret"; Path=/', 'secret'],
+    ['Server=db;User Id=sa;Pwd="ab";', '"ab"'],
+    ['Server=db;Pwd=abc.def;', 'abc.def'],
+    ['redis://:supersecret@host', 'supersecret'],
+    ['Basic YTpi', 'YTpi'],
+    ['{"password":"hunter2', 'hunter2'],
+  ];
+  for (const [sample, secret] of mustRedact) {
+    const r1 = sanitizeValue(sample);
+    const r2 = sanitizeValue(r1);
+    assert.equal(r1.includes(secret), false, `expected secret redacted in ${sample}, got ${r1}`);
+    assert.equal(r2, r1, `expected idempotent redaction for ${sample}`);
+  }
+  const mustPreserve = [
+    'const password = input;',
+    'const pwd = cwd;',
+    'if (password === other) return;',
+    'password: string',
+    'const o = {token: value};',
+    'Basic authentication is required',
+  ];
+  for (const line of mustPreserve) {
+    assert.equal(sanitizeValue(line), line, `source code must not be corrupted: ${line}`);
+  }
+  const idemSample = 'Pwd=abc API_KEY=12345abc12345abc12345abc;';
+  assert.equal(sanitizeValue(sanitizeValue(idemSample)), sanitizeValue(idemSample));
+
+  // 2. P1-2: Quoted/alternate non-verifying flags, git diff -- --check pathspec, and failing earlier-statement verifier invalidation
+  for (const falsePos of ['pytest "--help"', 'npx tsc -v', 'npx jest --listTests', 'git diff -- --check']) {
+    const evs = [
+      { schema: auditSchemaVersion, sessionId: 'v-fp', seq: 1, ts: '2026-04-06T00:00:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'v-fp', seq: 2, ts: '2026-04-06T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit and check' }] } },
+      { schema: auditSchemaVersion, sessionId: 'v-fp', seq: 3, ts: '2026-04-06T00:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'edit_file', args: { path: 'a.js' } }, { id: 'c2', name: 'shell', args: { command: falsePos } }] } },
+      { schema: auditSchemaVersion, sessionId: 'v-fp', seq: 4, ts: '2026-04-06T00:00:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+      { schema: auditSchemaVersion, sessionId: 'v-fp', seq: 5, ts: '2026-04-06T00:00:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'c1', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'v-fp', seq: 6, ts: '2026-04-06T00:00:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'c2', command: falsePos, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'v-fp', seq: 7, ts: '2026-04-06T00:00:06Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'v-fp', seq: 8, ts: '2026-04-06T00:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    ];
+    const [tr] = buildTrajectories(evs);
+    assert.equal(tr.signals.verifiedAfterLastEdit, false, `${falsePos} must NOT verify`);
+    assert.notEqual(tr.signals.tier, 'gold', `${falsePos} must NOT qualify as gold`);
+  }
+  for (const failingCompound of ['npm test; exit $?', 'set -e; npm test; echo done']) {
+    const evs = [
+      { schema: auditSchemaVersion, sessionId: 'v-inv', seq: 1, ts: '2026-04-06T00:01:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'v-inv', seq: 2, ts: '2026-04-06T00:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit and test' }] } },
+      { schema: auditSchemaVersion, sessionId: 'v-inv', seq: 3, ts: '2026-04-06T00:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'edit_file', args: { path: 'a.js' } }, { id: 'c2', name: 'shell', args: { command: 'npm test' } }, { id: 'c3', name: 'shell', args: { command: failingCompound } }] } },
+      { schema: auditSchemaVersion, sessionId: 'v-inv', seq: 4, ts: '2026-04-06T00:01:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+      { schema: auditSchemaVersion, sessionId: 'v-inv', seq: 5, ts: '2026-04-06T00:01:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'c1', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'v-inv', seq: 6, ts: '2026-04-06T00:01:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'c2', command: 'npm test', exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'v-inv', seq: 7, ts: '2026-04-06T00:01:06Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 2, data: { tool: 'shell', callId: 'c3', command: failingCompound, exitCode: 1, status: 'error' } },
+      { schema: auditSchemaVersion, sessionId: 'v-inv', seq: 8, ts: '2026-04-06T00:01:07Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Failed.', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'v-inv', seq: 9, ts: '2026-04-06T00:01:08Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Failed.' } },
+    ];
+    const [tr] = buildTrajectories(evs);
+    assert.equal(tr.signals.verifiedAfterLastEdit, false, `failing "${failingCompound}" must invalidate prior verification`);
+  }
+
+  // 3. P1-3: Duplicate tool calls, duplicate tool results, and missing seq 1 (session.start) fail structurallyValid
+  const dupResultEvents = [
+    { schema: auditSchemaVersion, sessionId: 's-dupr', seq: 1, ts: '2026-04-06T00:02:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 's-dupr', seq: 2, ts: '2026-04-06T00:02:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Test' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-dupr', seq: 3, ts: '2026-04-06T00:02:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 's-dupr', seq: 4, ts: '2026-04-06T00:02:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'c1', command: 'npm test', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 's-dupr', seq: 5, ts: '2026-04-06T00:02:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'c1', command: 'npm test', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 's-dupr', seq: 6, ts: '2026-04-06T00:02:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Ok.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 's-dupr', seq: 7, ts: '2026-04-06T00:02:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Ok.' } },
+  ];
+  const [dupResTraj] = buildTrajectories(dupResultEvents);
+  assert.equal(dupResTraj.signals.structurallyValid, false);
+  assert.equal(dupResTraj.signals.duplicateToolResults, 1);
+
+  const dupCallEvents = [
+    { schema: auditSchemaVersion, sessionId: 's-dupc', seq: 1, ts: '2026-04-06T00:02:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 's-dupc', seq: 2, ts: '2026-04-06T00:02:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Test' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-dupc', seq: 3, ts: '2026-04-06T00:02:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'shell', args: { command: 'npm test' } }, { id: 'c1', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 's-dupc', seq: 4, ts: '2026-04-06T00:02:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'c1', command: 'npm test', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 's-dupc', seq: 5, ts: '2026-04-06T00:02:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Ok.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 's-dupc', seq: 6, ts: '2026-04-06T00:02:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Ok.' } },
+  ];
+  const [dupCallTraj] = buildTrajectories(dupCallEvents);
+  assert.equal(dupCallTraj.signals.structurallyValid, false);
+  assert.equal(dupCallTraj.signals.duplicateToolCalls, 1);
+  assert.equal(dupCallTraj.signals.missingToolResults, 1);
+
+  const missingHeadEvents = [
+    { schema: auditSchemaVersion, sessionId: 's-nohead', seq: 2, ts: '2026-04-06T00:02:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Hi' }] } },
+    { schema: auditSchemaVersion, sessionId: 's-nohead', seq: 3, ts: '2026-04-06T00:02:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: 'Hello.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 's-nohead', seq: 4, ts: '2026-04-06T00:02:03Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Hello.' } },
+    { schema: auditSchemaVersion, sessionId: 's-nohead', seq: 5, ts: '2026-04-06T00:02:04Z', type: 'turn.annotation', turnId: 1, data: { label: 'good' } },
+  ];
+  const [noHeadTraj] = buildTrajectories(missingHeadEvents);
+  assert.equal(noHeadTraj.signals.hasSequenceGap, true);
+  assert.equal(noHeadTraj.signals.structurallyValid, false);
+  assert.notEqual(noHeadTraj.signals.tier, 'gold');
+
+  // 4. P1-4: Strict export gates (empty response, review issues, subagent truncation, rawTruncated, incomplete/cancelled verifiedOnly, unsupported filter combos)
+  const gateDir = join(dir, 'gates');
+  await mkdir(gateDir, { recursive: true });
+  const writeLog = (name, evs) => writeFile(join(gateDir, name), evs.map(e => JSON.stringify(e)).join('\n') + '\n');
+  // Empty assistant response + good annotation
+  await writeLog('empty-good.jsonl', [
+    { schema: auditSchemaVersion, sessionId: 'g-empty', seq: 1, ts: '2026-04-06T00:03:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'g-empty', seq: 2, ts: '2026-04-06T00:03:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Say hi' }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-empty', seq: 3, ts: '2026-04-06T00:03:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'g-empty', seq: 4, ts: '2026-04-06T00:03:03Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: '' } },
+    { schema: auditSchemaVersion, sessionId: 'g-empty', seq: 5, ts: '2026-04-06T00:03:04Z', type: 'turn.annotation', turnId: 1, data: { label: 'good' } },
+  ]);
+  // Verified edit but final review verdict is issues
+  await writeLog('review-issues.jsonl', [
+    { schema: auditSchemaVersion, sessionId: 'g-issues', seq: 1, ts: '2026-04-06T00:03:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'g-issues', seq: 2, ts: '2026-04-06T00:03:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-issues', seq: 3, ts: '2026-04-06T00:03:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'edit_file', args: { path: 'a.js' } }, { id: 'c2', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-issues', seq: 4, ts: '2026-04-06T00:03:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-issues', seq: 5, ts: '2026-04-06T00:03:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'g-issues', seq: 6, ts: '2026-04-06T00:03:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'c2', command: 'npm test', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'g-issues', seq: 7, ts: '2026-04-06T00:03:06Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'g-issues', seq: 8, ts: '2026-04-06T00:03:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    { schema: auditSchemaVersion, sessionId: 'g-issues', seq: 9, ts: '2026-04-06T00:03:08Z', type: 'review.result', data: { verdict: 'issues', text: 'Bug remains' } },
+  ]);
+  // Verified edit missing turn.end (incomplete)
+  await writeLog('verified-incomplete.jsonl', [
+    { schema: auditSchemaVersion, sessionId: 'g-inc', seq: 1, ts: '2026-04-06T00:03:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'g-inc', seq: 2, ts: '2026-04-06T00:03:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-inc', seq: 3, ts: '2026-04-06T00:03:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'edit_file', args: { path: 'a.js' } }, { id: 'c2', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-inc', seq: 4, ts: '2026-04-06T00:03:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-inc', seq: 5, ts: '2026-04-06T00:03:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'g-inc', seq: 6, ts: '2026-04-06T00:03:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'c2', command: 'npm test', exitCode: 0, status: 'ok' } },
+  ]);
+  // Verified edit + cancelled turn
+  await writeLog('verified-cancelled.jsonl', [
+    { schema: auditSchemaVersion, sessionId: 'g-canc', seq: 1, ts: '2026-04-06T00:03:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'g-canc', seq: 2, ts: '2026-04-06T00:03:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-canc', seq: 3, ts: '2026-04-06T00:03:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'edit_file', args: { path: 'a.js' } }, { id: 'c2', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-canc', seq: 4, ts: '2026-04-06T00:03:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-canc', seq: 5, ts: '2026-04-06T00:03:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'g-canc', seq: 6, ts: '2026-04-06T00:03:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'c2', command: 'npm test', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'g-canc', seq: 7, ts: '2026-04-06T00:03:06Z', type: 'turn.end', turnId: 1, data: { status: 'cancelled', preservedProgress: true } },
+  ]);
+  // Verified edit with truncated subagent + rawTruncated tool call
+  await writeLog('subagent-trunc.jsonl', [
+    { schema: auditSchemaVersion, sessionId: 'g-subt', seq: 1, ts: '2026-04-06T00:03:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'g-subt', seq: 2, ts: '2026-04-06T00:03:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-subt', seq: 3, ts: '2026-04-06T00:03:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'edit_file', args: { path: 'a.js' }, rawTruncated: true }, { id: 'c2', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-subt', seq: 4, ts: '2026-04-06T00:03:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'g-subt', seq: 5, ts: '2026-04-06T00:03:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'g-subt', seq: 6, ts: '2026-04-06T00:03:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'c2', command: 'npm test', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'g-subt', seq: 7, ts: '2026-04-06T00:03:06Z', type: 'subagent.trace', turnId: 1, round: 1, data: { question: 'q', truncated: true, messages: [] } },
+    { schema: auditSchemaVersion, sessionId: 'g-subt', seq: 8, ts: '2026-04-06T00:03:07Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'g-subt', seq: 9, ts: '2026-04-06T00:03:08Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+  ]);
+
+  const goldRes = await exportAuditFile(gateDir, { format: 'trajectories', goldOnly: true });
+  assert.equal(goldRes.count, 0, 'none of the defective fixtures may pass --gold-only');
+  const verRes = await exportAuditFile(gateDir, { format: 'trajectories', verifiedOnly: true });
+  assert.deepEqual(verRes.records.map(r => r.sessionId), ['g-issues'], 'incomplete, cancelled, and truncated verified trajectories must be excluded by --verified-only');
+  await assert.rejects(exportAuditFile(gateDir, { format: 'shell', goldOnly: true }), /Unsupported filter/i);
+  await assert.rejects(exportAuditFile(gateDir, { format: 'edit-steps', verifiedOnly: true }), /Unsupported filter/i);
+  await assert.rejects(exportAuditFile(gateDir, { format: 'preference', onlyCompleted: true }), /Unsupported filter/i);
+
+  // 5. P1-7: diffWorkspaceSnapshots detects same-size >256KiB file edits via SHA-256
+  const gitRepo = join(dir, 'git-large');
+  await mkdir(gitRepo, { recursive: true });
+  const execFileAsync = (cmd, args, cwd) => new Promise((res, rej) => {
+    execFile(cmd, args, { cwd }, (err, stdout) => err ? rej(err) : res(stdout));
+  });
+  await execFileAsync('git', ['init'], gitRepo);
+  await execFileAsync('git', ['config', 'user.email', 't@example.com'], gitRepo);
+  await execFileAsync('git', ['config', 'user.name', 'Test'], gitRepo);
+  const bigPath = join(gitRepo, 'large.txt');
+  await writeFile(bigPath, 'A'.repeat(300_000));
+  await execFileAsync('git', ['add', 'large.txt'], gitRepo);
+  await execFileAsync('git', ['commit', '-m', 'init'], gitRepo);
+  const snapBefore = await captureWorkspaceSnapshot(gitRepo);
+  await writeFile(bigPath, 'B'.repeat(300_000));
+  const snapAfter = await captureWorkspaceSnapshot(gitRepo);
+  const bigDiff = await diffWorkspaceSnapshots(snapBefore, snapAfter);
+  assert.equal(bigDiff.hasChanges, true, 'same-size >256KiB edit with different SHA-256 must be detected');
+  assert.equal(bigDiff.files.length, 1);
+  assert.equal(bigDiff.files[0].path, 'large.txt');
+  assert.equal(bigDiff.files[0].tooLarge, true);
+  assert.notEqual(bigDiff.files[0].beforeSha256, bigDiff.files[0].afterSha256);
+});
+
+test('Milestone 5 (v0.1.23): P1-5 resume snapshot/rollback, P1-8 preference parity, P1-9 undo lineage, P2-1 metadata dedup, and P2-2 superseded summary listing', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-m5-audit-b-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. P1-5: loadAuditSessionContext restores recorded restoredContents without parent file, propagates pausedContentOmitted, and ignores rolled-back inline compression
+  const resumeMissingParentFile = join(dir, 'resume-missing.jsonl');
+  await writeFile(resumeMissingParentFile, [
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'm5-res-1',
+      ts: '2026-04-06T01:00:00Z',
+      type: 'session.start',
+      data: {
+        model: 'm',
+        environment: { workspace: dir },
+        resumedFrom: { filePath: join(dir, 'does-not-exist.jsonl'), turnsRestored: 1, pausedContentOmitted: true },
+        restoredContents: [
+          { role: 'user', parts: [{ text: 'Prior question' }] },
+          { role: 'model', parts: [{ text: 'Prior answer' }] },
+        ],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 'm5-res-1', ts: '2026-04-06T01:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Follow up' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-res-1', ts: '2026-04-06T01:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: 'Follow up reply', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-res-1', ts: '2026-04-06T01:00:03Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Follow up reply' } },
+    // Rolled-back turn 2 with inline compression
+    { schema: auditSchemaVersion, sessionId: 'm5-res-1', ts: '2026-04-06T01:00:04Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Doomed prompt' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-res-1', ts: '2026-04-06T01:00:05Z', type: 'context.compressed', turnId: 2, data: { mode: 'inline', summary: 'UNCOMMITTED_SUMMARY' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-res-1', ts: '2026-04-06T01:00:06Z', type: 'turn.end', turnId: 2, data: { status: 'error', preservedProgress: false, error: 'boom' } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n');
+
+  const loadedRes = await loadAuditSessionContext(resumeMissingParentFile, { workspace: dir });
+  const loadedJson = JSON.stringify(loadedRes.context.contents);
+  assert.match(loadedJson, /Prior question/);
+  assert.match(loadedJson, /Prior answer/);
+  assert.match(loadedJson, /Follow up reply/);
+  assert.equal(loadedRes.pausedContentOmitted, true, 'pausedContentOmitted must propagate from resumedFrom');
+  assert.equal(loadedJson.includes('UNCOMMITTED_SUMMARY'), false, 'rolled-back inline summary must not leak on resume');
+  assert.equal(loadedJson.includes('Doomed prompt'), false, 'rolled-back turn must not leak on resume');
+
+  // 2. P1-8: buildPreferencePairs handles mid-turn pause (no turnId), context.pruned, pre-round-1 inline compression, and legacy missing resume
+  const prefPausedEvents = [
+    { schema: auditSchemaVersion, sessionId: 'p-midpause', ts: '2026-04-06T01:01:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'p-midpause', ts: '2026-04-06T01:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Fix bug' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-midpause', ts: '2026-04-06T01:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'r1', name: 'read_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-midpause', ts: '2026-04-06T01:01:03Z', type: 'audit.paused', data: {} },
+    { schema: auditSchemaVersion, sessionId: 'p-midpause', ts: '2026-04-06T01:01:04Z', type: 'turn.steer', turnId: 1, round: 1, data: { notes: ['Use helper'] } },
+    { schema: auditSchemaVersion, sessionId: 'p-midpause', ts: '2026-04-06T01:01:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Fixed with helper', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-midpause', ts: '2026-04-06T01:01:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Fixed with helper' } },
+  ];
+  assert.equal(buildPreferencePairs(prefPausedEvents).length, 0, 'mid-turn audit.paused without turnId must suppress human_steer pair');
+
+  const prefPruneAndInlineEvents = [
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Read file' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 't1', name: 'read_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 't1', status: 'ok', result: { text: 'ORIGINAL_CONTENT' } } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Read done', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Read done' } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:06Z', type: 'context.pruned', data: { prunedCount: 1, prunedItems: [{ toolCallId: 't1', tool: 'read_file', response: { text: 'PRUNED_CONTENT' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:07Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Apply fix' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:08Z', type: 'context.compressed', turnId: 2, data: { mode: 'inline', summary: 'INLINE_SUMMARY_BEFORE_R1' } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:09Z', type: 'model.response', turnId: 2, round: 1, data: { text: 'Draft 1', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:10Z', type: 'turn.steer', turnId: 2, round: 1, data: { notes: ['Make it concise'] } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:11Z', type: 'model.response', turnId: 2, round: 2, data: { text: 'Concise fix', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-sync', ts: '2026-04-06T01:02:12Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'Concise fix' } },
+  ];
+  const syncPairs = buildPreferencePairs(prefPruneAndInlineEvents);
+  assert.equal(syncPairs.length, 1);
+  assert.match(JSON.stringify(syncPairs[0].contextMessages), /INLINE_SUMMARY_BEFORE_R1/, 'pre-round-1 inline compression must update turn contextMessages');
+  assert.doesNotMatch(JSON.stringify(syncPairs[0].contextMessages), /ORIGINAL_CONTENT/);
+
+  const legacyResumePref = [
+    { schema: auditSchemaVersion, sessionId: 'p-legacy', ts: '2026-04-06T01:03:00Z', type: 'session.start', data: { model: 'm', resumedFrom: { filePath: '/old/parent.jsonl', turnsRestored: 2 } } },
+    { schema: auditSchemaVersion, sessionId: 'p-legacy', ts: '2026-04-06T01:03:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Continue' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-legacy', ts: '2026-04-06T01:03:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: 'Draft', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-legacy', ts: '2026-04-06T01:03:03Z', type: 'turn.steer', turnId: 1, round: 1, data: { notes: ['Fix it'] } },
+    { schema: auditSchemaVersion, sessionId: 'p-legacy', ts: '2026-04-06T01:03:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Fixed', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-legacy', ts: '2026-04-06T01:03:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Fixed' } },
+  ];
+  assert.equal(buildPreferencePairs(legacyResumePref).length, 0, 'legacy resume without restoredContents must not emit preference pairs');
+
+  // 3. P1-9: /undo lineage rejects "Actually, what is the weather?" and read-only inspection, but scans past intermediate read-only turn to match a real retry edit
+  const undoLineageEvents = [
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit app.js' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'app.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'app.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Edited app.js', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Edited app.js' } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:07Z', type: 'turn.undo', turnId: 1, data: { undoneTurnId: 1, files: [{ path: 'app.js', action: 'restored' }] } },
+    // Unrelated conversational "Actually"
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:08Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Actually, what is the weather?' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:09Z', type: 'model.response', turnId: 2, round: 1, data: { text: 'Sunny.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:10Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'Sunny.' } },
+    // Read-only inspection of app.js (must NOT match shared_files)
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:11Z', type: 'turn.start', turnId: 3, data: { parts: [{ text: 'Show me app.js' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:12Z', type: 'model.response', turnId: 3, round: 1, data: { text: '', toolCalls: [{ id: 'r1', name: 'read_file', args: { path: 'app.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:13Z', type: 'tool.result', turnId: 3, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 'r1', status: 'ok', result: { text: 'code' } } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:14Z', type: 'model.response', turnId: 3, round: 2, data: { text: 'Here it is.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:15Z', type: 'turn.end', turnId: 3, data: { status: 'completed', finalReply: 'Here it is.' } },
+  ];
+  assert.equal(buildPreferencePairs(undoLineageEvents).length, 0, '"Actually" and read-only inspection must NOT produce user_undo pairs');
+  // Adding a genuine retry edit on turn 4 (3rd follow-up) IS matched!
+  undoLineageEvents.push(
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:16Z', type: 'turn.start', turnId: 4, data: { parts: [{ text: 'Update app.js safely' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:17Z', type: 'model.response', turnId: 4, round: 1, data: { text: '', toolCalls: [{ id: 'e2', name: 'edit_file', args: { path: 'app.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:18Z', type: 'file.changes', turnId: 4, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'app.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:19Z', type: 'tool.result', turnId: 4, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e2', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:20Z', type: 'model.response', turnId: 4, round: 2, data: { text: 'Updated safely.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p-undo', ts: '2026-04-06T01:04:21Z', type: 'turn.end', turnId: 4, data: { status: 'completed', finalReply: 'Updated safely.' } },
+  );
+  const undoPairs = buildPreferencePairs(undoLineageEvents);
+  assert.equal(undoPairs.length, 1);
+  assert.equal(undoPairs[0].chosen.turnId, 4);
+  assert.equal(undoPairs[0].lineage.reason, 'shared_files');
+
+  // 4. P2-1: metadata-bearing reasoningDetails, compactPartsForTrajectory omitting rawArgs, and resumed/kept assistant metadata preservation
+  const metaEvents = [
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'p2-meta',
+      seq: 1,
+      ts: '2026-04-06T01:05:00Z',
+      type: 'session.start',
+      data: {
+        model: 'm',
+        resumedFrom: { filePath: '/p.jsonl', turnsRestored: 1 },
+        restoredContents: [
+          { role: 'user', parts: [{ text: 'Q' }] },
+          { role: 'model', parts: [{ text: 'Partial' }], reasoningDetails: [{ id: 'rd0', type: 'reasoning.text', text: 't' }], finishReason: 'MAX_TOKENS', truncated: true },
+        ],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 'p2-meta', seq: 2, ts: '2026-04-06T01:05:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Next' }] } },
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'p2-meta',
+      seq: 3,
+      ts: '2026-04-06T01:05:02Z',
+      type: 'model.response',
+      turnId: 1,
+      round: 1,
+      data: {
+        thoughts: 'Plan',
+        text: 'Calling',
+        reasoningDetails: [{ id: 'rd_1', index: 0, format: 'anthropic-claude-v1', type: 'reasoning.text', text: 'Plan' }],
+        parts: [
+          { thought: true, text: 'Plan', thoughtSignature: { omitted: true, sha256: 'sig' } },
+          { functionCall: { id: 'c1', name: 'edit_file', rawArgs: '{"path":', args: {} } },
+        ],
+        toolCalls: [{ id: 'c1', name: 'edit_file', rawArgs: '{"path":', invalidArgsError: 'Unexpected end', args: {} }],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 'p2-meta', seq: 4, ts: '2026-04-06T01:05:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'c1', status: 'error', error: 'bad json' } },
+    { schema: auditSchemaVersion, sessionId: 'p2-meta', seq: 5, ts: '2026-04-06T01:05:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'p2-meta', seq: 6, ts: '2026-04-06T01:05:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
+  ];
+  const [metaTraj] = buildTrajectories(metaEvents, { contextMode: 'exact' });
+  const restoredAssistant = metaTraj.messages.find(m => m.role === 'assistant' && m.content === 'Partial');
+  assert.equal(restoredAssistant.finishReason, 'MAX_TOKENS');
+  assert.equal(restoredAssistant.truncated, true);
+  assert.equal(restoredAssistant.reasoningDetails[0].id, 'rd0');
+  const round1Assistant = metaTraj.messages.find(m => m.role === 'assistant' && m.content === 'Calling');
+  assert.equal(round1Assistant.reasoningDetails[0].id, 'rd_1', 'reasoningDetails with extra metadata keys must be preserved');
+  assert.equal(round1Assistant.parts[1].functionCall.rawArgs, undefined, 'compact parts must not duplicate rawArgs');
+
+  // 5. P2-2: listAuditSessions resets hadSummary=false when superseded by a pausedContentOmitted compaction
+  const listDir = join(dir, 'list-superseded');
+  await mkdir(listDir, { recursive: true });
+  const supersededLog = join(listDir, 'superseded.jsonl');
+  await writeFile(supersededLog, [
+    { schema: auditSchemaVersion, sessionId: 'sup-1', ts: '2026-04-06T01:06:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, sessionId: 'sup-1', ts: '2026-04-06T01:06:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Turn 1' }] } },
+    { schema: auditSchemaVersion, sessionId: 'sup-1', ts: '2026-04-06T01:06:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: 'Reply 1', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'sup-1', ts: '2026-04-06T01:06:03Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Reply 1' } },
+    { schema: auditSchemaVersion, sessionId: 'sup-1', ts: '2026-04-06T01:06:04Z', type: 'context.compressed', data: { summary: 'Valid earlier summary' } },
+    { schema: auditSchemaVersion, sessionId: 'sup-1', ts: '2026-04-06T01:06:05Z', type: 'context.compressed', data: { pausedContentOmitted: true, hadPausedMessages: true, summary: null } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n');
+  const listedSup = await listAuditSessions({ auditDirs: [listDir], workspace: dir });
+  const loadedSup = await loadAuditSessionContext(supersededLog, { workspace: dir });
+  assert.equal(listedSup[0].hadSummary, false, 'listAuditSessions must agree with loadAuditSessionContext when summary is superseded by paused omission');
+  assert.equal(loadedSup.hadSummary, false);
+
+  // 6. Round-2 regressions: P0-1/P1-1 leaks & code preservation, P1-2 verifier flags, P1-3 pre-compaction dup + missing session.start,
+  //    P1-4 restored truncation & empty new-turn supervision, P1-5 round-2 rolled-back inline summary with preservedProgress,
+  //    P1-7 inline pre-round-1 context.pruned, P1-8 failed edit / git undo question, P2-3 strict contextMode validation.
+  for (const [sample, secret] of [
+    ['PASSWORD=abc.def', 'abc.def'],
+    ['password=pass(word)', 'pass(word)'],
+    ['API_KEY=11111222223333344444', '11111222223333344444'],
+    ['TOKEN = token123456', 'token123456'],
+    ['PASSWORD=let\nAPI_KEY=verySecret123', 'verySecret123'],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    assert.equal(r1.includes(secret), false, `Round-2 secret leak: ${sample} -> ${r1}`);
+    assert.equal(sanitizeValue(r1), r1, `Round-2 idempotence: ${sample}`);
+  }
+  assert.deepEqual(
+    sanitizeValue({ pwd: 'PrivateValue9876', auth: 'PrivateValue9876', SERVICE_TOKEN: 'PrivateValue9876' }),
+    { pwd: '[redacted]', auth: '[redacted]', SERVICE_TOKEN: '[redacted]' },
+  );
+  assert.equal(sanitizeValue('function setPassword(password: string): void {}'), 'function setPassword(password: string): void {}');
+  assert.equal(sanitizeValue('const o = {password: value};'), 'const o = {password: value};');
+
+  // P1-2 additional false-positive verifiers
+  for (const cmd of ['pytest --co', 'npx jest --listTests=true', 'npx playwright test --list', 'npx playwright install', 'npm run testing-notes']) {
+    const [tr] = buildTrajectories([
+      { schema: auditSchemaVersion, sessionId: 'r2-v', seq: 1, ts: '2026-04-06T02:00:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'r2-v', seq: 2, ts: '2026-04-06T02:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r2-v', seq: 3, ts: '2026-04-06T02:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }, { id: 's1', name: 'shell', args: { command: cmd } }] } },
+      { schema: auditSchemaVersion, sessionId: 'r2-v', seq: 4, ts: '2026-04-06T02:00:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r2-v', seq: 5, ts: '2026-04-06T02:00:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r2-v', seq: 6, ts: '2026-04-06T02:00:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 's1', command: cmd, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r2-v', seq: 7, ts: '2026-04-06T02:00:06Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'r2-v', seq: 8, ts: '2026-04-06T02:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    ]);
+    assert.equal(tr.signals.verifiedAfterLastEdit, false, `"${cmd}" must NOT verify`);
+  }
+
+  // P1-3: Missing session.start with renumbered seq=1 AND duplicate tool result before compaction both fail structurallyValid
+  const [noStartSeq1] = buildTrajectories([
+    { schema: auditSchemaVersion, sessionId: 'r2-ns', seq: 1, ts: '2026-04-06T02:01:00Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Hi' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-ns', seq: 2, ts: '2026-04-06T02:01:01Z', type: 'model.response', turnId: 1, round: 1, data: { text: 'Hello.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-ns', seq: 3, ts: '2026-04-06T02:01:02Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Hello.' } },
+  ]);
+  assert.equal(noStartSeq1.signals.structurallyValid, false, 'sequenced log missing session.start must fail structurallyValid');
+
+  const [dupBeforeCompact] = buildTrajectories([
+    { schema: auditSchemaVersion, sessionId: 'r2-dc', seq: 1, ts: '2026-04-06T02:01:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-dc', seq: 2, ts: '2026-04-06T02:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-dc', seq: 3, ts: '2026-04-06T02:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-dc', seq: 4, ts: '2026-04-06T02:01:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'c1', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-dc', seq: 5, ts: '2026-04-06T02:01:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'c1', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-dc', seq: 6, ts: '2026-04-06T02:01:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Ok.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-dc', seq: 7, ts: '2026-04-06T02:01:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Ok.' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-dc', seq: 8, ts: '2026-04-06T02:01:07Z', type: 'context.compressed', data: { mode: 'background', summary: 'Compacted summary' } },
+  ], { contextMode: 'exact' });
+  assert.equal(dupBeforeCompact.signals.structurallyValid, false, 'duplicate tool result compacted away must still fail structurallyValid');
+  assert.equal(dupBeforeCompact.signals.duplicateToolResults, 1);
+
+  // P1-4: Restored truncated assistant + empty new turn cannot pass hasRetainedSupervision or gold
+  const [resTruncEmpty] = buildTrajectories([
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'r2-rte',
+      seq: 1,
+      ts: '2026-04-06T02:02:00Z',
+      type: 'session.start',
+      data: {
+        model: 'm',
+        resumedFrom: { filePath: '/p.jsonl', turnsRestored: 1 },
+        restoredContents: [
+          { role: 'user', parts: [{ text: 'Earlier' }] },
+          { role: 'model', parts: [{ text: 'Prior reply', functionCall: { id: 'fc1', name: 'read_file', rawArgs: '{', rawTruncated: true, args: {} } }], truncated: true },
+        ],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 'r2-rte', seq: 2, ts: '2026-04-06T02:02:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Continue' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-rte', seq: 3, ts: '2026-04-06T02:02:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-rte', seq: 4, ts: '2026-04-06T02:02:03Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: '' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-rte', seq: 5, ts: '2026-04-06T02:02:04Z', type: 'turn.annotation', turnId: 1, data: { label: 'good' } },
+  ], { contextMode: 'exact' });
+  assert.equal(resTruncEmpty.signals.hadTruncation, true);
+  assert.equal(resTruncEmpty.signals.hasRetainedSupervision, false);
+  assert.notEqual(resTruncEmpty.signals.tier, 'gold');
+
+  // P1-5 & P2-2: Round-2 inline compression followed by cancel with preservedProgress: true is rolled back in BOTH loadAuditSessionContext & listAuditSessions
+  const r2RollbackDir = join(dir, 'r2-rollback');
+  await mkdir(r2RollbackDir, { recursive: true });
+  const r2RollbackFile = join(r2RollbackDir, 'r2-rb.jsonl');
+  await writeFile(r2RollbackFile, [
+    { schema: auditSchemaVersion, sessionId: 'r2-rb', ts: '2026-04-06T02:03:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, sessionId: 'r2-rb', ts: '2026-04-06T02:03:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Inspect and fix' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-rb', ts: '2026-04-06T02:03:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 't1', name: 'read_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-rb', ts: '2026-04-06T02:03:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 't1', status: 'ok', result: { text: 'ok' } } },
+    { schema: auditSchemaVersion, sessionId: 'r2-rb', ts: '2026-04-06T02:03:04Z', type: 'context.compressed', turnId: 1, data: { mode: 'inline', summary: 'ROUND2_UNCOMMITTED_SUMMARY' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-rb', ts: '2026-04-06T02:03:05Z', type: 'turn.end', turnId: 1, data: { status: 'cancelled', preservedProgress: true } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n');
+  const loadedRb = await loadAuditSessionContext(r2RollbackFile, { workspace: dir });
+  const listedRb = await listAuditSessions({ auditDirs: [r2RollbackDir], workspace: dir });
+  assert.equal(loadedRb.hadSummary, false, 'rolled-back round-2 inline compression must not be treated as committed summary');
+  assert.equal(JSON.stringify(loadedRb.context.contents).includes('ROUND2_UNCOMMITTED_SUMMARY'), false);
+  assert.equal(listedRb[0].hadSummary, false, 'listAuditSessions must agree with loadAuditSessionContext on rolled-back inline summary');
+
+  // P1-8: "How do I undo a git commit?" and failed edit_file must NOT produce user_undo preference pair
+  const r2UndoEvents = [
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit a.js' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Edited', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Edited' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:07Z', type: 'turn.undo', turnId: 1, data: { undoneTurnId: 1, files: [{ path: 'a.js', action: 'restored' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:08Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'How do I undo a git commit?' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:09Z', type: 'model.response', turnId: 2, round: 1, data: { text: 'Use git reset.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:10Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'Use git reset.' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:11Z', type: 'turn.start', turnId: 3, data: { parts: [{ text: 'Unrelated task' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:12Z', type: 'model.response', turnId: 3, round: 1, data: { text: '', toolCalls: [{ id: 'e2', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:13Z', type: 'tool.result', turnId: 3, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e2', status: 'error', error: 'oldText not found' } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:14Z', type: 'model.response', turnId: 3, round: 2, data: { text: 'Failed.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r2-undo', ts: '2026-04-06T02:04:15Z', type: 'turn.end', turnId: 3, data: { status: 'completed', finalReply: 'Failed.' } },
+  ];
+  assert.equal(buildPreferencePairs(r2UndoEvents).length, 0, 'unrelated git undo question and failed edit must not produce user_undo pairs');
+
+  // P2-3: Strict contextMode validation
+  for (const badMode of ['exactt', '', null, false, 0, ['exact']]) {
+    assert.throws(() => buildTrajectories([], { contextMode: badMode }), /Invalid contextMode/i);
+    await assert.rejects(exportAuditFile(supersededLog, { format: 'trajectories', contextMode: badMode }), /Invalid --context-mode/i);
+  }
+  await assert.rejects(exportAuditFile(supersededLog, { format: 'shell', contextMode: 'exact' }), /Unsupported option --context-mode/i);
+
+  // 7. Round-3 regressions: P0-A redaction + UTF-8 Basic + auth schemes + O(n) scaling, P1-A structural defects, P1-B vitest/nextest list, P1-C summary commit & full-mode keptMessages truncation
+  const utf8Basic = Buffer.from('user:pässwörd', 'utf8').toString('base64');
+  for (const [sample, secret] of [
+    ['PASSWORD = abc.def', 'abc.def'],
+    ['PASSWORD=abc.def;', 'abc.def'],
+    ['password=pass(word);', 'pass(word)'],
+    ['TOKEN=11111222223333344444', '11111222223333344444'],
+    ['PASSWORD=let API_KEY=verySecret123', 'verySecret123'],
+    [`Basic ${utf8Basic}`, utf8Basic],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    assert.equal(r1.includes(secret), false, `Round-3 secret leak: ${sample} -> ${r1}`);
+    assert.equal(sanitizeValue(r1), r1, `Round-3 idempotence: ${sample}`);
+  }
+  assert.deepEqual(sanitizeValue({ auth: 'Token PrivateValue9876' }), { auth: 'Token [redacted]' });
+  assert.deepEqual(sanitizeValue({ auth: 'Digest PrivateDigest99' }), { auth: 'Digest [redacted]' });
+  assert.deepEqual(sanitizeValue({ auth: 'ApiKey PrivateApiKey99' }), { auth: 'ApiKey [redacted]' });
+
+  // P2-B: O(N) performance on long single-line input
+  const longConnLine = Array.from({ length: 4000 }, (_, i) => `Server=db;Pwd=sec${i};`).join(' ');
+  const tStart = performance.now();
+  const longOut = sanitizeValue(longConnLine);
+  assert.ok(performance.now() - tStart < 400, 'single-line sanitization must scale linearly');
+  assert.equal(longOut.includes('sec0'), false);
+  assert.equal(longOut.includes('sec3999'), false);
+
+  // P1-B: vitest list & cargo nextest list must not verify
+  for (const cmd of ['npx vitest list', 'vitest list', 'cargo nextest list']) {
+    const [tr] = buildTrajectories([
+      { schema: auditSchemaVersion, sessionId: 'r3-v', seq: 1, ts: '2026-04-06T03:00:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'r3-v', seq: 2, ts: '2026-04-06T03:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r3-v', seq: 3, ts: '2026-04-06T03:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }, { id: 's1', name: 'shell', args: { command: cmd } }] } },
+      { schema: auditSchemaVersion, sessionId: 'r3-v', seq: 4, ts: '2026-04-06T03:00:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r3-v', seq: 5, ts: '2026-04-06T03:00:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r3-v', seq: 6, ts: '2026-04-06T03:00:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 's1', command: cmd, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r3-v', seq: 7, ts: '2026-04-06T03:00:06Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'r3-v', seq: 8, ts: '2026-04-06T03:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    ]);
+    assert.equal(tr.signals.verifiedAfterLastEdit, false, `"${cmd}" must NOT verify`);
+  }
+
+  // P1-A: Zero-result round before compaction, extra undeclared result at existing callIndex, mismatched tool name, wrong round
+  const [zeroResCompact] = buildTrajectories([
+    { schema: auditSchemaVersion, sessionId: 'r3-zr', seq: 1, ts: '2026-04-06T03:01:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-zr', seq: 2, ts: '2026-04-06T03:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-zr', seq: 3, ts: '2026-04-06T03:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-zr', seq: 4, ts: '2026-04-06T03:01:03Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-zr', seq: 5, ts: '2026-04-06T03:01:04Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-zr', seq: 6, ts: '2026-04-06T03:01:05Z', type: 'context.compressed', data: { mode: 'background', summary: 'Compacted' } },
+  ], { contextMode: 'exact' });
+  assert.equal(zeroResCompact.signals.structurallyValid, false, 'zero-result round compacted away must fail structurallyValid');
+  assert.equal(zeroResCompact.signals.missingToolResults, 1);
+
+  const [mismatchedName] = buildTrajectories([
+    { schema: auditSchemaVersion, sessionId: 'r3-mn', seq: 1, ts: '2026-04-06T03:01:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mn', seq: 2, ts: '2026-04-06T03:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mn', seq: 3, ts: '2026-04-06T03:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'read_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mn', seq: 4, ts: '2026-04-06T03:01:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mn', seq: 5, ts: '2026-04-06T03:01:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mn', seq: 6, ts: '2026-04-06T03:01:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+  ]);
+  assert.equal(mismatchedName.signals.structurallyValid, false, 'mismatched tool name must fail structurallyValid');
+
+  const [extraAtSameIndex] = buildTrajectories([
+    { schema: auditSchemaVersion, sessionId: 'r3-ei', seq: 1, ts: '2026-04-06T03:01:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-ei', seq: 2, ts: '2026-04-06T03:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-ei', seq: 3, ts: '2026-04-06T03:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'read_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-ei', seq: 4, ts: '2026-04-06T03:01:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-ei', seq: 5, ts: '2026-04-06T03:01:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 'undeclared_id', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-ei', seq: 6, ts: '2026-04-06T03:01:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-ei', seq: 7, ts: '2026-04-06T03:01:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-ei', seq: 8, ts: '2026-04-06T03:01:07Z', type: 'context.compressed', data: { mode: 'background', summary: 'Compacted' } },
+  ], { contextMode: 'exact' });
+  assert.equal(extraAtSameIndex.signals.structurallyValid, false, 'undeclared callId at existing callIndex must fail structurallyValid');
+
+  // P1-C: Full-mode keptMessages truncation detection AND malformed round must NOT commit inline summary
+  const [fullKeptTrunc] = buildTrajectories([
+    { schema: auditSchemaVersion, sessionId: 'r3-fkt', seq: 1, ts: '2026-04-06T03:02:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-fkt', seq: 2, ts: '2026-04-06T03:02:01Z', type: 'context.compressed', data: { mode: 'background', summary: 'Summary', keptMessages: [{ role: 'model', parts: [{ text: 'Cut' }], truncated: true }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-fkt', seq: 3, ts: '2026-04-06T03:02:02Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Hi' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-fkt', seq: 4, ts: '2026-04-06T03:02:03Z', type: 'model.response', turnId: 1, round: 1, data: { text: 'Hello.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-fkt', seq: 5, ts: '2026-04-06T03:02:04Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Hello.' } },
+  ], { contextMode: 'full' });
+  assert.equal(fullKeptTrunc.signals.hadTruncation, true, 'full-mode must also detect truncated keptMessages');
+
+  const malformedCommitDir = join(dir, 'r3-mc');
+  await mkdir(malformedCommitDir, { recursive: true });
+  const malformedCommitFile = join(malformedCommitDir, 'mc.jsonl');
+  await writeFile(malformedCommitFile, [
+    { schema: auditSchemaVersion, sessionId: 'r3-mc', ts: '2026-04-06T03:03:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mc', ts: '2026-04-06T03:03:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mc', ts: '2026-04-06T03:03:02Z', type: 'context.compressed', turnId: 1, data: { mode: 'inline', summary: 'UNCOMMITTED_MALFORMED_ROUND_SUMMARY' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mc', ts: '2026-04-06T03:03:03Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'read_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mc', ts: '2026-04-06T03:03:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mc', ts: '2026-04-06T03:03:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'read_file', callId: 'extra_unknown', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r3-mc', ts: '2026-04-06T03:03:06Z', type: 'turn.end', turnId: 1, data: { status: 'cancelled', preservedProgress: true } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n');
+  const mcLoaded = await loadAuditSessionContext(malformedCommitFile, { workspace: dir });
+  const mcListed = await listAuditSessions({ auditDirs: [malformedCommitDir], workspace: dir });
+  assert.equal(mcLoaded.hadSummary, false, 'malformed round with extra unknown result must NOT commit inline summary');
+  assert.equal(mcListed[0].hadSummary, false);
+
+  // 8. Round-4 regressions: P0-1 redaction + newline conn-string cache, P0-2 long-space decl boundary,
+  //    P1-1 exact replay vs resume/list parity on out-of-round extra result + missing tool name/callId,
+  //    P1-2 vitest options before list, P2-1 CLI --context-mode= rejection.
+  for (const [sample, secret] of [
+    ['password = abc.def', 'abc.def'],
+    ['password = pass(word);', 'pass(word)'],
+    ['TOKEN="abc.def"', 'abc.def'],
+    ['token = 11111222223333344444', '11111222223333344444'],
+    ['AUTH_TOKEN=/secretXYZ123', 'secretXYZ123'],
+    ["{token: 'abc.def'}", 'abc.def'],
+    ['connected\nPwd=PrivateValue9876;Server=db;', 'PrivateValue9876'],
+    ['PASSWORD=let' + ' '.repeat(29) + 'API_KEY=verySecret123', 'verySecret123'],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    const r2 = sanitizeValue(r1);
+    assert.equal(r1.includes(secret), false, `Round-4 secret leak: ${sample} -> ${r1}`);
+    assert.equal(r2, r1, `Round-4 idempotence: ${sample}`);
+  }
+  assert.deepEqual(sanitizeValue({ token: 'abc.def' }), { token: '[redacted]' });
+
+  // P1-2: vitest options before `list` must not verify
+  for (const cmd of ['vitest --root . list', 'npx vitest --root . list', 'npx vitest --config=vitest.config.ts list']) {
+    const [tr] = buildTrajectories([
+      { schema: auditSchemaVersion, sessionId: 'r4-v', seq: 1, ts: '2026-04-06T04:00:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'r4-v', seq: 2, ts: '2026-04-06T04:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r4-v', seq: 3, ts: '2026-04-06T04:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }, { id: 's1', name: 'shell', args: { command: cmd } }] } },
+      { schema: auditSchemaVersion, sessionId: 'r4-v', seq: 4, ts: '2026-04-06T04:00:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r4-v', seq: 5, ts: '2026-04-06T04:00:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r4-v', seq: 6, ts: '2026-04-06T04:00:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 's1', command: cmd, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r4-v', seq: 7, ts: '2026-04-06T04:00:06Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'r4-v', seq: 8, ts: '2026-04-06T04:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    ]);
+    assert.equal(tr.signals.verifiedAfterLastEdit, false, `"${cmd}" must NOT verify`);
+  }
+
+  // P1-1: Exact replay, loadAuditSessionContext, and listAuditSessions MUST agree when round 2 gets an extra out-of-round result
+  const r4ParityDir = join(dir, 'r4-parity');
+  await mkdir(r4ParityDir, { recursive: true });
+  const r4ParityFile = join(r4ParityDir, 'parity.jsonl');
+  const r4ParityEvents = [
+    { schema: auditSchemaVersion, sessionId: 'r4-p', seq: 1, ts: '2026-04-06T04:01:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, sessionId: 'r4-p', seq: 2, ts: '2026-04-06T04:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Inspect' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r4-p', seq: 3, ts: '2026-04-06T04:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'read_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r4-p', seq: 4, ts: '2026-04-06T04:01:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r4-p', seq: 5, ts: '2026-04-06T04:01:04Z', type: 'context.compressed', turnId: 1, data: { mode: 'inline', summary: 'CANDIDATE_SUMMARY_R4' } },
+    { schema: auditSchemaVersion, sessionId: 'r4-p', seq: 6, ts: '2026-04-06T04:01:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 'c2', name: 'read_file', args: { path: 'b.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r4-p', seq: 7, ts: '2026-04-06T04:01:06Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'read_file', callId: 'c2', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r4-p', seq: 8, ts: '2026-04-06T04:01:07Z', type: 'tool.result', turnId: 1, round: 99, callIndex: 0, data: { tool: 'read_file', callId: 'bogus', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r4-p', seq: 9, ts: '2026-04-06T04:01:08Z', type: 'turn.end', turnId: 1, data: { status: 'cancelled', preservedProgress: true } },
+  ];
+  await writeFile(r4ParityFile, r4ParityEvents.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const [r4Exact] = buildTrajectories(r4ParityEvents, { contextMode: 'exact' });
+  const r4Loaded = await loadAuditSessionContext(r4ParityFile, { workspace: dir });
+  const r4Listed = await listAuditSessions({ auditDirs: [r4ParityDir], workspace: dir });
+  assert.equal(JSON.stringify(r4Exact.messages).includes('CANDIDATE_SUMMARY_R4'), false, 'exact replay must NOT retain uncommitted summary when round 2 is poisoned by out-of-round result');
+  assert.equal(r4Loaded.hadSummary, false);
+  assert.equal(r4Listed[0].hadSummary, false);
+
+  // 9. Round-5 regressions: P0 leaks + source preservation, missing tool-call name & omitted turnId parity, flag-agnostic vitest list rejection
+  for (const [sample, secret] of [
+    ['TOKEN=/secretXYZ123', 'secretXYZ123'],
+    ['PASSWORD=abc&&def', 'abc&&def'],
+    ['PASSWORD=abc.def(secret)', 'abc.def(secret)'],
+    ['password = VerySecret123;', 'VerySecret123'],
+    ['Pwd=PrivateValue9876;', 'PrivateValue9876'],
+    ['token: abc.def', 'abc.def'],
+    ['CONNECTION_STRING="AccountName=test;AccountKey=PrivateValue9876;"', 'PrivateValue9876'],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    const r2 = sanitizeValue(r1);
+    assert.equal(r1.includes(secret), false, `Round-5 secret leak: ${sample} -> ${r1}`);
+    assert.equal(r2, r1, `Round-5 idempotence: ${sample}`);
+  }
+  for (const codeLine of [
+    'this.password = cfg.pw;',
+    'this.password = fn();',
+    'password = getpass()',
+    'const obj = { password: value };',
+    'type Options = { password: SecretString };',
+    "const label = count === 1 ? 'token' : 'tokens';",
+  ]) {
+    assert.equal(sanitizeValue(codeLine), codeLine, `Round-5 source code must be preserved: ${codeLine}`);
+  }
+
+  for (const cmd of ['vitest --exclude foo list', 'npx vitest --retry 2 list', 'vitest --coverage.provider v8 list']) {
+    const [tr] = buildTrajectories([
+      { schema: auditSchemaVersion, sessionId: 'r5-v', seq: 1, ts: '2026-04-06T05:00:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'r5-v', seq: 2, ts: '2026-04-06T05:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r5-v', seq: 3, ts: '2026-04-06T05:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }, { id: 's1', name: 'shell', args: { command: cmd } }] } },
+      { schema: auditSchemaVersion, sessionId: 'r5-v', seq: 4, ts: '2026-04-06T05:00:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r5-v', seq: 5, ts: '2026-04-06T05:00:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r5-v', seq: 6, ts: '2026-04-06T05:00:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 's1', command: cmd, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r5-v', seq: 7, ts: '2026-04-06T05:00:06Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'r5-v', seq: 8, ts: '2026-04-06T05:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    ]);
+    assert.equal(tr.signals.verifiedAfterLastEdit, false, `"${cmd}" must NOT verify`);
+  }
+
+  // Missing assistant tool-call name must fail structurallyValid and cannot be gold
+  const [missingCallName] = buildTrajectories([
+    { schema: auditSchemaVersion, sessionId: 'r5-mcn', seq: 1, ts: '2026-04-06T05:01:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r5-mcn', seq: 2, ts: '2026-04-06T05:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r5-mcn', seq: 3, ts: '2026-04-06T05:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r5-mcn', seq: 4, ts: '2026-04-06T05:01:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r5-mcn', seq: 5, ts: '2026-04-06T05:01:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r5-mcn', seq: 6, ts: '2026-04-06T05:01:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    { schema: auditSchemaVersion, sessionId: 'r5-mcn', seq: 7, ts: '2026-04-06T05:01:06Z', type: 'turn.annotation', turnId: 1, data: { label: 'good' } },
+  ]);
+  assert.equal(missingCallName.signals.structurallyValid, false, 'missing assistant tool-call name must fail structurallyValid');
+  assert.notEqual(missingCallName.signals.tier, 'gold');
+
+  // Omitted turnId on tool.result in a round after inline compaction must agree across exact replay, loadAuditSessionContext, and listAuditSessions
+  const r5OmitTurnDir = join(dir, 'r5-omit-tid');
+  await mkdir(r5OmitTurnDir, { recursive: true });
+  const r5OmitTurnFile = join(r5OmitTurnDir, 'omit.jsonl');
+  const r5OmitTurnEvents = [
+    { schema: auditSchemaVersion, sessionId: 'r5-ot', seq: 1, ts: '2026-04-06T05:02:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, sessionId: 'r5-ot', seq: 2, ts: '2026-04-06T05:02:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Inspect' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r5-ot', seq: 3, ts: '2026-04-06T05:02:02Z', type: 'context.compressed', turnId: 1, data: { mode: 'inline', summary: 'COMMITTED_OMITTED_TID_SUMMARY' } },
+    { schema: auditSchemaVersion, sessionId: 'r5-ot', seq: 4, ts: '2026-04-06T05:02:03Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'read_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r5-ot', seq: 5, ts: '2026-04-06T05:02:04Z', type: 'tool.result', round: 1, callIndex: 0, data: { tool: 'read_file', callId: 'c1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r5-ot', seq: 6, ts: '2026-04-06T05:02:05Z', type: 'turn.end', turnId: 1, data: { status: 'cancelled', preservedProgress: true } },
+  ];
+  await writeFile(r5OmitTurnFile, r5OmitTurnEvents.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const [r5Exact] = buildTrajectories(r5OmitTurnEvents, { contextMode: 'exact' });
+  const r5Loaded = await loadAuditSessionContext(r5OmitTurnFile, { workspace: dir });
+  const r5Listed = await listAuditSessions({ auditDirs: [r5OmitTurnDir], workspace: dir });
+  assert.equal(JSON.stringify(r5Exact.messages).includes('COMMITTED_OMITTED_TID_SUMMARY'), true);
+  assert.equal(r5Loaded.hadSummary, true);
+  assert.equal(r5Listed[0].hadSummary, true);
+
+  // 10. Round-6 regressions: P0 spaced password/ALL_CAPS token/spaced conn-string leaks, omitted turnId across resume/list/review, vitest option-value subcommand bypass
+  for (const [sample, secret] of [
+    ['password = abc&&def', 'abc&&def'],
+    ['password = abc.def(secret)', 'abc.def(secret)'],
+    ['TOKEN=SECRETACCESSVALUE', 'SECRETACCESSVALUE'],
+    ['https://service.test/auth?token=SECRETACCESSVALUE', 'SECRETACCESSVALUE'],
+    ['CONNECTION_STRING="Server=db;User Id=alex;Password=Very Secret123;"', 'Secret123'],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    const r2 = sanitizeValue(r1);
+    assert.equal(r1.includes(secret), false, `Round-6 secret leak: ${sample} -> ${r1}`);
+    assert.equal(r2, r1, `Round-6 idempotence: ${sample}`);
+  }
+
+  for (const cmd of ['vitest --exclude run list', 'npx vitest --root typecheck list']) {
+    const [tr] = buildTrajectories([
+      { schema: auditSchemaVersion, sessionId: 'r6-v', seq: 1, ts: '2026-04-06T06:00:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'r6-v', seq: 2, ts: '2026-04-06T06:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r6-v', seq: 3, ts: '2026-04-06T06:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }, { id: 's1', name: 'shell', args: { command: cmd } }] } },
+      { schema: auditSchemaVersion, sessionId: 'r6-v', seq: 4, ts: '2026-04-06T06:00:03Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r6-v', seq: 5, ts: '2026-04-06T06:00:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r6-v', seq: 6, ts: '2026-04-06T06:00:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 's1', command: cmd, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r6-v', seq: 7, ts: '2026-04-06T06:00:06Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'r6-v', seq: 8, ts: '2026-04-06T06:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    ]);
+    assert.equal(tr.signals.verifiedAfterLastEdit, false, `"${cmd}" must NOT verify`);
+    assert.notEqual(tr.signals.tier, 'gold');
+  }
+
+  // Omitted turnId on tool.result/file.changes: restored actionCount === 1, tool-only session listed, stale LGTM does NOT promote later edit to gold
+  const r6OmitDir = join(dir, 'r6-omit');
+  await mkdir(r6OmitDir, { recursive: true });
+  const r6OmitFile = join(r6OmitDir, 'omit.jsonl');
+  const r6OmitEvents = [
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 1, ts: '2026-04-06T06:01:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 2, ts: '2026-04-06T06:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'First edit' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 3, ts: '2026-04-06T06:01:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 4, ts: '2026-04-06T06:01:03Z', type: 'file.changes', round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'a.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 5, ts: '2026-04-06T06:01:04Z', type: 'tool.result', round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 6, ts: '2026-04-06T06:01:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: '' } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 7, ts: '2026-04-06T06:01:06Z', type: 'review.result', data: { verdict: 'lgtm', reviewedTurnId: 1, text: 'LGTM' } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 8, ts: '2026-04-06T06:01:07Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Second unreviewed edit' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 9, ts: '2026-04-06T06:01:08Z', type: 'model.response', turnId: 2, round: 1, data: { text: '', toolCalls: [{ id: 'e2', name: 'edit_file', args: { path: 'b.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 10, ts: '2026-04-06T06:01:09Z', type: 'file.changes', round: 1, callIndex: 0, data: { tool: 'edit_file', files: [{ path: 'b.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 11, ts: '2026-04-06T06:01:10Z', type: 'tool.result', round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e2', path: 'b.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 12, ts: '2026-04-06T06:01:11Z', type: 'model.response', turnId: 2, round: 2, data: { text: 'Edited b.js', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 13, ts: '2026-04-06T06:01:12Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'Edited b.js' } },
+  ];
+  await writeFile(r6OmitFile, r6OmitEvents.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const [r6Traj] = buildTrajectories(r6OmitEvents);
+  const r6Loaded = await loadAuditSessionContext(r6OmitFile, { workspace: dir });
+  const r6Listed = await listAuditSessions({ auditDirs: [r6OmitDir], workspace: dir });
+  assert.equal(r6Traj.signals.lgtmAfterLastEdit, false, 'stale LGTM from turn 1 must NOT promote turn 2 edit with omitted turnId to gold');
+  assert.notEqual(r6Traj.signals.tier, 'gold');
+  assert.equal(r6Loaded.recentTurns[0].actionCount, 1, 'tool-only turn with omitted turnId must preserve restored actionCount');
+  assert.equal(r6Listed.length, 1, 'tool-only session with omitted turnId must be listed');
+  assert.equal(r6Listed[0].turns, 2);
+
+  // 11. Round-7 regressions: P0 quoted/structured UPPERCASE tokens, passphrase, query dotted-call, Address conn-string;
+  //     P1 delayed LGTM with singular reviewedTurnId & turnIds, omitted turnId in shell/edit-steps exports,
+  //     inline compaction + omitted-turnId post-compaction actions/reply, and Python source preservation.
+  for (const [sample, secret] of [
+    ['TOKEN="SECRETACCESSVALUE"', 'SECRETACCESSVALUE'],
+    ['{"token":"SECRETACCESSVALUE"}', 'SECRETACCESSVALUE'],
+    ['password = correcthorsebatterystaple', 'correcthorsebatterystaple'],
+    ['password = my_secret_pw', 'my_secret_pw'],
+    ['password = superSecret', 'superSecret'],
+    ['https://service.test/auth?token=abc.def(secret)', 'abc.def(secret)'],
+    ['CONNECTION_STRING="Address=db;Port=1234;Username=alex;Password=Very Secret123;"', 'Secret123'],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    const r2 = sanitizeValue(r1);
+    assert.equal(r1.includes(secret), false, `Round-7 secret leak: ${sample} -> ${r1}`);
+    assert.equal(r2, r1, `Round-7 idempotence: ${sample}`);
+  }
+  assert.deepEqual(sanitizeValue({ TOKEN: 'SECRETACCESSVALUE', token: 'SECRETACCESSVALUE' }), { TOKEN: '[redacted]', token: '[redacted]' });
+  assert.deepEqual(sanitizeValue({ token: 'IDENTIFIER' }), { token: 'IDENTIFIER' });
+  assert.equal(sanitizeValue('password = os.getenv("PASSWORD")'), 'password = os.getenv("PASSWORD")');
+  assert.equal(sanitizeValue('password = os.environ["PASSWORD"]'), 'password = os.environ["PASSWORD"]');
+  assert.equal(sanitizeValue('apiKey = os.environ["API_KEY"]'), 'apiKey = os.environ["API_KEY"]');
+  assert.equal(sanitizeValue('token = tokenizer.eos_token'), 'token = tokenizer.eos_token');
+
+  // Delayed LGTM arriving AFTER turn 2 edit with singular reviewedTurnId: 1 must NOT promote to gold (contiguous seqs!)
+  const delayedLgtmEvents = [
+    ...r6OmitEvents.filter(e => e.type !== 'review.result'),
+    { schema: auditSchemaVersion, sessionId: 'r6-o', seq: 14, ts: '2026-04-06T06:01:13Z', type: 'review.result', data: { verdict: 'lgtm', reviewedTurnId: 1, text: 'Delayed LGTM for turn 1' } },
+  ].map((e, i) => ({ ...e, seq: i + 1 }));
+  const [delayedLgtmTraj] = buildTrajectories(delayedLgtmEvents);
+  assert.equal(delayedLgtmTraj.signals.hasSequenceGap, false);
+  assert.equal(delayedLgtmTraj.signals.lgtmAfterLastEdit, false, 'delayed LGTM with singular reviewedTurnId: 1 must not cover turn 2 edit');
+  assert.notEqual(delayedLgtmTraj.signals.tier, 'gold');
+
+  // Omitted turnId in buildShellSteps and buildEditSteps must preserve turnId, userGoal, reasoning, and non-swapped fileChanges
+  const omitStepsEvents = [
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 1, ts: '2026-04-06T07:00:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 2, ts: '2026-04-06T07:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Goal 1' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 3, ts: '2026-04-06T07:00:02Z', type: 'model.response', round: 1, data: { thoughts: 'Reason 1', text: '', toolCalls: [{ id: 's1', name: 'shell', args: { command: 'echo 1 > 1.js' } }, { id: 'e1', name: 'edit_file', args: { path: '1.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 4, ts: '2026-04-06T07:00:03Z', type: 'file.changes', round: 1, callIndex: 0, data: { tool: 'shell', files: [{ path: '1.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 5, ts: '2026-04-06T07:00:04Z', type: 'tool.result', round: 1, callIndex: 0, data: { tool: 'shell', callId: 's1', command: 'echo 1 > 1.js', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 6, ts: '2026-04-06T07:00:05Z', type: 'file.changes', round: 1, callIndex: 1, data: { tool: 'edit_file', files: [{ path: '1.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 7, ts: '2026-04-06T07:00:06Z', type: 'tool.result', round: 1, callIndex: 1, data: { tool: 'edit_file', callId: 'e1', path: '1.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 8, ts: '2026-04-06T07:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done 1' } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 9, ts: '2026-04-06T07:00:08Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Goal 2' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 10, ts: '2026-04-06T07:00:09Z', type: 'model.response', round: 1, data: { thoughts: 'Reason 2', text: '', toolCalls: [{ id: 's2', name: 'shell', args: { command: 'echo 2 > 2.js' } }, { id: 'e2', name: 'edit_file', args: { path: '2.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 11, ts: '2026-04-06T07:00:10Z', type: 'file.changes', round: 1, callIndex: 0, data: { tool: 'shell', files: [{ path: '2.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 12, ts: '2026-04-06T07:00:11Z', type: 'tool.result', round: 1, callIndex: 0, data: { tool: 'shell', callId: 's2', command: 'echo 2 > 2.js', exitCode: 0, status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 13, ts: '2026-04-06T07:00:12Z', type: 'file.changes', round: 1, callIndex: 1, data: { tool: 'edit_file', files: [{ path: '2.js', change: 'modified' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 14, ts: '2026-04-06T07:00:13Z', type: 'tool.result', round: 1, callIndex: 1, data: { tool: 'edit_file', callId: 'e2', path: '2.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r7-steps', seq: 15, ts: '2026-04-06T07:00:14Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'Done 2' } },
+  ];
+  const shSteps = buildShellSteps(omitStepsEvents);
+  const edSteps = buildEditSteps(omitStepsEvents);
+  assert.equal(shSteps.length, 2);
+  assert.equal(shSteps[0].turnId, 1);
+  assert.equal(shSteps[0].userGoal, 'Goal 1');
+  assert.equal(shSteps[0].reasoning, 'Reason 1');
+  assert.equal(shSteps[0].fileChanges.files[0].path, '1.js');
+  assert.equal(shSteps[1].turnId, 2);
+  assert.equal(shSteps[1].userGoal, 'Goal 2');
+  assert.equal(shSteps[1].reasoning, 'Reason 2');
+  assert.equal(shSteps[1].fileChanges.files[0].path, '2.js');
+  assert.equal(edSteps.length, 2);
+  assert.equal(edSteps[0].turnId, 1);
+  assert.equal(edSteps[0].userGoal, 'Goal 1');
+  assert.equal(edSteps[0].reasoning, 'Reason 1');
+  assert.equal(edSteps[0].fileChanges.files[0].path, '1.js');
+  assert.equal(edSteps[1].turnId, 2);
+  assert.equal(edSteps[1].userGoal, 'Goal 2');
+  assert.equal(edSteps[1].reasoning, 'Reason 2');
+  assert.equal(edSteps[1].fileChanges.files[0].path, '2.js');
+
+  // Fully omitted turnId (even on turn.start) must still NEVER swap fileChanges or reasoning across consecutive turns
+  const fullyOmitEvents = omitStepsEvents.map(e => {
+    const copy = { ...e };
+    delete copy.turnId;
+    return copy;
+  });
+  const shFullOmit = buildShellSteps(fullyOmitEvents);
+  const edFullOmit = buildEditSteps(fullyOmitEvents);
+  assert.equal(shFullOmit[0].userGoal, 'Goal 1');
+  assert.equal(shFullOmit[0].reasoning, 'Reason 1');
+  assert.equal(shFullOmit[0].fileChanges.files[0].path, '1.js');
+  assert.equal(shFullOmit[1].userGoal, 'Goal 2');
+  assert.equal(shFullOmit[1].reasoning, 'Reason 2');
+  assert.equal(shFullOmit[1].fileChanges.files[0].path, '2.js');
+  assert.equal(edFullOmit[0].userGoal, 'Goal 1');
+  assert.equal(edFullOmit[0].reasoning, 'Reason 1');
+  assert.equal(edFullOmit[0].fileChanges.files[0].path, '1.js');
+  assert.equal(edFullOmit[1].userGoal, 'Goal 2');
+  assert.equal(edFullOmit[1].reasoning, 'Reason 2');
+  assert.equal(edFullOmit[1].fileChanges.files[0].path, '2.js');
+
+  // Inline compaction followed by omitted-turnId tool.result and omitted-turnId turn.end restores actionCount, finalReply,
+  // AND avoids duplicating user prompts / injecting spurious [Restored prior context.] across trailing-newline, multipart, and attachment prompts.
+  for (const [label, userParts] of [
+    ['plain', [{ text: 'Compact then run' }]],
+    ['trailing-nl', [{ text: 'Inspect\n' }]],
+    ['multipart', [{ text: 'Part A\n' }, { text: 'Part B' }]],
+    ['mixed-attach', [{ text: 'Check img' }, { inlineData: { mimeType: 'image/png', omitted: true } }]],
+  ]) {
+    const f = join(dir, `r8-inline-${label}.jsonl`);
+    await writeFile(f, [
+      { schema: auditSchemaVersion, sessionId: `r8-inl-${label}`, seq: 1, ts: '2026-04-06T07:01:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+      { schema: auditSchemaVersion, sessionId: `r8-inl-${label}`, seq: 2, ts: '2026-04-06T07:01:01Z', type: 'turn.start', turnId: 1, data: { parts: userParts } },
+      { schema: auditSchemaVersion, sessionId: `r8-inl-${label}`, seq: 3, ts: '2026-04-06T07:01:02Z', type: 'context.compressed', turnId: 1, data: { mode: 'inline', summary: 'Committed mid-turn summary', keptMessages: [{ role: 'user', parts: userParts }] } },
+      { schema: auditSchemaVersion, sessionId: `r8-inl-${label}`, seq: 4, ts: '2026-04-06T07:01:03Z', type: 'model.response', round: 1, data: { text: '', toolCalls: [{ id: 'c1', name: 'read_file', args: { path: 'a.js' } }] } },
+      { schema: auditSchemaVersion, sessionId: `r8-inl-${label}`, seq: 5, ts: '2026-04-06T07:01:04Z', type: 'tool.result', round: 1, callIndex: 0, data: { tool: 'read_file', callId: 'c1', path: 'a.js', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: `r8-inl-${label}`, seq: 6, ts: '2026-04-06T07:01:05Z', type: 'model.response', round: 2, data: { text: 'Post-compaction reply', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: `r8-inl-${label}`, seq: 7, ts: '2026-04-06T07:01:06Z', type: 'turn.end', data: { status: 'completed', finalReply: 'Post-compaction reply' } },
+    ].map(e => JSON.stringify(e)).join('\n') + '\n');
+    const loaded = await loadAuditSessionContext(f, { workspace: dir });
+    assert.equal(loaded.hadSummary, true, `inline ${label}`);
+    assert.equal(loaded.recentTurns.length, 1, `inline ${label}`);
+    assert.equal(loaded.recentTurns[0].actionCount, 1, `inline ${label}`);
+    assert.equal(loaded.lastReply, 'Post-compaction reply', `inline ${label}`);
+    const contentsJson = JSON.stringify(loaded.context.contents);
+    assert.equal(contentsJson.includes('[Restored prior context.]'), false, `inline ${label} must not inject spurious [Restored prior context.]`);
+    assert.equal(loaded.context.contents.filter(m => m.role === 'user').length, 2, `inline ${label} should have summary user + 1 non-duplicated turn prompt`);
+  }
+
+  // 12. Round-8 regressions: P0-1/P0-3/P1-1 redaction + idempotence + source preservation, P1-2 LGTM explicit coverage membership, P1-5 dry-run verifiers
+  for (const [sample, secret] of [
+    ['api_key = correcthorsebatterystaple', 'correcthorsebatterystaple'],
+    ['access_token = my_secret_pw', 'my_secret_pw'],
+    ['password = superSecret;', 'superSecret'],
+    ['password = my_secret_pw;', 'my_secret_pw'],
+    ['token: superSecret', 'superSecret'],
+    ['https://service.test/auth?token=123456', '123456'],
+    ['DATABASE_URL="jdbc:oracle:thin:alex/VerySecret123@db:1521:orcl"', 'VerySecret123'],
+    ['CONNECTION_STRING="Driver={SQL Server};Server=db;UID=alex;PWD={Very;Secret123};"', 'Secret123'],
+    ['CONNECTION_STRING="Driver={SQL Server};Server=db;UID=alex;PWD={Very}}Secret;123};"', 'Secret'],
+    ['API_KEY=YWJjZA==;Pwd=/private123', 'private123'],
+    ['API_KEY=YWJjZA==;Pwd=/private123', 'YWJjZA=='],
+    ['{"content":"TOKEN=\\"SECRETACCESSVALUE\\"\\n{\\"token\\":\\"SECRETACCESSVALUE\\"}"}', 'SECRETACCESSVALUE'],
+    ['{"content":"TOKEN=\\"SECRETACCESSVALUE', 'SECRETACCESSVALUE'],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    const r2 = sanitizeValue(r1);
+    assert.equal(r1.includes(secret), false, `Round-8 secret leak: ${sample} -> ${r1}`);
+    assert.equal(r2, r1, `Round-8 strict idempotence failed: ${sample} -> pass1=${r1} pass2=${r2}`);
+  }
+  for (const codeLine of [
+    'const prompt = "Password: ";',
+    'const url = "/login?token=" + encodeURIComponent(token);',
+    'const s = "const prompt = \\"Password: \\";";',
+    'password=os.getenv("PASSWORD")',
+    'password = config.password',
+    'token = next(tokens)',
+    'apiKey = config.apiKey',
+    'apiKey = geminiKeyEnv;',
+  ]) {
+    const r1 = sanitizeValue(codeLine);
+    assert.equal(r1, codeLine, `Round-8 source preservation failed: ${codeLine} -> ${r1}`);
+    assert.equal(sanitizeValue(r1), r1);
+  }
+
+  // P1-2: LGTM explicit coverage requires membership of lastEditTurnId (not merely max >= lastEditTurnId) & rejects malformed string turn IDs
+  const baseThreeTurnEvents = [
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 1, ts: '2026-04-06T08:00:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 2, ts: '2026-04-06T08:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit 1' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 3, ts: '2026-04-06T08:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 4, ts: '2026-04-06T08:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 5, ts: '2026-04-06T08:00:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done 1', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 6, ts: '2026-04-06T08:00:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done 1' } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 7, ts: '2026-04-06T08:00:06Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Edit 2' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 8, ts: '2026-04-06T08:00:07Z', type: 'model.response', turnId: 2, round: 1, data: { text: '', toolCalls: [{ id: 'e2', name: 'edit_file', args: { path: 'b.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 9, ts: '2026-04-06T08:00:08Z', type: 'tool.result', turnId: 2, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e2', path: 'b.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 10, ts: '2026-04-06T08:00:09Z', type: 'model.response', turnId: 2, round: 2, data: { text: 'Done 2', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 11, ts: '2026-04-06T08:00:10Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'Done 2' } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 12, ts: '2026-04-06T08:00:11Z', type: 'turn.start', turnId: 3, data: { parts: [{ text: 'Explain' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 13, ts: '2026-04-06T08:00:12Z', type: 'model.response', turnId: 3, round: 1, data: { text: 'Explained', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 14, ts: '2026-04-06T08:00:13Z', type: 'turn.end', turnId: 3, data: { status: 'completed', finalReply: 'Explained' } },
+  ];
+  for (const [payload, expectedCovers] of [
+    [{ verdict: 'lgtm', turnIds: [1, 2] }, true],
+    [{ verdict: 'lgtm', turnIds: [1, 3] }, false],
+    [{ verdict: 'lgtm', turnIds: [3] }, false],
+    [{ verdict: 'lgtm', reviewedTurnId: 3 }, false],
+    [{ verdict: 'lgtm', turnIds: ['1'] }, false],
+    [{ verdict: 'lgtm', reviewedTurnId: '1' }, false],
+  ]) {
+    const [t] = buildTrajectories([
+      ...baseThreeTurnEvents,
+      { schema: auditSchemaVersion, sessionId: 'r8-lgtm', seq: 15, ts: '2026-04-06T08:00:14Z', type: 'review.result', data: payload },
+    ]);
+    assert.equal(t.signals.lgtmAfterLastEdit, expectedCovers, `LGTM coverage mismatch for ${JSON.stringify(payload)}`);
+    assert.equal(t.signals.tier === 'gold', expectedCovers, `tier mismatch for ${JSON.stringify(payload)}`);
+  }
+
+  // P1-5: Dry-run / list-only verifier commands must NOT qualify edits for gold
+  for (const dryCmd of [
+    'make test -n',
+    'make test --just-print',
+    'make -nk test',
+    'pytest --fixtures',
+    'tsc --listFilesOnly',
+    'cargo test --no-run',
+    'go test -list .',
+  ]) {
+    const dryEvents = [
+      { schema: auditSchemaVersion, sessionId: 'r8-dry', seq: 1, ts: '2026-04-06T08:10:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'r8-dry', seq: 2, ts: '2026-04-06T08:10:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit and check' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r8-dry', seq: 3, ts: '2026-04-06T08:10:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }, { id: 's1', name: 'shell', args: { command: dryCmd } }] } },
+      { schema: auditSchemaVersion, sessionId: 'r8-dry', seq: 4, ts: '2026-04-06T08:10:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r8-dry', seq: 5, ts: '2026-04-06T08:10:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 's1', command: dryCmd, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r8-dry', seq: 6, ts: '2026-04-06T08:10:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'r8-dry', seq: 7, ts: '2026-04-06T08:10:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
+    ];
+    const [dt] = buildTrajectories(dryEvents);
+    assert.equal(dt.signals.verifiedAfterLastEdit, false, `dry-run command must not verify: ${dryCmd}`);
+    assert.notEqual(dt.signals.tier, 'gold', `dry-run command must not produce gold: ${dryCmd}`);
+  }
+
+  // 13. Round-9 regressions: P0-1/P0-2/P0-3/P1-1 redaction + quote-boundary rewind + multi-cookie idempotence + source preservation,
+  //     P1-2 omitted-turnId LGTM coverage, P1-3 coalesced multipart inline compaction & pre-compaction actions, P1-5 extended dry-run verifiers.
+  for (const [sample, secret] of [
+    ['service_pwd=SECRETACCESSVALUE', 'SECRETACCESSVALUE'],
+    ['token: 123456', '123456'],
+    ['token = superSecret;', 'superSecret'],
+    ['API_KEY="YWJjZA==";Pwd=/private123', 'private123'],
+    ['API_KEY="YWJjZA==";Pwd=/private123', 'YWJjZA=='],
+    ['DATABASE_URL="jdbc:oracle:thin:alex/Very\'Secret123@db:1521:orcl"', 'Secret123'],
+    ['const prompt = "Password: "; const password = "SECRETACCESSVALUE";', 'SECRETACCESSVALUE'],
+    [JSON.stringify({ path: 'out.txt', content: 'const prompt = "Password: ";\nTOKEN="SECRETACCESSVALUE"' }).slice(0, -1), 'SECRETACCESSVALUE'],
+    ['{"cookie":"Cookie: sid=FIRSTVALUE","header":"Cookie: sid=SECRETACCESSVALUE"}', 'FIRSTVALUE'],
+    ['{"cookie":"Cookie: sid=FIRSTVALUE","header":"Cookie: sid=SECRETACCESSVALUE"}', 'SECRETACCESSVALUE'],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    const r2 = sanitizeValue(r1);
+    assert.equal(r1.includes(secret), false, `Round-9 secret leak: ${sample} -> ${r1}`);
+    assert.equal(r2, r1, `Round-9 strict idempotence failed: ${sample} -> pass1=${r1} pass2=${r2}`);
+  }
+  for (const codeSample of [
+    JSON.stringify({ content: 'const prompt = "Password: ";\nconst url = "/login?token=" + encodeURIComponent(token);' }),
+    'token = next(tokens, None)',
+    'password = getpass("Password: ")',
+    'function f(token: Token) {}',
+    'token = tokenizer(text, return_tensors="pt")',
+  ]) {
+    const r1 = sanitizeValue(codeSample);
+    assert.equal(r1, codeSample, `Round-9 source preservation failed: ${codeSample} -> ${r1}`);
+    assert.equal(sanitizeValue(r1), r1);
+  }
+
+  // P1-2: Omitted edit turnId must NEVER let stale or malformed LGTM promote to gold
+  const r9Edit1Anon2 = [
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 1, ts: '2026-04-06T09:00:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 2, ts: '2026-04-06T09:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit 1' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 3, ts: '2026-04-06T09:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 4, ts: '2026-04-06T09:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 5, ts: '2026-04-06T09:00:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done 1', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 6, ts: '2026-04-06T09:00:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done 1' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 7, ts: '2026-04-06T09:00:06Z', type: 'turn.start', data: { parts: [{ text: 'Edit 2 anon' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 8, ts: '2026-04-06T09:00:07Z', type: 'model.response', round: 1, data: { text: '', toolCalls: [{ id: 'e2', name: 'edit_file', args: { path: 'b.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 9, ts: '2026-04-06T09:00:08Z', type: 'tool.result', round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e2', path: 'b.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 10, ts: '2026-04-06T09:00:09Z', type: 'model.response', round: 2, data: { text: 'Done 2', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 11, ts: '2026-04-06T09:00:10Z', type: 'turn.end', data: { status: 'completed', finalReply: 'Done 2' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm1', seq: 12, ts: '2026-04-06T09:00:11Z', type: 'review.result', data: { verdict: 'lgtm', turnIds: [1] } },
+  ];
+  const [r9L1] = buildTrajectories(r9Edit1Anon2);
+  assert.equal(r9L1.signals.lgtmAfterLastEdit, false);
+  assert.notEqual(r9L1.signals.tier, 'gold');
+
+  const r9AllAnonBase = [
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 1, ts: '2026-04-06T09:01:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 2, ts: '2026-04-06T09:01:01Z', type: 'turn.start', data: { parts: [{ text: 'Edit 1' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 3, ts: '2026-04-06T09:01:02Z', type: 'model.response', round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 4, ts: '2026-04-06T09:01:03Z', type: 'tool.result', round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 5, ts: '2026-04-06T09:01:04Z', type: 'model.response', round: 2, data: { text: 'Done 1', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 6, ts: '2026-04-06T09:01:05Z', type: 'turn.end', data: { status: 'completed', finalReply: 'Done 1' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 7, ts: '2026-04-06T09:01:06Z', type: 'review.request', data: { reviewId: 1 } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 8, ts: '2026-04-06T09:01:07Z', type: 'turn.start', data: { parts: [{ text: 'Edit 2' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 9, ts: '2026-04-06T09:01:08Z', type: 'model.response', round: 1, data: { text: '', toolCalls: [{ id: 'e2', name: 'edit_file', args: { path: 'b.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 10, ts: '2026-04-06T09:01:09Z', type: 'tool.result', round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e2', path: 'b.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 11, ts: '2026-04-06T09:01:10Z', type: 'model.response', round: 2, data: { text: 'Done 2', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 12, ts: '2026-04-06T09:01:11Z', type: 'turn.end', data: { status: 'completed', finalReply: 'Done 2' } },
+  ];
+  for (const revData of [
+    { verdict: 'lgtm', turnIds: ['1'] },
+    { verdict: 'lgtm', reviewedTurnId: '1' },
+    { reviewId: 1, verdict: 'lgtm', turnIds: [] },
+  ]) {
+    const [t] = buildTrajectories([
+      ...r9AllAnonBase,
+      { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 13, ts: '2026-04-06T09:01:12Z', type: 'review.result', data: revData },
+    ]);
+    assert.equal(t.signals.lgtmAfterLastEdit, false, `anon edit LGTM bypass: ${JSON.stringify(revData)}`);
+    assert.notEqual(t.signals.tier, 'gold');
+  }
+
+  // P1-3: Coalesced adjacent text parts (`[{text:"inspect"},{text:"more"}]`) + pre-compaction read_file action restored cleanly
+  const r9InlineFile = join(dir, 'r9-inline-coalesce.jsonl');
+  await writeFile(r9InlineFile, [
+    { schema: auditSchemaVersion, sessionId: 'r9-inl', seq: 1, ts: '2026-04-06T09:02:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, sessionId: 'r9-inl', seq: 2, ts: '2026-04-06T09:02:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'inspect' }, { text: 'more' }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-inl', seq: 3, ts: '2026-04-06T09:02:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'r1', name: 'read_file', args: { path: 'pre.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-inl', seq: 4, ts: '2026-04-06T09:02:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'read_file', callId: 'r1', path: 'pre.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'r9-inl', seq: 5, ts: '2026-04-06T09:02:04Z', type: 'context.compressed', turnId: 1, data: { mode: 'inline', summary: 'Mid-turn summary', keptMessages: [{ role: 'user', parts: [{ text: 'inspectmore' }] }] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-inl', seq: 6, ts: '2026-04-06T09:02:05Z', type: 'model.response', round: 2, data: { text: 'All done', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'r9-inl', seq: 7, ts: '2026-04-06T09:02:06Z', type: 'turn.end', data: { status: 'completed', finalReply: 'All done' } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n');
+  const r9InlineLoaded = await loadAuditSessionContext(r9InlineFile, { workspace: dir });
+  assert.equal(r9InlineLoaded.recentTurns.length, 1);
+  assert.equal(r9InlineLoaded.recentTurns[0].actionCount, 1, 'pre-compaction read_file must be preserved in restored actionCount');
+  assert.equal(r9InlineLoaded.lastReply, 'All done');
+  assert.equal(JSON.stringify(r9InlineLoaded.context.contents).includes('[Restored prior context.]'), false);
+  assert.equal(r9InlineLoaded.context.contents.filter(m => m.role === 'user').length, 2);
+
+  // P1-5: Extended dry-run / collection-only verifier commands
+  for (const dryCmd of [
+    'make test -nj2',
+    'MAKEFLAGS=-n make test',
+    'MAKEFLAGS=nj2 make test',
+    'env MAKEFLAGS=--dry-run make test',
+    'pytest --collectonly',
+    'pytest --setupplan',
+    'PYTEST_ADDOPTS="--collect-only" pytest',
+    'go test -test.list .',
+    'ctest -N',
+    'ctest --show-only',
+  ]) {
+    const dryEvents = [
+      { schema: auditSchemaVersion, sessionId: 'r9-dry', seq: 1, ts: '2026-04-06T09:10:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'r9-dry', seq: 2, ts: '2026-04-06T09:10:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit and check' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r9-dry', seq: 3, ts: '2026-04-06T09:10:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }, { id: 's1', name: 'shell', args: { command: dryCmd } }] } },
+      { schema: auditSchemaVersion, sessionId: 'r9-dry', seq: 4, ts: '2026-04-06T09:10:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r9-dry', seq: 5, ts: '2026-04-06T09:10:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 's1', command: dryCmd, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r9-dry', seq: 6, ts: '2026-04-06T09:10:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'r9-dry', seq: 7, ts: '2026-04-06T09:10:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
+    ];
+    const [dt] = buildTrajectories(dryEvents);
+    assert.equal(dt.signals.verifiedAfterLastEdit, false, `Round-9 dry-run command must not verify: ${dryCmd}`);
+    assert.notEqual(dt.signals.tier, 'gold', `Round-9 dry-run command must not produce gold: ${dryCmd}`);
+  }
+
+  // 14. Round-10 regressions: P0-1 HEAD regressions, P0-2 apostrophe/escaped-quote/dangling-backslash,
+  //     P0-3 quoted/attribute-named Cookie headers, P1-1 JSON-serialized JS declarations,
+  //     P1-2 mismatched reviewId type (1 vs "1"), P1-3 export/post-target/clustered Make & pytest dry-runs.
+  for (const [sample, secret] of [
+    ['const password = 123456;', '123456'],
+    ['const api_key = 123456789;', '123456789'],
+    ['{proxy_auth:"SECRETACCESSVALUE"}', 'SECRETACCESSVALUE'],
+    ['DATABASE_URL="jdbc:oracle:thin:alex/Very Secret123@db:1521:orcl"', 'Secret123'],
+    ['API_KEY="abc\\"def";Pwd=/private123', 'private123'],
+    ['API_KEY="abc\\"def";Pwd=/private123', 'abc'],
+    ["don't log password='SECRETACCESSVALUE'", 'SECRETACCESSVALUE'],
+    [JSON.stringify({ content: 'const s = \'"\';\nTOKEN="SECRETACCESSVALUE"' }).slice(0, -1), 'SECRETACCESSVALUE'],
+    [JSON.stringify({ content: 'const s = \'"\';\nTOKEN="SECRETACCESSVALUE' }).slice(0, -1), 'SECRETACCESSVALUE'],
+    ['{"password":"hunter2\\', 'hunter2'],
+    ['Cookie: secure=SECRETACCESSVALUE', 'SECRETACCESSVALUE'],
+    ['Set-Cookie: secure=SECRETACCESSVALUE; Path=/', 'SECRETACCESSVALUE'],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    const r2 = sanitizeValue(r1);
+    assert.equal(r1.includes(secret), false, `Round-10 secret leak: ${sample} -> ${r1}`);
+    assert.equal(r2, r1, `Round-10 strict idempotence failed: ${sample} -> pass1=${r1} pass2=${r2}`);
+  }
+  assert.deepEqual(sanitizeValue({ proxy_auth: 'SECRETACCESSVALUE' }), { proxy_auth: '[redacted]' });
+  const r10CookieJson = JSON.stringify({ one: 'Cookie: sid=FIRSTVALUE', two: 'Set-Cookie: sid="SECRETACCESSVALUE"; Path=/' });
+  const r10CookieSan = sanitizeValue(r10CookieJson);
+  assert.equal(r10CookieSan.includes('FIRSTVALUE'), false);
+  assert.equal(r10CookieSan.includes('SECRETACCESSVALUE'), false);
+  assert.equal(sanitizeValue(r10CookieSan), r10CookieSan);
+  assert.deepEqual(JSON.parse(r10CookieSan), { one: 'Cookie: sid=[redacted]', two: 'Set-Cookie: sid="[redacted]"; Path=/' });
+
+  // P1-1: JSON-serialized multi-line JS declarations remain intact
+  const r10DelegatedJs = JSON.stringify({
+    text: 'const token = accessToken;\nconst token = await getToken();\nconst password = getUserPassword(request);\nexport const apiKey = getKey();\n',
+  });
+  assert.equal(sanitizeValue(r10DelegatedJs), r10DelegatedJs);
+
+  // P1-2: Mismatched reviewId type (`1` vs `"1"`) must still match pending request and block stale LGTM gold promotion
+  const [r10RevTraj] = buildTrajectories([
+    ...r9AllAnonBase,
+    { schema: auditSchemaVersion, sessionId: 'r9-lgtm2', seq: 13, ts: '2026-04-06T09:01:12Z', type: 'review.result', data: { reviewId: '1', verdict: 'lgtm', turnIds: [] } },
+  ]);
+  assert.equal(r10RevTraj.signals.lgtmAfterLastEdit, false);
+  assert.notEqual(r10RevTraj.signals.tier, 'gold');
+
+  // P1-3: Exported env dry-run setup, post-target MAKEFLAGS, and clustered `-nC.`
+  for (const dryCmd of [
+    'export MAKEFLAGS=-n && make test',
+    'make test MAKEFLAGS=-n',
+    'export PYTEST_ADDOPTS="--collect-only"; pytest',
+    'make test -nC.',
+  ]) {
+    const dryEvents = [
+      { schema: auditSchemaVersion, sessionId: 'r10-dry', seq: 1, ts: '2026-04-06T10:10:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'r10-dry', seq: 2, ts: '2026-04-06T10:10:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit and check' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r10-dry', seq: 3, ts: '2026-04-06T10:10:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }, { id: 's1', name: 'shell', args: { command: dryCmd } }] } },
+      { schema: auditSchemaVersion, sessionId: 'r10-dry', seq: 4, ts: '2026-04-06T10:10:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r10-dry', seq: 5, ts: '2026-04-06T10:10:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 's1', command: dryCmd, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r10-dry', seq: 6, ts: '2026-04-06T10:10:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'r10-dry', seq: 7, ts: '2026-04-06T10:10:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
+    ];
+    const [dt] = buildTrajectories(dryEvents);
+    assert.equal(dt.signals.verifiedAfterLastEdit, false, `Round-10 dry-run command must not verify: ${dryCmd}`);
+    assert.notEqual(dt.signals.tier, 'gold', `Round-10 dry-run command must not produce gold: ${dryCmd}`);
+  }
+
+  // 15. Round-11 regressions: JSON-serialized HTTP Authorization/X-API-Key/nested-Cookie headers and escaped-backslash connection strings
+  //     must remain valid JSON, redact on pass 1, and stay strictly idempotent.
+  for (const rawContent of [
+    'curl -H "Authorization: Bearer EXAMPLE_CRED_99"',
+    'curl -H "X-API-Key: EXAMPLE_CRED_99"',
+    'const header = "Authorization: Bearer EXAMPLE_CRED_99";',
+    'curl -H "Cookie: sid=EXAMPLE_CRED_99"',
+    'curl -H "Cookie: sid=\\"EXAMPLE_CRED_99\\""',
+    'curl -H "Authorization: Bearer EXAMPLE_CRED_99" -H "Cookie: sid=EXAMPLE_CRED_99"',
+    'echo "API_KEY=abc\\new;Pwd="EXAMPLE_CRED_99""',
+    'echo "API_KEY=abc\\new;Pwd="EXAMPLE_CRED_99',
+  ]) {
+    const jsonLine = JSON.stringify({ content: rawContent });
+    const s1 = sanitizeValue(jsonLine);
+    const s2 = sanitizeValue(s1);
+    assert.equal(s1.includes('EXAMPLE_CRED_99'), false, `JSON header/conn leak: ${rawContent} -> ${s1}`);
+    assert.equal(s2, s1, `JSON header/conn idempotence: ${rawContent} -> ${s1} vs ${s2}`);
+    assert.doesNotThrow(() => JSON.parse(s1), `JSON header/conn corrupted JSON: ${rawContent} -> ${s1}`);
+  }
+
+  // 16. Round-12 regressions: numeric/underscore declarations, prefixed auth key, JSON-escaped inner quotes,
+  //     multi-header CRLF JSON strings, multi-URL single-line idempotence, JSON-serialized single-quoted source/Cookie, and Go dry runs.
+  for (const [sample, secret, requireJson] of [
+    ['const token = 123456;', '123456', false],
+    ['const password = 123_456;', '123_456', false],
+    ['proxy_auth = 123456', '123456', false],
+    [JSON.stringify({ content: 'API_KEY="abc\\"EXAMPLE_CRED_99";Pwd=/private123' }), 'EXAMPLE_CRED_99', true],
+    [JSON.stringify({ content: 'API_KEY="abc\\"EXAMPLE_CRED_99";Pwd=/private123' }), 'private123', true],
+    [JSON.stringify({ content: 'Authorization: Bearer EXAMPLE_CRED_99\r\nCookie: sid=EXAMPLE_SID_77' }), 'EXAMPLE_CRED_99', true],
+    [JSON.stringify({ content: 'Authorization: Bearer EXAMPLE_CRED_99\r\nCookie: sid=EXAMPLE_SID_77' }), 'EXAMPLE_SID_77', true],
+    [JSON.stringify({ content: 'request Cookie: sid=EXAMPLE_SID_77' }), 'EXAMPLE_SID_77', true],
+    ['LOGIN=http://localhost:3000 DATABASE_URL=postgres://alex:EXAMPLE_CRED_99@db', 'EXAMPLE_CRED_99', false],
+    ['API_KEY=http://host:8080 postgres://alex:EXAMPLE_CRED_99@db', 'EXAMPLE_CRED_99', false],
+  ]) {
+    const r1 = sanitizeValue(sample);
+    const r2 = sanitizeValue(r1);
+    assert.equal(r1.includes(secret), false, `Round-12 leak: ${sample} -> ${r1}`);
+    assert.equal(r2, r1, `Round-12 idempotence: ${sample} -> ${r1} vs ${r2}`);
+    if (requireJson) assert.doesNotThrow(() => JSON.parse(r1), `Round-12 invalid JSON: ${sample} -> ${r1}`);
+  }
+  for (const src of [
+    JSON.stringify({ content: "password = getpass('Password: ')" }),
+    JSON.stringify({ content: "const prompt = 'Password: ';" }),
+  ]) {
+    const r1 = sanitizeValue(src);
+    assert.equal(r1, src, `Round-12 JSON single-quoted source corrupted: ${src} -> ${r1}`);
+    assert.doesNotThrow(() => JSON.parse(r1));
+  }
+  for (const goDryCmd of ['go test -n ./...', 'GOFLAGS=-n go test ./...', 'export GOFLAGS=-n && go test ./...']) {
+    const dryEvents = [
+      { schema: auditSchemaVersion, sessionId: 'r12-go', seq: 1, ts: '2026-04-06T12:00:00Z', type: 'session.start', data: { model: 'm' } },
+      { schema: auditSchemaVersion, sessionId: 'r12-go', seq: 2, ts: '2026-04-06T12:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit go' }] } },
+      { schema: auditSchemaVersion, sessionId: 'r12-go', seq: 3, ts: '2026-04-06T12:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.go' } }, { id: 's1', name: 'shell', args: { command: goDryCmd } }] } },
+      { schema: auditSchemaVersion, sessionId: 'r12-go', seq: 4, ts: '2026-04-06T12:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.go', status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r12-go', seq: 5, ts: '2026-04-06T12:00:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 's1', command: goDryCmd, exitCode: 0, status: 'ok' } },
+      { schema: auditSchemaVersion, sessionId: 'r12-go', seq: 6, ts: '2026-04-06T12:00:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done', toolCalls: [] } },
+      { schema: auditSchemaVersion, sessionId: 'r12-go', seq: 7, ts: '2026-04-06T12:00:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done' } },
+    ];
+    const [dt] = buildTrajectories(dryEvents);
+    assert.equal(dt.signals.verifiedAfterLastEdit, false, `Go dry run must not verify: ${goDryCmd}`);
+    assert.notEqual(dt.signals.tier, 'gold', `Go dry run must not produce gold: ${goDryCmd}`);
+  }
 });

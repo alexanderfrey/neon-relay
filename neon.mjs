@@ -24,9 +24,10 @@ import {
   parseUsagePricing,
   readLocalEnv,
   resolveBackendConfig,
+  sanitizeContentsForAudit,
   truncateLabel,
 } from './agent.mjs';
-import { captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, resolveAuditTarget, sanitizeValue } from './audit.mjs';
+import { auditSanitizationVersion, captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, resolveAuditTarget, sanitizeValue } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
@@ -75,6 +76,7 @@ const { values, positionals } = parseArgs({
     label: { type: 'string' },
     verdict: { type: 'string' },
     'verified-only': { type: 'boolean' },
+    'gold-only': { type: 'boolean' },
     'context-mode': { type: 'string' },
     'min-version': { type: 'string' },
     telegram: { type: 'boolean' },
@@ -251,14 +253,15 @@ async function main() {
 
   if (values['export-audit']) {
     const result = await exportAuditFile(values['export-audit'], {
-      format: values['export-format'] || 'trajectories',
+      format: values['export-format'] ?? 'trajectories',
       outputPath: values['export-out'] || null,
       onlyCompleted: Boolean(values['only-completed']),
       minTurns: values['min-turns'] ? Number(values['min-turns']) : 0,
       label: values.label || '',
       verdict: values.verdict || '',
       verifiedOnly: Boolean(values['verified-only']),
-      contextMode: values['context-mode'] || 'full',
+      goldOnly: Boolean(values['gold-only']),
+      contextMode: values['context-mode'] ?? 'full',
       minVersion: values['min-version'] || '',
     });
     if (result.outputPath) {
@@ -392,6 +395,7 @@ async function main() {
       : [null, null];
     audit.record('session.start', {
       appVersion: readLocalVersion(),
+      sanitizationVersion: auditSanitizationVersion,
       provider,
       baseUrl,
       model: activeModel,
@@ -406,7 +410,9 @@ async function main() {
           filePath: resumedSession.filePath,
           turnsRestored: resumedSession.turnsRestored,
           hadSummary: resumedSession.hadSummary,
+          ...(resumedSession.pausedContentOmitted ? { pausedContentOmitted: true } : {}),
         },
+        restoredContents: sanitizeContentsForAudit(resumedSession.context?.contents ?? [], redact).messages,
       } : {}),
       environment,
       systemInstruction,
@@ -1087,6 +1093,7 @@ async function main() {
     : [null, null];
   audit.record('session.start', {
     appVersion: readLocalVersion(),
+    sanitizationVersion: auditSanitizationVersion,
     provider,
     baseUrl,
     model: activeModel,
@@ -1101,7 +1108,9 @@ async function main() {
         filePath: resumedSession.filePath,
         turnsRestored: resumedSession.turnsRestored,
         hadSummary: resumedSession.hadSummary,
+        ...(resumedSession.pausedContentOmitted ? { pausedContentOmitted: true } : {}),
       },
+      restoredContents: sanitizeContentsForAudit(resumedSession.context?.contents ?? [], redact).messages,
     } : {}),
     environment,
     systemInstruction,
