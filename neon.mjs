@@ -32,7 +32,7 @@ import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
 import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
-import { createTelegramApi, createTelegramRelay, parseAllowedUsers, runTelegramPolling } from './telegram.mjs';
+import { createTelegramApi, createTelegramRelay, createTelegramRuntime, parseAllowedUsers, parseTelegramCommand, runTelegramPolling } from './telegram.mjs';
 import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatResumedPreview, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTrainingSparklineLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 import { normalizeExtraDirs } from './tools.mjs';
@@ -561,40 +561,45 @@ async function main() {
     return;
   }
 
-  let telegramToken = '';
-  let telegramApi = null;
-  let telegramMe = null;
-  let allowedUsers = new Set();
-  let initialFeedbackButtons = false;
-  let telegramBotTag = '';
-  let telegramBanner = '';
-
-  const redactSecrets = [key];
-  if (telegramEnabled) {
-    telegramToken = values['telegram-token']?.trim() || getConfigValue(['TELEGRAM_BOT_TOKEN'], process.env, localEnv);
-    redactSecrets.push(telegramToken);
-    allowedUsers = parseAllowedUsers([
+  async function resolveTelegramRuntimeConfig({ reloadEnv = false } = {}) {
+    const envMap = reloadEnv ? await readLocalEnv(import.meta.url).catch(() => localEnv) : localEnv;
+    const token = values['telegram-token']?.trim() || getConfigValue(['TELEGRAM_BOT_TOKEN'], process.env, envMap);
+    const allowed = parseAllowedUsers([
       ...(values['telegram-user'] || []),
-      getConfigValue(['TELEGRAM_ALLOWED_USERS', 'TELEGRAM_ALLOWED_USER_ID'], process.env, localEnv),
+      getConfigValue(['TELEGRAM_ALLOWED_USERS', 'TELEGRAM_ALLOWED_USER_ID'], process.env, envMap),
     ]);
-    const envFeedback = getConfigValue(['TELEGRAM_FEEDBACK_BUTTONS'], process.env, localEnv);
-    initialFeedbackButtons = values['no-feedback-buttons']
+    const envFeedback = getConfigValue(['TELEGRAM_FEEDBACK_BUTTONS'], process.env, envMap);
+    const feedbackButtons = values['no-feedback-buttons']
       ? false
       : values['feedback-buttons']
         ? true
         : !envFeedback
           ? false
           : /^(?:1|true|yes|on)$/i.test(envFeedback);
+    return { token, allowedUsers: allowed, feedbackButtons };
+  }
+
+  const initialTelegramConfig = await resolveTelegramRuntimeConfig({ reloadEnv: false });
+  const redactSecrets = [key];
+  if (initialTelegramConfig.token) {
+    redactSecrets.push(initialTelegramConfig.token);
   }
   const redact = createRedactor(redactSecrets);
 
+  let initialTelegramPreloaded = null;
+  let telegramBanner = '';
   if (telegramEnabled) {
-    telegramApi = createTelegramApi(telegramToken, { redact });
-    telegramMe = await telegramApi.getMe();
-    telegramBotTag = telegramMe?.username ? `@${telegramMe.username}` : (telegramMe?.first_name || 'bot');
-    telegramBanner = allowedUsers.size === 0
+    const telegramApi = createTelegramApi(initialTelegramConfig.token, { redact });
+    const telegramMe = await telegramApi.getMe();
+    const telegramBotTag = telegramMe?.username ? `@${telegramMe.username}` : (telegramMe?.first_name || 'bot');
+    telegramBanner = initialTelegramConfig.allowedUsers.size === 0
       ? `${telegramBotTag} (setup mode — message bot to get your user ID)`
-      : `${telegramBotTag} (allowed: ${[...allowedUsers].join(', ')})`;
+      : `${telegramBotTag} (allowed: ${[...initialTelegramConfig.allowedUsers].join(', ')})`;
+    initialTelegramPreloaded = {
+      ...initialTelegramConfig,
+      api: telegramApi,
+      me: telegramMe,
+    };
   }
 
   let rl = null;
@@ -772,7 +777,8 @@ async function main() {
   }
 
   function telegramStatusMeta() {
-    if (!telegramEnabled) {
+    const tgEnabled = telegramRuntime ? telegramRuntime.enabled : telegramEnabled;
+    if (!tgEnabled) {
       return { telegram: '', telegramActive: false };
     }
     const activeItem = turnQueue?.snapshot?.().active;
@@ -893,7 +899,7 @@ async function main() {
       const statusStyled = info.status === 'failed' ? ui.error(statusText) : ui.muted(statusText);
       const summary = truncateLabel(display(summarizeBackgroundCommand(info.command)), 64);
       log(`  ${icon} ${idStyled} ${statusStyled} ${ui.muted(`[${elapsed}] · ${summary}`)}`);
-      telegramRelay?.notifyBackgroundExit?.(info);
+      telegramRuntime?.relay?.notifyBackgroundExit?.(info);
       pingUser(`Neon: ${info.jobId} ${statusText}`);
     },
     onStateChange() {
@@ -1354,7 +1360,7 @@ async function main() {
       activeShellProgress.clear();
       activeToolKeys.clear();
     };
-    const tgMirror = telegramRelay?.startLocalTurn?.({
+    const tgMirror = telegramRuntime?.relay?.startLocalTurn?.({
       id: turnMeta.taskId ?? null,
       label: turnMeta.label || '',
       parts,
@@ -1809,9 +1815,7 @@ async function main() {
     }
   }
 
-  let telegramRelay = null;
-  let telegramController = null;
-  let pollingPromise = null;
+  let telegramRuntime = null;
 
   reviewer = createSessionReviewer({
     workspace,
@@ -1868,8 +1872,8 @@ async function main() {
       } else {
         log('\n' + card + '\n');
       }
-      if (review.chatId && telegramRelay) {
-        await telegramRelay.sendReviewResult(review.chatId, review).catch(err => {
+      if (review.chatId && telegramRuntime?.relay) {
+        await telegramRuntime.relay.sendReviewResult(review.chatId, review).catch(err => {
           log(ui.attention('Reviewer Telegram error') + '  ' + display(redact(err.message)));
         });
       }
@@ -1884,7 +1888,7 @@ async function main() {
       if (chat) {
         if (rlClosed || !turnQueue || turnQueue.snapshot().busy || turnQueue.snapshot().pendingCount > 0) return false;
         turnQueue.enqueue({
-          ...(review.chatId !== null && review.chatId !== undefined ? { chatId: review.chatId } : {}),
+          ...(telegramRuntime?.relay && review.chatId !== null && review.chatId !== undefined ? { chatId: review.chatId } : {}),
           label: `Address Codex review (round ${review.autoRound}/${review.maxAutoRounds})`,
           parts: [{ text: prompt }],
           inputSource: 'reviewer',
@@ -1929,7 +1933,7 @@ async function main() {
     onQueued(item, position) {
       const fromTg = item.chatId !== undefined;
       if (fromTg) {
-        telegramRelay?.onTaskQueued(item, position);
+        telegramRuntime?.relay?.onTaskQueued(item, position);
       }
       if (!footer?.canShowQueuedTray) {
         log(taskNotice('queued', {
@@ -1955,7 +1959,9 @@ async function main() {
     },
     async run(item, signal) {
       if (item.chatId !== undefined) {
-        const res = await telegramRelay.runTask(item, signal);
+        const activeRelay = telegramRuntime?.relay;
+        if (!activeRelay) return { replied: false };
+        const res = await activeRelay.runTask(item, signal);
         statusContext = session.getContext();
         statusUsage = session.getUsage();
         return res;
@@ -1988,7 +1994,7 @@ async function main() {
           log(`  ${ui.accent('▸ Auto-plan started')}  ${ui.strong(res.snapshot.title)}  ${ui.mint(planBar(res.snapshot, 40))} ${ui.muted(`(${res.snapshot.done}/${res.snapshot.total})`)}`);
           if (item?.chatId !== undefined) {
             const escHtml = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-            telegramRelay?.sendPlanNotification?.(
+            telegramRuntime?.relay?.sendPlanNotification?.(
               `🚀 <b>Auto-plan started:</b> ${escHtml(res.snapshot.title)}\n<code>${escHtml(planBar(res.snapshot, 40))}</code> (${res.snapshot.done}/${res.snapshot.total})`,
               { silent: true, chatId: item.chatId },
             );
@@ -1999,7 +2005,7 @@ async function main() {
     onCancel(error, item) {
       if (item?.planMilestone) planRunner?.onMilestoneTurnCancelled?.(item);
       if (item.chatId !== undefined) {
-        telegramRelay?.onTaskCancelled(error, item);
+        telegramRuntime?.relay?.onTaskCancelled(error, item);
         return;
       }
       const reason = error?.message && error.message !== 'Cancelled.' ? display(error.message) : '';
@@ -2012,7 +2018,7 @@ async function main() {
     onError(error, item) {
       if (item?.planMilestone) planRunner?.onMilestoneTurnError?.(error, item);
       if (item.chatId !== undefined) {
-        telegramRelay?.onTaskError(error, item);
+        telegramRuntime?.relay?.onTaskError(error, item);
         return;
       }
       if (!rlClosed) {
@@ -2035,7 +2041,7 @@ async function main() {
       },
       onMilestoneComplete(snap, milestone) {
         log(`  ${ui.success('✓')} ${ui.accent(`Plan ${snap.done}/${snap.total} (${snap.percent}%)`)}  ${ui.muted(truncateLabel(display(milestone.text), 80))}`);
-        telegramRelay?.sendPlanNotification?.(
+        telegramRuntime?.relay?.sendPlanNotification?.(
           `✅ <b>Plan ${snap.done}/${snap.total} (${snap.percent}%)</b>\n<code>${escHtml(planBar(snap, 40))}</code>\n${escHtml(truncateLabel(display(milestone.text), 100))}`,
           { silent: true, chatId: snap.chatId },
         );
@@ -2043,14 +2049,14 @@ async function main() {
       onPlanFinished(snap) {
         log(`  ${ui.success('🏁')} ${ui.strong(`Plan complete: ${snap.title}`)}  ${ui.muted(`${snap.done}/${snap.total} · ${snap.relPath}`)}`);
         pingUser(`Neon: plan complete (${snap.done}/${snap.total})`);
-        telegramRelay?.sendPlanNotification?.(
+        telegramRuntime?.relay?.sendPlanNotification?.(
           `🏁 <b>Plan Complete: ${escHtml(snap.title)}</b>\n<code>${escHtml(planBar(snap, 40))}</code> (${snap.done}/${snap.total})\n<i>Full log saved in ${escHtml(snap.relPath)}.</i>`,
           { silent: false, chatId: snap.chatId },
         );
       },
       onPlanPaused(snap, reason) {
         log(`  ${ui.attention('⏸')} ${ui.muted(`Plan paused (${snap.done}/${snap.total} · ${snap.percent}%) · ${reason}`)}`);
-        telegramRelay?.sendPlanNotification?.(
+        telegramRuntime?.relay?.sendPlanNotification?.(
           `⏸ <b>Plan paused</b> (${snap.done}/${snap.total} · ${snap.percent}%)\n${escHtml(reason)}`,
           { silent: false, chatId: snap.chatId },
         );
@@ -2058,43 +2064,74 @@ async function main() {
     });
   }
 
-  if (telegramEnabled && chat) {
-    telegramRelay = createTelegramRelay({
-      api: telegramApi,
-      session,
+  if (chat) {
+    telegramRuntime = createTelegramRuntime({
+      resolveConfig: () => resolveTelegramRuntimeConfig({ reloadEnv: true }),
+      createApiImpl: token => createTelegramApi(token, { redact }),
+      turnQueue,
       audit,
-      reviewer,
-      allowedUsers,
-      redact,
-      initialFeedbackButtons,
-      externalQueue: turnQueue,
-      planRunner,
-      auditDirs: [...new Set([audit.filePath ? dirname(audit.filePath) : null, defaultAuditDir({ ...localEnv, ...process.env })].filter(Boolean))],
-      pricing,
-      log,
-      onPhase(phaseLabel, ctx, usage) {
-        if (ctx) statusContext = ctx;
-        if (usage) statusUsage = usage;
-        refreshFooter(statusContext, phaseLabel || currentPhase, statusUsage);
+      onSecret(secret) {
+        redact.add(secret);
+        session?.addSecret?.(secret);
       },
-      createTaskPanel: (process.stderr.isTTY && process.env.TERM !== 'dumb')
-        ? item => {
-            const existingPlan = session.getPlan?.() ?? [];
-            const activePlan = existingPlan.some(step => step.status !== 'done') ? existingPlan : [];
-            return createActivityPanel({
-              live,
-              output: process.stderr,
-              style: ui,
-              rememberCollapsed: chat ? rememberCollapsed : null,
-              taskId: item.id,
-              label: truncateLabel(display(item.label || ''), 60),
-              source: 'telegram',
-              plan: activePlan,
-            });
-          }
-        : null,
+      onStateChange() {
+        if (!turnQueue?.snapshot().busy && !approvalActive) {
+          refreshFooter(session.getContext(), idlePhase(), session.getUsage());
+        } else {
+          footer?.update(statusContext || session.getContext(), formatPhase(currentPhase), {
+            effort: session.getEffort(),
+            usage: statusUsage || session.getUsage(),
+            backgroundJobs: session.getBackgroundJobs?.() ?? [],
+            pinnedBgOutput: buildPinnedBgMeta(),
+            ...reviewerStatusMeta(),
+            ...telegramStatusMeta(currentPhase),
+            ...planStatusMeta(),
+            ...queuedStatusMeta(),
+          });
+        }
+      },
+      onPollingError(error) {
+        log(ui.error('Telegram error') + '  ' + display(redact(error.message)));
+      },
+      relayOptions: () => ({
+        session,
+        audit,
+        reviewer,
+        redact,
+        externalQueue: turnQueue,
+        planRunner,
+        auditDirs: [...new Set([audit.filePath ? dirname(audit.filePath) : null, defaultAuditDir({ ...localEnv, ...process.env })].filter(Boolean))],
+        pricing,
+        log,
+        onPhase(phaseLabel, ctx, usage) {
+          if (ctx) statusContext = ctx;
+          if (usage) statusUsage = usage;
+          refreshFooter(statusContext, phaseLabel || currentPhase, statusUsage);
+        },
+        createTaskPanel: (process.stderr.isTTY && process.env.TERM !== 'dumb')
+          ? item => {
+              const existingPlan = session.getPlan?.() ?? [];
+              const activePlan = existingPlan.some(step => step.status !== 'done') ? existingPlan : [];
+              return createActivityPanel({
+                live,
+                output: process.stderr,
+                style: ui,
+                rememberCollapsed: chat ? rememberCollapsed : null,
+                taskId: item.id,
+                label: truncateLabel(display(item.label || ''), 60),
+                source: 'telegram',
+                plan: activePlan,
+              });
+            }
+          : null,
+      }),
+      pollingOptions: () => ({
+        log,
+        redact,
+        workspace,
+        auditPath: audit.enabled ? audit.filePath : null,
+      }),
     });
-    telegramController = new AbortController();
   }
 
   function onInterrupt() {
@@ -2244,23 +2281,8 @@ async function main() {
       log(formatTurnDivider(process.stderr));
     }
 
-    if (telegramEnabled && telegramRelay) {
-      pollingPromise = runTelegramPolling({
-        api: telegramApi,
-        relay: telegramRelay,
-        signal: telegramController.signal,
-        log,
-        redact,
-        allowedUsers,
-        workspace,
-        auditPath: audit.enabled ? audit.filePath : null,
-        me: telegramMe,
-        quietBanner: true,
-      }).catch(error => {
-        if (!telegramController.signal.aborted) {
-          log(ui.error('Telegram error') + '  ' + display(redact(error.message)));
-        }
-      });
+    if (telegramEnabled && telegramRuntime && initialTelegramPreloaded) {
+      await telegramRuntime.start({ preloaded: initialTelegramPreloaded, recordAudit: false });
     }
 
     while (!rlClosed) {
@@ -2376,7 +2398,12 @@ async function main() {
         if (baseUrl) log('  ' + ui.muted(`Backend: ${display(baseUrl)}`));
         log('  ' + ui.muted(`Workspace: ${display(workspace)}`));
         if (extraDirs.length) log('  ' + ui.muted(`Read-only dirs: ${extraDirs.map(display).join(', ')}`));
-        if (telegramEnabled) log('  ' + ui.telegram('➤ Telegram') + ui.muted(`: ${telegramBanner}`));
+        const tg = telegramRuntime?.status?.();
+        if (tg?.enabled) {
+          log('  ' + ui.telegram('➤ Telegram') + ui.muted(`: ${tg.banner}`));
+        } else {
+          log('  ' + ui.muted('Telegram: off (use /telegram on)'));
+        }
         const rs = reviewer.status();
         const autoTag = rs.autoApply ? `auto-apply ≤${rs.maxAutoRounds}` : 'manual apply';
         log('  ' + ui.muted(`Reviewer: ${rs.enabled ? `${rs.backend} (${rs.mode} · ${autoTag}${rs.model ? `, ${rs.model}` : ''})${rs.running ? ' · reviewing' : ''}` : 'off (use /review or /review on)'}`));
@@ -2497,6 +2524,64 @@ async function main() {
         log('  ' + ui.accent(`▾ Expanded #${entry.id}`) + '  ' + ui.muted(entry.title));
         log(display(entry.content.replace(/\r?\n$/, '')));
         continue;
+      }
+      const telegramCmd = line.match(/^\/telegram(?:\s+([\s\S]+))?$/i);
+      if (telegramCmd) {
+        const parsed = parseTelegramCommand(telegramCmd[1] || '');
+        if (parsed.action === 'invalid') {
+          log(ui.error('Error') + '  Use /telegram [on|off|status].');
+          continue;
+        }
+        if (parsed.action === 'status') {
+          const tg = telegramRuntime.status();
+          if (tg.enabled) {
+            log('  ' + ui.telegram('➤ Telegram') + '  ' + ui.success('connected') + '  ' + ui.muted(tg.banner));
+          } else {
+            const cfg = await resolveTelegramRuntimeConfig({ reloadEnv: true });
+            const hint = cfg.token
+              ? 'token configured · use /telegram on to connect'
+              : 'set TELEGRAM_BOT_TOKEN in env or .env, then run /telegram on';
+            log('  ' + ui.muted(`Telegram: off (${hint})`));
+          }
+          continue;
+        }
+        if (parsed.action === 'on') {
+          try {
+            const res = await telegramRuntime.start({ recordAudit: true });
+            if (!res.ok) {
+              log(ui.attention('Telegram') + '  ' + display(redact(res.error || 'Unable to start Telegram.')));
+            } else if (res.alreadyRunning) {
+              log('  ' + ui.telegram('➤ Telegram') + '  ' + ui.muted(`already connected (${res.status.banner}).`));
+            } else {
+              log(ui.success('✓') + ' ' + ui.telegram('Telegram connected:') + ' ' + res.status.banner);
+              if (res.status.setupMode) {
+                log('  ' + ui.attention('⚠') + ' ' + ui.muted('Setup mode: TELEGRAM_ALLOWED_USERS is empty — message your bot to get your user ID.'));
+              }
+            }
+          } catch (error) {
+            log(ui.error('Telegram error') + '  ' + display(redact(error.message)));
+          }
+          continue;
+        }
+        if (parsed.action === 'off') {
+          try {
+            const res = await telegramRuntime.stop({ reason: 'command', recordAudit: true });
+            if (!res.ok) {
+              log(ui.attention('Telegram') + '  ' + display(redact(res.error || 'Unable to stop Telegram.')));
+            } else if (res.alreadyStopped) {
+              log('  ' + ui.muted('Telegram is already off.'));
+            } else {
+              const notes = [];
+              if (res.cancelledActive) notes.push('cancelled active Telegram task');
+              if (res.removedQueued > 0) notes.push(`removed ${res.removedQueued} queued Telegram ${res.removedQueued === 1 ? 'task' : 'tasks'}`);
+              const suffix = notes.length ? ` · ${notes.join(' · ')}` : '';
+              log(ui.success('✓') + ` Telegram disconnected${res.prevBotTag ? ` (${res.prevBotTag})` : ''}${suffix}.`);
+            }
+          } catch (error) {
+            log(ui.error('Telegram error') + '  ' + display(redact(error.message)));
+          }
+          continue;
+        }
       }
       const reviewCmd = line.match(/^\/review(?:\s+([\s\S]+))?$/i);
       if (reviewCmd) {
@@ -3248,18 +3333,12 @@ async function main() {
       process.off('SIGINT', onInterrupt);
       rl?.off('SIGINT', onInterrupt);
     }
-    if (telegramController) {
-      telegramController.abort(new CancelledError());
-    }
-    if (telegramRelay) {
-      await telegramRelay.shutdown();
+    if (telegramRuntime) {
+      await telegramRuntime.stop({ reason: 'shutdown', recordAudit: false, force: true });
     }
     if (turnQueue) {
       turnQueue.cancelActive({ clearQueue: true });
       await turnQueue.waitForIdle();
-    }
-    if (pollingPromise) {
-      await pollingPromise;
     }
     session.bgCompactor.cancel();
     bgWatchClose?.('exit');

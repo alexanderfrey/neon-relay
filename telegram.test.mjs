@@ -6,7 +6,7 @@ import test from 'node:test';
 import { createAgentSession, createRedactor } from './agent.mjs';
 import { createAuditLogger, parseAuditJsonl } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
-import { buildQuestionKeyboard, createTelegramApi, createTelegramRelay, extractConversationHistory, markdownToTelegramHtml, parseAllowedUsers, runTelegramPolling, splitTelegramMarkdown, splitTelegramText, telegramBotCommands } from './telegram.mjs';
+import { buildQuestionKeyboard, createTelegramApi, createTelegramRelay, createTelegramRuntime, extractConversationHistory, markdownToTelegramHtml, parseAllowedUsers, parseTelegramCommand, runTelegramPolling, splitTelegramMarkdown, splitTelegramText, telegramBotCommands } from './telegram.mjs';
 
 function makeSseResponse(events) {
   const body = events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('');
@@ -2697,4 +2697,162 @@ test('group chats hide /status and /queue prompts, block /resume, plan labels re
   markdownToTelegramHtml('[a](https://'.repeat(5000));
   markdownToTelegramHtml('[a](https://x('.repeat(5000) + ')');
   assert.ok(performance.now() - t0 < 500, 'replaceMarkdownLinks must scale linearly on adversarial inputs');
+});
+
+test('parseTelegramCommand parses status, on, off, aliases, and invalid args', () => {
+  assert.deepEqual(parseTelegramCommand(''), { action: 'status' });
+  assert.deepEqual(parseTelegramCommand('   status  '), { action: 'status' });
+  assert.deepEqual(parseTelegramCommand('on'), { action: 'on' });
+  assert.deepEqual(parseTelegramCommand('START'), { action: 'on' });
+  assert.deepEqual(parseTelegramCommand('enable'), { action: 'on' });
+  assert.deepEqual(parseTelegramCommand('off'), { action: 'off' });
+  assert.deepEqual(parseTelegramCommand('stop'), { action: 'off' });
+  assert.deepEqual(parseTelegramCommand('disable'), { action: 'off' });
+  assert.deepEqual(parseTelegramCommand('12345:secret-token'), { action: 'invalid', raw: '12345:secret-token' });
+  assert.deepEqual(parseTelegramCommand('on extra'), { action: 'invalid', raw: 'on extra' });
+});
+
+test('createTelegramRuntime supports hot-enabling, hot-disabling, offset retention, dynamic redaction, and queue cleanup', async () => {
+  const redact = createRedactor(['initial-secret']);
+  const auditEvents = [];
+  const stateSnapshots = [];
+  const pollOffsetsSeen = [];
+  let shutdownCount = 0;
+  let updatesBatch = [{ update_id: 50, message: { chat: { id: 42, type: 'private' }, from: { id: 42 }, text: '/status' } }];
+  let firstPollDelivered = Promise.withResolvers();
+  let configToReturn = { token: '', allowedUsers: new Set(['42']), feedbackButtons: false };
+
+  const activeGate = Promise.withResolvers();
+  const activeCancelled = Promise.withResolvers();
+  const executed = [];
+  const turnQueue = createTurnQueue({
+    async run(item, signal) {
+      executed.push(item.label);
+      if (item.label === 'tg-active') {
+        signal.addEventListener('abort', () => activeCancelled.resolve(), { once: true });
+        await new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => reject(Object.assign(new Error('Cancelled.'), { name: 'AbortError' })), { once: true });
+          activeGate.promise.then(resolve);
+        });
+      }
+    },
+  });
+
+  const runtime = createTelegramRuntime({
+    resolveConfig: async () => configToReturn,
+    createApiImpl: () => ({
+      async getMe() { return { id: 777, username: 'neon_test_bot' }; },
+      async setMyCommands() {},
+      async getUpdates({ offset }, signal) {
+        pollOffsetsSeen.push(offset);
+        if (updatesBatch.length) {
+          const out = updatesBatch.splice(0);
+          return out;
+        }
+        firstPollDelivered.resolve();
+        await new Promise((_resolve, reject) => {
+          if (signal.aborted) reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          else signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+        });
+        return [];
+      },
+    }),
+    createRelayImpl: () => ({
+      feedbackButtons: false,
+      async handleUpdate() {},
+      async shutdown() { shutdownCount += 1; },
+    }),
+    turnQueue,
+    onSecret: secret => redact.add(secret),
+    onStateChange: snap => stateSnapshots.push(snap),
+    audit: { record(type, data) { auditEvents.push({ type, data }); } },
+    pollingOptions: () => ({ log: () => {}, redact }),
+  });
+
+  // Missing token fails cleanly and leaves Telegram disabled
+  await assert.rejects(() => runtime.start(), /TELEGRAM_BOT_TOKEN/);
+  assert.equal(runtime.enabled, false);
+  assert.equal(runtime.relay, null);
+
+  // Hot-enable after token is configured
+  const liveToken = '999999:ABC-hot-secret-token';
+  configToReturn = { token: liveToken, allowedUsers: new Set(['42']), feedbackButtons: false };
+  const startRes = await runtime.start();
+  assert.equal(startRes.ok, true);
+  assert.equal(startRes.alreadyRunning, false);
+  assert.equal(runtime.enabled, true);
+  assert.equal(runtime.botTag, '@neon_test_bot');
+  assert.equal(redact(`leak ${liveToken}`), 'leak [redacted]');
+  await firstPollDelivered.promise;
+  assert.deepEqual(pollOffsetsSeen.slice(0, 2), [0, 51]);
+
+  // Starting again while enabled is an idempotent no-op
+  const dupStart = await runtime.start();
+  assert.equal(dupStart.ok, true);
+  assert.equal(dupStart.alreadyRunning, true);
+
+  // Enqueue an active Telegram task, a queued Telegram task, and a queued local task
+  turnQueue.enqueue({ label: 'tg-active', parts: [], chatId: 42, inputSource: 'telegram' });
+  turnQueue.enqueue({ label: 'tg-queued', parts: [], chatId: 42, inputSource: 'telegram' });
+  turnQueue.enqueue({ label: 'local-queued', parts: [], inputSource: 'interactive' });
+
+  // Hot-disable cancels active Telegram task, removes queued Telegram task, keeps local queued task
+  const stopRes = await runtime.stop({ reason: 'command' });
+  assert.equal(stopRes.ok, true);
+  assert.equal(stopRes.alreadyStopped, false);
+  assert.equal(stopRes.cancelledActive, true);
+  assert.equal(stopRes.removedQueued, 1);
+  assert.equal(runtime.enabled, false);
+  assert.equal(runtime.relay, null);
+  assert.equal(shutdownCount, 1);
+
+  await activeCancelled.promise;
+  await turnQueue.waitForIdle();
+  assert.deepEqual(executed, ['tg-active', 'local-queued']);
+
+  // Stopping again is an idempotent no-op
+  const dupStop = await runtime.stop();
+  assert.equal(dupStop.ok, true);
+  assert.equal(dupStop.alreadyStopped, true);
+
+  // Re-enabling resumes polling from the remembered offset (51) without replaying update 50
+  firstPollDelivered = Promise.withResolvers();
+  const restartRes = await runtime.start();
+  assert.equal(restartRes.ok, true);
+  await firstPollDelivered.promise;
+  assert.equal(pollOffsetsSeen.at(-1), 51);
+
+  await runtime.stop({ reason: 'shutdown', recordAudit: false });
+  assert.deepEqual(auditEvents.map(e => e.type), ['telegram.enabled', 'telegram.disabled', 'telegram.enabled']);
+  assert.equal(stateSnapshots.at(-1).enabled, false);
+});
+
+test('createTelegramRuntime.stop({ force: true }) aborts an in-flight start cleanly', async () => {
+  const getMeStarted = Promise.withResolvers();
+  const runtime = createTelegramRuntime({
+    resolveConfig: async () => ({ token: '123456:token-abort-test', allowedUsers: new Set(['42']) }),
+    createApiImpl: () => ({
+      async getMe(signal) {
+        getMeStarted.resolve();
+        await new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+        });
+      },
+    }),
+  });
+
+  const startPromise = runtime.start();
+  await getMeStarted.promise;
+
+  // Non-forced stop reports busy while start is in flight
+  const busyStop = await runtime.stop();
+  assert.equal(busyStop.ok, false);
+  assert.equal(busyStop.busy, true);
+
+  // Forced stop (shutdown) cancels the in-flight getMe and leaves runtime cleanly stopped
+  const forcedStop = await runtime.stop({ force: true, recordAudit: false });
+  assert.equal(forcedStop.ok, true);
+  await assert.rejects(startPromise);
+  assert.equal(runtime.enabled, false);
+  assert.equal(runtime.transitioning, false);
 });

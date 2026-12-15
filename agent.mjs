@@ -606,12 +606,20 @@ export async function resolveBackendConfig({
 }
 
 export function createRedactor(secrets = []) {
-  const items = secrets.filter(s => typeof s === 'string' && s.length > 0);
-  return text => {
+  const items = [];
+  const add = secret => {
+    if (typeof secret === 'string' && secret.length > 0 && !items.includes(secret)) {
+      items.push(secret);
+    }
+  };
+  for (const s of secrets) add(s);
+  const redact = text => {
     let out = String(text);
     for (const secret of items) out = out.replaceAll(secret, '[redacted]');
     return out;
   };
+  redact.add = add;
+  return redact;
 }
 
 export function parseUsagePricing(env = process.env, localEnv = {}) {
@@ -6021,6 +6029,11 @@ export function createAgentSession({
       return autoApprove;
     },
     getExtraDirs: () => [...readOnlyExtraDirs],
+    addSecret(secret) {
+      if (typeof secret === 'string' && secret.length > 0 && !shellSecrets.includes(secret)) {
+        shellSecrets.push(secret);
+      }
+    },
     getAutoPlan: () => autoPlanMode,
     setAutoPlan(next) {
       const parsed = normalizeAutoPlanMode(next, null);

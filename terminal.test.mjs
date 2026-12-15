@@ -1873,6 +1873,15 @@ test('completeSlashCommand and formatSlashSuggestionsLine autocomplete commands,
   assert.equal(revAuto.kind, 'arg');
   assert.deepEqual(revAuto.candidates.map(c => c.label), ['on', 'off', 'issues', 'all']);
 
+  // /telegram command & subcommand completion
+  const tgCmd = completeSlashCommand('/te');
+  assert.equal(tgCmd.kind, 'command');
+  assert.equal(tgCmd.candidates.length, 1);
+  assert.equal(tgCmd.candidates[0].value, '/telegram ');
+  const tgSub = completeSlashCommand('/telegram o');
+  assert.equal(tgSub.kind, 'subcommand');
+  assert.deepEqual(tgSub.candidates.map(c => c.label), ['on', 'off']);
+
   const bgWatch = completeSlashCommand('/bg watch bg-', {
     getDynamicArgs: (cmd, sub) => (cmd === '/bg' && sub === 'watch' ? ['bg-12', 'bg-47'] : []),
   });

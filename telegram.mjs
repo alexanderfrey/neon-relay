@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CancelledError, display, effortLevels, formatOfflineDuration, formatUsageDetail, formatUsageStats, isCancelled, truncateLabel } from './agent.mjs';
@@ -3581,6 +3581,8 @@ export async function runTelegramPolling({
   auditPath = null,
   me: initialMe = null,
   quietBanner = false,
+  initialOffset = 0,
+  onOffset = null,
 } = {}) {
   const me = initialMe || await api.getMe(signal);
   const botTag = me?.username ? `@${me.username}` : (me?.first_name || 'bot');
@@ -3602,7 +3604,7 @@ export async function runTelegramPolling({
     }
   }
 
-  let offset = 0;
+  let offset = Number.isInteger(initialOffset) && initialOffset > 0 ? initialOffset : 0;
   let backoffMs = 1000;
 
   while (!signal?.aborted) {
@@ -3612,6 +3614,7 @@ export async function runTelegramPolling({
       for (const update of updates) {
         if (typeof update.update_id === 'number' && update.update_id >= offset) {
           offset = update.update_id + 1;
+          onOffset?.(offset);
         }
         try {
           await relay.handleUpdate(update);
@@ -3630,4 +3633,254 @@ export async function runTelegramPolling({
       backoffMs = Math.min(backoffMs * 2, 10000);
     }
   }
+}
+
+export function parseTelegramCommand(rawArg = '') {
+  const trimmed = String(rawArg ?? '').trim();
+  if (!trimmed) return { action: 'status' };
+  const parts = trimmed.split(/\s+/);
+  const sub = parts[0].toLowerCase();
+  if (parts.length === 1) {
+    if (sub === 'status') return { action: 'status' };
+    if (sub === 'on' || sub === 'start' || sub === 'enable') return { action: 'on' };
+    if (sub === 'off' || sub === 'stop' || sub === 'disable') return { action: 'off' };
+  }
+  return { action: 'invalid', raw: trimmed };
+}
+
+export function createTelegramRuntime({
+  resolveConfig,
+  createApiImpl = createTelegramApi,
+  createRelayImpl = createTelegramRelay,
+  runPollingImpl = runTelegramPolling,
+  relayOptions = () => ({}),
+  pollingOptions = () => ({}),
+  turnQueue = null,
+  onStateChange = null,
+  onSecret = null,
+  onPollingError = null,
+  audit = null,
+} = {}) {
+  let enabled = false;
+  let api = null;
+  let me = null;
+  let botTag = '';
+  let banner = '';
+  let allowedUsers = new Set();
+  let relay = null;
+  let controller = null;
+  let pollingPromise = null;
+  let transitioning = false;
+  let pendingStartController = null;
+  let pendingOpPromise = null;
+  let generation = 0;
+  let lastOffset = 0;
+  let lastTokenFingerprint = '';
+
+  function status() {
+    return {
+      enabled,
+      transitioning,
+      botTag,
+      banner,
+      allowedUsers: [...allowedUsers],
+      setupMode: enabled && allowedUsers.size === 0,
+      feedbackButtons: Boolean(relay?.feedbackButtons),
+    };
+  }
+
+  async function start({ preloaded = null, recordAudit = true, signal = null } = {}) {
+    if (transitioning) {
+      return { ok: false, busy: true, error: 'Telegram transition already in progress.', status: status() };
+    }
+    if (enabled) {
+      return { ok: true, alreadyRunning: true, status: status() };
+    }
+    transitioning = true;
+    const startController = new AbortController();
+    pendingStartController = startController;
+    const onExternalAbort = () => startController.abort(signal.reason || new CancelledError());
+    if (signal) {
+      if (signal.aborted) startController.abort(signal.reason || new CancelledError());
+      else signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const op = (async () => {
+      try {
+        const cfg = preloaded ?? await resolveConfig();
+        if (startController.signal.aborted) {
+          throw startController.signal.reason || new CancelledError();
+        }
+        const cleanToken = String(cfg?.token ?? '').trim();
+        if (!cleanToken) {
+          throw Error('Missing Telegram bot token. Set TELEGRAM_BOT_TOKEN in your environment or .env, then run /telegram on.');
+        }
+        onSecret?.(cleanToken);
+        const nextAllowed = cfg.allowedUsers instanceof Set
+          ? new Set(cfg.allowedUsers)
+          : parseAllowedUsers(Array.isArray(cfg.allowedUsers) ? cfg.allowedUsers : [cfg.allowedUsers]);
+        const nextApi = cfg.api || createApiImpl(cleanToken);
+        const nextMe = cfg.me || await nextApi.getMe(startController.signal);
+        if (startController.signal.aborted) {
+          throw startController.signal.reason || new CancelledError();
+        }
+        const nextBotTag = nextMe?.username ? `@${nextMe.username}` : (nextMe?.first_name || 'bot');
+        const nextBanner = nextAllowed.size === 0
+          ? `${nextBotTag} (setup mode — message bot to get your user ID)`
+          : `${nextBotTag} (allowed: ${[...nextAllowed].join(', ')})`;
+        const baseRelayOpts = typeof relayOptions === 'function' ? relayOptions() : (relayOptions || {});
+        const nextRelay = createRelayImpl({
+          ...baseRelayOpts,
+          api: nextApi,
+          allowedUsers: nextAllowed,
+          initialFeedbackButtons: Boolean(cfg.feedbackButtons),
+        });
+        const nextController = new AbortController();
+        // Reset remembered update offset if switched to a different bot token.
+        const tokenFp = `${nextMe?.id ?? ''}:${createHash('sha256').update(cleanToken).digest('hex').slice(0, 16)}`;
+        if (lastTokenFingerprint && lastTokenFingerprint !== tokenFp) {
+          lastOffset = 0;
+        }
+        lastTokenFingerprint = tokenFp;
+
+        generation += 1;
+        const gen = generation;
+        enabled = true;
+        api = nextApi;
+        me = nextMe;
+        botTag = nextBotTag;
+        banner = nextBanner;
+        allowedUsers = nextAllowed;
+        relay = nextRelay;
+        controller = nextController;
+
+        const basePollOpts = typeof pollingOptions === 'function' ? pollingOptions() : (pollingOptions || {});
+        pollingPromise = Promise.resolve().then(() => runPollingImpl({
+          ...basePollOpts,
+          api: nextApi,
+          relay: nextRelay,
+          signal: nextController.signal,
+          allowedUsers: nextAllowed,
+          me: nextMe,
+          quietBanner: true,
+          initialOffset: lastOffset,
+          onOffset(nextOffset) {
+            if (gen === generation && nextOffset > lastOffset) {
+              lastOffset = nextOffset;
+            }
+          },
+        })).catch(error => {
+          if (gen === generation && !nextController.signal.aborted) {
+            onPollingError?.(error);
+          }
+        });
+
+        if (recordAudit) {
+          audit?.record?.('telegram.enabled', {
+            bot: nextBotTag,
+            allowedUsersCount: nextAllowed.size,
+            setupMode: nextAllowed.size === 0,
+          });
+        }
+        onStateChange?.(status());
+        return { ok: true, alreadyRunning: false, status: status() };
+      } finally {
+        signal?.removeEventListener('abort', onExternalAbort);
+        if (pendingStartController === startController) pendingStartController = null;
+        transitioning = false;
+      }
+    })();
+    pendingOpPromise = op.catch(() => {});
+    return op;
+  }
+
+  async function stop({ reason = 'user', recordAudit = true, force = false } = {}) {
+    if (force && pendingStartController && !pendingStartController.signal.aborted) {
+      pendingStartController.abort(new CancelledError());
+    }
+    if (transitioning) {
+      if (force && pendingOpPromise) {
+        await pendingOpPromise;
+      } else {
+        return { ok: false, busy: true, error: 'Telegram transition already in progress.', status: status() };
+      }
+    }
+    if (!enabled && !relay && !controller && !pollingPromise) {
+      return { ok: true, alreadyStopped: true, cancelledActive: false, removedQueued: 0, prevBotTag: '', status: status() };
+    }
+    transitioning = true;
+    const op = (async () => {
+      try {
+        const prevBotTag = botTag;
+        const prevController = controller;
+        const prevRelay = relay;
+        const prevPolling = pollingPromise;
+
+        generation += 1;
+        enabled = false;
+        api = null;
+        me = null;
+        botTag = '';
+        banner = '';
+        allowedUsers = new Set();
+        relay = null;
+        controller = null;
+        pollingPromise = null;
+
+        if (prevController && !prevController.signal.aborted) {
+          prevController.abort(new CancelledError());
+        }
+        const removedItems = turnQueue?.removePending?.(item => item.chatId !== undefined) ?? [];
+        const active = turnQueue?.snapshot?.().active;
+        let cancelledActive = false;
+        if (active && active.chatId !== undefined) {
+          const res = turnQueue?.cancelActive?.({ clearQueue: false });
+          cancelledActive = Boolean(res?.cancelledActive);
+        }
+
+        if (prevRelay) {
+          await prevRelay.shutdown();
+        }
+        if (prevPolling) {
+          await prevPolling.catch(() => {});
+        }
+
+        if (recordAudit) {
+          audit?.record?.('telegram.disabled', {
+            bot: prevBotTag,
+            reason,
+            cancelledActive,
+            removedQueued: removedItems.length,
+          });
+        }
+        onStateChange?.(status());
+        return {
+          ok: true,
+          alreadyStopped: false,
+          cancelledActive,
+          removedQueued: removedItems.length,
+          prevBotTag,
+          status: status(),
+        };
+      } finally {
+        transitioning = false;
+      }
+    })();
+    pendingOpPromise = op.catch(() => {});
+    return op;
+  }
+
+  return {
+    get enabled() { return enabled; },
+    get relay() { return relay; },
+    get api() { return api; },
+    get me() { return me; },
+    get botTag() { return botTag; },
+    get banner() { return banner; },
+    get allowedUsers() { return allowedUsers; },
+    get transitioning() { return transitioning; },
+    status,
+    start,
+    stop,
+  };
 }

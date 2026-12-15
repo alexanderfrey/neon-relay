@@ -97,9 +97,21 @@ export function createTurnQueue({
     return cleared;
   }
 
+  function removePending(predicate) {
+    if (typeof predicate !== 'function' || !pending.length) return [];
+    const removed = [];
+    for (let i = pending.length - 1; i >= 0; i--) {
+      if (predicate(pending[i])) {
+        removed.unshift(pending.splice(i, 1)[0]);
+      }
+    }
+    if (removed.length) onStateChange?.(snapshot());
+    return removed;
+  }
+
   function waitForIdle() {
     return runningPromise ?? Promise.resolve();
   }
 
-  return { enqueue, cancelActive, clearPending, snapshot, waitForIdle };
+  return { enqueue, cancelActive, clearPending, removePending, snapshot, waitForIdle };
 }

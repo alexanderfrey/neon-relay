@@ -192,3 +192,38 @@ test('snapshot preserves optional inputSource and chatId metadata on pending ite
   gate.resolve();
   await queue.waitForIdle();
 });
+
+test('removePending removes only matching queued items and triggers onStateChange', async () => {
+  const gate = Promise.withResolvers();
+  const executed = [];
+  let stateChanges = 0;
+  const queue = createTurnQueue({
+    async run(item) {
+      if (item.id === 1) await gate.promise;
+      executed.push(item.label);
+    },
+    onStateChange() {
+      stateChanges += 1;
+    },
+  });
+
+  queue.enqueue({ label: 'active', parts: [], inputSource: 'interactive' });
+  queue.enqueue({ label: 'tg-1', parts: [], inputSource: 'telegram', chatId: 42 });
+  queue.enqueue({ label: 'local-1', parts: [], inputSource: 'interactive' });
+  queue.enqueue({ label: 'tg-2', parts: [], inputSource: 'telegram', chatId: 42 });
+
+  const beforeChanges = stateChanges;
+  const removed = queue.removePending(item => item.chatId !== undefined);
+  assert.deepEqual(removed.map(i => i.label), ['tg-1', 'tg-2']);
+  assert.equal(stateChanges, beforeChanges + 1);
+  assert.deepEqual(queue.snapshot().pending.map(i => i.label), ['local-1']);
+
+  // No-op removal does not trigger state change
+  const removedAgain = queue.removePending(item => item.chatId !== undefined);
+  assert.deepEqual(removedAgain, []);
+  assert.equal(stateChanges, beforeChanges + 1);
+
+  gate.resolve();
+  await queue.waitForIdle();
+  assert.deepEqual(executed, ['active', 'local-1']);
+});
