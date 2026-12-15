@@ -2515,8 +2515,8 @@ test('renderMarkdown and renderLatexMath render inline and display LaTeX math in
   const c3 = new Chalk({ level: 3 });
 
   // No `$'` / `$&` placeholder amplification
-  const ampInput = "`$'`".repeat(16) + 'A'.repeat(100);
-  assert.equal(stripVTControlCharacters(renderMarkdown(ampInput, { colorLevel: 3, width: 5000 })), "$'".repeat(16) + 'A'.repeat(100));
+  const ampInput = "`$'` ".repeat(16) + 'A'.repeat(100);
+  assert.equal(stripVTControlCharacters(renderMarkdown(ampInput, { colorLevel: 3, width: 5000 })), "$' ".repeat(16) + 'A'.repeat(100));
 
   // ANSI-aware Unicode transforms preserve SGR sequences
   assert.equal(renderLatexMath('\\mathbb{\\mathbf{A}}', c3), '\x1b[1m𝔸\x1b[22m');
@@ -2568,4 +2568,254 @@ test('renderMarkdown and renderLatexMath render inline and display LaTeX math in
   assert.ok(stripVTControlCharacters(renderMarkdown('| Norm |\n| --- |\n| $\\|x\\|$ |', { colorLevel: 3, width: 200 })).includes('‖x‖'));
   const nestedBold = renderMarkdown('**$\\mathbf{x} + y$**', { colorLevel: 3, width: 200 });
   assert.ok(nestedBold.includes('\x1b[1mx\x1b[1m + y\x1b[22m'), `nested bold reset must re-open bold: ${JSON.stringify(nestedBold)}`);
+});
+
+test('renderMarkdown wraps wide tables to terminal width, supports code pipes, <br>, alignment, emojis, unpiped tables, and card fallback', async () => {
+  const { stripVTControlCharacters } = await import('node:util');
+  const { createMarkdownTerminalRenderer, displayWidth, renderMarkdown } = await import('./terminal.mjs');
+
+  // 1. Grapheme-aware displayWidth accurately measures emojis, variation selectors, ZWJ clusters, accents, and CJK
+  assert.equal(displayWidth('✅'), 2);
+  assert.equal(displayWidth('❌'), 2);
+  assert.equal(displayWidth('⚡'), 2);
+  assert.equal(displayWidth('⚠️'), 2);
+  assert.equal(displayWidth('⚠\uFE0E'), 1);
+  assert.equal(displayWidth('🖼️'), 2);
+  assert.equal(displayWidth('👨‍👩‍👧‍👦'), 2);
+  assert.equal(displayWidth('👍🏽'), 2);
+  assert.equal(displayWidth('1️⃣'), 2);
+  assert.equal(displayWidth('🇺🇸'), 2);
+  assert.equal(displayWidth('✓'), 1);
+  assert.equal(displayWidth('☐'), 1);
+  assert.equal(displayWidth('中'), 2);
+  assert.equal(displayWidth('p̂'), 1);
+
+  // 2. Wide table wraps cleanly inside 80 columns while keeping narrow columns unwrapped,
+  //    preserving pipes inside inline code spans, splitting <br>, and aligning emoji borders.
+  const wideTable = [
+    '| File | Status | Type | Notes |',
+    '| :--- | :---: | :--- | :--- |',
+    '| `terminal.mjs` | ✅ Done | `string | number` | Wraps wide cells cleanly inside the terminal width budget so borders never scramble.<br>Also keeps `<br>` literal in code. |',
+    '| `stats.mjs` | ⚠️ Warn | `Map<string, any>` | Short terminals collapse automatically to a single-line heatmap strip. |',
+    '| `neon.mjs` | ❌ Todo | `boolean | null` | Streams **bold multi-word wrapped text** across terminal columns cleanly. |',
+  ].join('\n');
+
+  const rendered80 = renderMarkdown(wideTable, { width: 80, colorLevel: 3 });
+  const plain80 = stripVTControlCharacters(rendered80);
+  const lines80 = plain80.split('\n').filter(Boolean);
+  assert.ok(lines80.length > 6, `expected wrapped multi-line rows:\n${plain80}`);
+  for (const line of lines80) {
+    assert.ok(displayWidth(line) <= 80, `line overflowed 80 cols (${displayWidth(line)}): ${line}`);
+  }
+  // All rows (content + dividers) must share identical visual width and separator column offsets
+  const widthSet80 = new Set(lines80.map(l => displayWidth(l)));
+  assert.equal(widthSet80.size, 1, `all table rows must have exact equal display width:\n${plain80}`);
+  const sepOffsets = line => {
+    const out = [];
+    let col = 0;
+    for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(line)) {
+      if (segment === '│' || segment === '┼') out.push(col);
+      col += displayWidth(segment);
+    }
+    return out.join(',');
+  };
+  const offsetSet = new Set(lines80.map(sepOffsets));
+  assert.equal(offsetSet.size, 1, `all │/┼ column borders must align vertically:\n${plain80}`);
+  assert.ok(plain80.includes('string | number'), 'pipe inside backticks must stay inside single cell');
+  assert.ok(plain80.includes('boolean | null'), 'pipe inside backticks must stay inside single cell');
+  assert.ok(plain80.includes('Also keeps <br> literal'), 'inline code `<br>` must stay literal');
+  assert.ok(!plain80.includes('scramble.<br>'), 'raw <br> outside code must split onto a new line');
+
+  // 3. Column alignments (:---, :---:, ---:) and unpiped GFM tables
+  const unpiped = [
+    'Metric | Baseline | Center | Delta',
+    ':--- | ---: | :---: | ---:',
+    'Accuracy | 81.2% | ok | +13.4%',
+    'Latency | 420ms | fast | -225ms',
+  ].join('\n');
+  const unpipedPlain = stripVTControlCharacters(renderMarkdown(unpiped, { width: 80, colorLevel: 3 }));
+  const unpipedLines = unpipedPlain.split('\n').filter(Boolean);
+  assert.equal(unpipedLines.length, 4);
+  assert.ok(unpipedLines[1].includes('─┼─'));
+  // Right-aligned column pads on the left
+  assert.match(unpipedLines[2], /│\s+81\.2% │/);
+  // Center-aligned column ("ok" inside 6-char "Center": 2 spaces each side + 1 separator space each side)
+  assert.match(unpipedLines[2], /│   ok   │/);
+
+  // 4. Prose containing a pipe right before a real table must not swallow or break the table
+  const proseBeforeTable = [
+    'Choose option A | option B below:',
+    '| Key | Value |',
+    '| --- | --- |',
+    '| foo | bar |',
+  ].join('\n');
+  const proseTablePlain = stripVTControlCharacters(renderMarkdown(proseBeforeTable, { width: 80, colorLevel: 3 }));
+  assert.ok(proseTablePlain.includes('Choose option A | option B below:'));
+  assert.ok(proseTablePlain.includes('Key │ Value'));
+  assert.ok(proseTablePlain.includes('foo │ bar'));
+
+  // 5. Many-column / narrow-terminal automatic card fallback never overflows or crushes columns
+  const sixCol = [
+    '| Model | Provider | Context | Cost/1M | Speed | Best For |',
+    '| --- | --- | --- | --- | --- | --- |',
+    '| Gemini 4 Neon | Google AI | 400k tokens | $1.25 / $5.00 | Fast | Agentic coding & multi-file edits |',
+    '| GPT-5.4 Codex | OpenAI | 256k tokens | $2.00 / $8.00 | Medium | Deep code review & architecture |',
+  ].join('\n');
+  const cardOut = renderMarkdown(sixCol, { width: 72, colorLevel: 3 });
+  const cardPlain = stripVTControlCharacters(cardOut);
+  assert.ok(cardPlain.includes('▪ Model: Gemini 4 Neon'), cardPlain);
+  assert.ok(cardPlain.includes('Best For: Agentic coding & multi-file edits'), cardPlain);
+  assert.ok(cardPlain.includes('▪ Model: GPT-5.4 Codex'), cardPlain);
+  assert.ok(!cardPlain.includes('─┼─'), 'wide 6-col table at 72 cols should switch to card layout');
+  for (const line of cardPlain.split('\n')) {
+    assert.ok(displayWidth(line) <= 72, `card line overflowed 72 cols (${displayWidth(line)}): ${line}`);
+  }
+
+  // 6. Streaming in tiny 3-char chunks matches single-shot rendering for wrapped, unpiped, and card tables
+  const combined = `${wideTable}\n\n${unpiped}\n\n${sixCol}\n`;
+  const singleShot = renderMarkdown(combined, { width: 80, colorLevel: 3 });
+  let streamed = '';
+  const streamRenderer = createMarkdownTerminalRenderer({ write: c => { streamed += c; }, width: 80, colorLevel: 3 });
+  for (let i = 0; i < combined.length; i += 3) {
+    streamRenderer.write(combined.slice(i, i + 3));
+  }
+  streamRenderer.finish();
+  assert.equal(streamed, singleShot);
+
+  // 7. Codex 6.3 cross-check regressions:
+  // 7a. Equal floor/budget allocation with wide CJK columns never overflows terminal width
+  const cjkBudget = `| A | B | C |\n| --- | --- | --- |\n| ${'中'.repeat(7)} | ${'中'.repeat(7)} | ${'x'.repeat(400)} |`;
+  const cjkLines = stripVTControlCharacters(renderMarkdown(cjkBudget, { width: 47, colorLevel: 3 })).split('\n').filter(Boolean);
+  for (const line of cjkLines) {
+    assert.ok(displayWidth(line) <= 47, `CJK table overflowed 47 cols (${displayWidth(line)}): ${line}`);
+  }
+  assert.equal(new Set(cjkLines.map(displayWidth)).size, 1);
+
+  // 7b. Tabs inside table cells expand deterministically without overflowing or shifting borders
+  const tabTable = '|1234567\t1234567890123456789|X|\n|---|---|\n|1234567\t1234567890123456789|Y|';
+  const tabLines = stripVTControlCharacters(renderMarkdown(tabTable, { width: 24, colorLevel: 3 })).split('\n').filter(Boolean);
+  for (const line of tabLines) {
+    assert.ok(displayWidth(line) <= 24, `tab table overflowed 24 cols (${displayWidth(line)}): ${line}`);
+  }
+
+  // 7c. Mixed outer pipes (GFM Example 199) render body rows inside the table
+  const mixedPipes = '| abc | defghi |\n:-: | -----------:\nbar | baz';
+  const mixedPlain = stripVTControlCharacters(renderMarkdown(mixedPipes, { width: 80, colorLevel: 3 }));
+  assert.ok(mixedPlain.includes('─┼─') && /bar │\s+baz/.test(mixedPlain), mixedPlain);
+
+  // 7d. ANSI boundary inside multi-codepoint grapheme (`**⚠**\uFE0F`) does not split grapheme or overflow width
+  const ansiEmojiTable = `| H | X |\n| --- | --- |\n| ${'**⚠**\uFE0F'.repeat(12)} | ok |`;
+  const ansiEmojiLines = stripVTControlCharacters(renderMarkdown(ansiEmojiTable, { width: 24, colorLevel: 3 })).split('\n').filter(Boolean);
+  for (const line of ansiEmojiLines) {
+    assert.ok(displayWidth(line) <= 24, `ANSI-split emoji overflowed 24 cols (${displayWidth(line)}): ${line}`);
+  }
+
+  // 7e. Halfwidth voiced Katakana (U+FF9E/U+FF9F) count as 2 columns (matching Node readline)
+  assert.equal(displayWidth('ｶﾞ'), 2);
+  assert.equal(displayWidth('ﾊﾟ'), 2);
+
+  // 7f. GFM schema validation: header/divider mismatch is not a table, excess body cells are ignored
+  const mismatch = '| A | B |\n| --- |\n| 1 | 2 |';
+  assert.ok(!stripVTControlCharacters(renderMarkdown(mismatch, { width: 80, colorLevel: 3 })).includes('─┼─'));
+  const rogueBody = `| A | B |\n| --- | --- |\n| 1 | 2 |\n|${'x|'.repeat(600)}`;
+  const roguePlain = stripVTControlCharacters(renderMarkdown(rogueBody, { width: 80, colorLevel: 3 }));
+  for (const line of roguePlain.split('\n').filter(Boolean)) {
+    assert.ok(displayWidth(line) <= 12, `excess body cells should be ignored per GFM: ${line}`);
+  }
+
+  // 7g. Narrow width (20) and large indent (20 at width 32) never exceed terminal width
+  const tinyTable = '| Col A | Col B |\n| --- | --- |\n| hello world | foo bar |';
+  for (const line of stripVTControlCharacters(renderMarkdown(tinyTable, { width: 20, colorLevel: 3 })).split('\n')) {
+    assert.ok(displayWidth(line) <= 20, `width-20 overflow (${displayWidth(line)}): ${line}`);
+  }
+  for (const line of stripVTControlCharacters(renderMarkdown(tinyTable, { width: 32, indent: ' '.repeat(20), colorLevel: 3 })).split('\n')) {
+    assert.ok(displayWidth(line) <= 32, `indented width-32 overflow (${displayWidth(line)}): ${line}`);
+  }
+
+  // 7h. <br> preserves enclosing inline formatting (`**alpha<br>beta**`) and closes SGR before borders
+  const brStyleRaw = renderMarkdown('| Col | Next |\n| --- | --- |\n| **alpha<br>beta** | ok |\n| \x1b[31mred<br>still red\x1b[0m | clean |', { width: 80, colorLevel: 3 });
+  assert.ok(!stripVTControlCharacters(brStyleRaw).includes('**'), 'bold markers across <br> must be formatted, not literal');
+  assert.match(brStyleRaw, /\x1b\[1malpha\x1b\[0m/);
+  assert.match(brStyleRaw, /\x1b\[1mbeta\x1b\[22m/);
+  assert.match(brStyleRaw, /\x1b\[31mred\x1b\[0m\s+\x1b\[2m│/);
+  assert.match(brStyleRaw, /\x1b\[31mstill red\x1b\[0m\s+\x1b\[2m│/);
+
+  // 7i. Multi-backtick inline code spans match table parsing and strip CommonMark outer padding spaces
+  const multiTickPlain = stripVTControlCharacters(renderMarkdown('| Code | Val |\n| --- | --- |\n| `` a | `b` `` | ok |', { width: 80, colorLevel: 3 }));
+  assert.ok(multiTickPlain.includes('a | `b` │ ok'), multiTickPlain);
+
+  // 8. Codex 6.3 round-2 hardening regressions:
+  // 8a. Water-fill never locks a column if doing so would starve remaining columns' minimums (width 66)
+  const waterfillTable = `| A | B | C | D |\n| --- | --- | --- | --- |\n| ${'a'.repeat(13)} | ${'中'.repeat(12)} | ${'中'.repeat(12)} | ${'x'.repeat(800)} |`;
+  const wfLines = stripVTControlCharacters(renderMarkdown(waterfillTable, { width: 66, colorLevel: 3 })).split('\n').filter(Boolean);
+  for (const line of wfLines) {
+    assert.ok(displayWidth(line) <= 66, `water-fill overflowed 66 cols (${displayWidth(line)}): ${line}`);
+  }
+  assert.equal(new Set(wfLines.map(displayWidth)).size, 1);
+  const wfColWidths = wfLines[1].trim().split('─┼─').map(s => s.length);
+  assert.deepEqual(wfColWidths, [12, 14, 14, 14], `each column must preserve its minimum readable width: ${wfLines[1]}`);
+
+  // 8b. Sparse 400-column x 400-row table takes early sparse card path without quadratic allocation
+  const sparseHeader = '| ' + Array.from({ length: 400 }, (_, i) => `C${i}`).join(' | ') + ' |';
+  const sparseDivider = '| ' + Array.from({ length: 400 }, () => '---').join(' | ') + ' |';
+  const sparseRows = Array.from({ length: 400 }, (_, i) => `| row${i} |`).join('\n');
+  const sparseStart = performance.now();
+  const sparseOut = stripVTControlCharacters(renderMarkdown(`${sparseHeader}\n${sparseDivider}\n${sparseRows}`, { width: 80, colorLevel: 3 }));
+  const sparseMs = performance.now() - sparseStart;
+  assert.ok(sparseMs < 1000, `sparse 400x400 table should render linearly, took ${sparseMs.toFixed(1)}ms`);
+  assert.ok(sparseOut.includes('▪ C0: row0') && sparseOut.includes('▪ C0: row399'));
+
+  // 8c. Single-backtick span containing triple backticks and a pipe does not close early (CommonMark §6.1)
+  const tripleInsideSingle = '| Code | Tail |\n| --- | --- |\n| `a ``` | b` | kept |';
+  const triplePlain = stripVTControlCharacters(renderMarkdown(tripleInsideSingle, { width: 80, colorLevel: 3 }));
+  assert.ok(triplePlain.includes('a ``` | b │ kept'), triplePlain);
+
+  // 8d. Inverse (ESC[7m) and conceal (ESC[8m) SGR codes are isolated per cell and never bleed into borders
+  const invRaw = renderMarkdown('| A | B |\n| --- | --- |\n| \x1b[7minv<br>line2 | \x1b[8mhid |', { width: 80, colorLevel: 3 });
+  assert.match(invRaw, /\x1b\[7minv\x1b\[0m\s+\x1b\[2m│/);
+  assert.match(invRaw, /\x1b\[7mline2\x1b\[0m\s+\x1b\[2m│/);
+  assert.match(invRaw, /\x1b\[8mhid\x1b\[0m/);
+
+  // 8e. Card fallback stays strictly within width 20 even with huge indents (ASCII & CJK)
+  const tightAscii = '| ColA | ColB | ColC |\n| --- | --- | --- |\n| hello | world | test |';
+  for (const line of stripVTControlCharacters(renderMarkdown(tightAscii, { width: 20, indent: ' '.repeat(18), colorLevel: 3 })).split('\n')) {
+    assert.ok(displayWidth(line) <= 20, `tight ASCII card overflow (${displayWidth(line)}): ${line}`);
+  }
+  const tightCjk = '| 甲 | 乙 | 丙 |\n| --- | --- | --- |\n| 中文 | 测试 | 表格 |';
+  for (const line of stripVTControlCharacters(renderMarkdown(tightCjk, { width: 20, indent: ' '.repeat(17), colorLevel: 3 })).split('\n')) {
+    assert.ok(displayWidth(line) <= 20, `tight CJK card overflow (${displayWidth(line)}): ${line}`);
+  }
+
+  // 8f. GFM Example 202 (pipeless body row) and GFM Example 200 (escaped \| inside inline code in table cell)
+  const gfm202 = '| abc | def |\n| --- | --- |\n| bar |\nbar\n| baz | qux |';
+  const gfm202Plain = stripVTControlCharacters(renderMarkdown(gfm202, { width: 80, colorLevel: 3 }));
+  const gfm202Lines = gfm202Plain.split('\n').filter(Boolean);
+  assert.equal(gfm202Lines.length, 5, gfm202Plain);
+  assert.ok(gfm202Lines[3].includes('bar │'), gfm202Plain);
+  assert.ok(gfm202Lines[4].includes('baz │ qux'), gfm202Plain);
+
+  const gfm200 = '| Expr | Ok |\n| --- | --- |\n| `a\\|b` | yes |';
+  const gfm200Plain = stripVTControlCharacters(renderMarkdown(gfm200, { width: 80, colorLevel: 3 }));
+  assert.ok(gfm200Plain.includes('a|b  │ yes'), gfm200Plain);
+
+  // 8g. Round-3 regressions: tilde fence terminates table, colon SGR isolated, single-col CJK indent clamped,
+  //     escaped opening backtick consistent, and all-space code spans preserved.
+  const tildeAfterTable = '| A | B |\n| --- | --- |\n| 1 | 2 |\n~~~sh\ncat f | grep word | sort\n~~~';
+  const tildePlain = stripVTControlCharacters(renderMarkdown(tildeAfterTable, { width: 80, colorLevel: 3 }));
+  assert.ok(tildePlain.includes('cat f | grep word | sort'), tildePlain);
+
+  const colonSgrRaw = renderMarkdown('| A | B |\n| --- | --- |\n| \x1b[8;4:3mhidden | visible |', { width: 80, colorLevel: 3 });
+  assert.match(colonSgrRaw, /\x1b\[8;4:3mhidden\x1b\[0m\s+\x1b\[2m│/);
+
+  const singleColCjk = '| 甲 |\n| --- |\n| 中文 |';
+  for (const line of stripVTControlCharacters(renderMarkdown(singleColCjk, { width: 20, indent: ' '.repeat(19), colorLevel: 3 })).split('\n')) {
+    assert.ok(displayWidth(line) <= 20, `single-col CJK overflow (${displayWidth(line)}): ${line}`);
+  }
+
+  const escapedTick = '| Expr | Ok |\n| --- | --- |\n| \\``a | b` | yes |';
+  const escapedTickPlain = stripVTControlCharacters(renderMarkdown(escapedTick, { width: 80, colorLevel: 3 }));
+  assert.ok(escapedTickPlain.includes('`a | b │ yes'), escapedTickPlain);
+
+  const spaceCodeRaw = renderMarkdown('| S | V |\n| --- | --- |\n| `   ` | x |', { width: 80, colorLevel: 3 });
+  assert.match(spaceCodeRaw, /\x1b\[38;2;103;232;249m   \x1b\[39m/);
 });

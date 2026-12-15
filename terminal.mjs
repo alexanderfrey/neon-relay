@@ -1350,36 +1350,63 @@ export function createStatusBar(output, initialContext, options = {}) {
   };
 }
 
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const EMOJI_PRES_RE = /\p{Emoji_Presentation}/u;
+const ZERO_WIDTH_CLUSTER_RE = /^[\p{Mn}\p{Me}\p{Cf}\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]+$/u;
+
+function isEastAsianWide(cp) {
+  return cp >= 0x1100 && (
+    cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x3247 && cp !== 0x303f) ||
+    (cp >= 0x3250 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0xa4c6) ||
+    (cp >= 0xa960 && cp <= 0xa97c) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6b) ||
+    (cp >= 0xff01 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function graphemeWidth(seg) {
+  if (!seg) return 0;
+  if (seg.length === 1) {
+    const code = seg.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e) return 1;
+  }
+  if (ZERO_WIDTH_CLUSTER_RE.test(seg)) return 0;
+  if (seg.includes('\uFE0E')) return 1;
+  if (seg.includes('\uFE0F') || seg.includes('\u20E3') || EMOJI_PRES_RE.test(seg)) return 2;
+  const cp = seg.codePointAt(0);
+  if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) return 0;
+  let w = isEastAsianWide(cp) ? 2 : 1;
+  // Halfwidth Katakana (semi-)voiced sound marks (U+FF9E, U+FF9F) are grouped by Intl.Segmenter
+  // as Extend code points, but occupy 1 full terminal column each (matching Node readline).
+  if (seg.length > 1) {
+    const firstLen = cp > 0xffff ? 2 : 1;
+    for (let i = firstLen; i < seg.length; i++) {
+      const code = seg.charCodeAt(i);
+      if (code === 0xff9e || code === 0xff9f) w += 1;
+    }
+  }
+  return w;
+}
+
 export function displayWidth(text) {
-  const plain = stripVTControlCharacters(text);
+  const plain = stripVTControlCharacters(String(text ?? ''));
+  if (!plain) return 0;
+  if (!/[^\x20-\x7e]/.test(plain)) return plain.length;
   let width = 0;
-  for (const ch of plain) {
-    const cp = ch.codePointAt(0);
-    if (cp === 0x09) {
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(plain)) {
+    if (segment === '\t') {
       width += 8 - (width % 8);
       continue;
     }
-    if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) continue;
-    // Combining diacritical marks (e.g. math accents \hat, \tilde, \bar, \vec) occupy 0 terminal columns.
-    if ((cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x20d0 && cp <= 0x20ff)) continue;
-    if (
-      cp >= 0x1100 && (
-        cp <= 0x115f || cp === 0x2329 || cp === 0x232a ||
-        (cp >= 0x2e80 && cp <= 0x3247 && cp !== 0x303f) ||
-        (cp >= 0x3250 && cp <= 0x4dbf) ||
-        (cp >= 0x4e00 && cp <= 0xa4c6) ||
-        (cp >= 0xa960 && cp <= 0xa97c) ||
-        (cp >= 0xac00 && cp <= 0xd7a3) ||
-        (cp >= 0xf900 && cp <= 0xfaff) ||
-        (cp >= 0xfe10 && cp <= 0xfe19) ||
-        (cp >= 0xfe30 && cp <= 0xfe6b) ||
-        (cp >= 0xff01 && cp <= 0xff60) ||
-        (cp >= 0xffe0 && cp <= 0xffe6) ||
-        (cp >= 0x1f300 && cp <= 0x1faff) ||
-        (cp >= 0x20000 && cp <= 0x3fffd)
-      )
-    ) width += 2;
-    else width += 1;
+    width += graphemeWidth(segment);
   }
   return width;
 }
@@ -3493,8 +3520,9 @@ function renderInlineMarkdown(text, c) {
     return cur;
   };
 
-  // 1. Protect inline code spans first so inner symbols are never formatted.
-  let out = String(text).replace(/`([^`\n]+)`/g, (_m, code) =>
+  // 1. Protect inline code spans first (supporting single and multi-backtick CommonMark runs)
+  //    so inner symbols and pipes are never formatted.
+  let out = replaceInlineCodeSpans(String(text), code =>
     stash(c.bold.hex('#67E8F9')(code)),
   );
 
@@ -3539,17 +3567,140 @@ function renderInlineMarkdown(text, c) {
   return restorePlaceholders(out);
 }
 
+function countBacktickRun(str, idx) {
+  let end = idx;
+  while (end < str.length && str[end] === '`') end++;
+  return end - idx;
+}
+
+function findClosingBacktickRun(str, startIdx, tickLen, stopAtNewline = false) {
+  let i = startIdx;
+  while (i < str.length) {
+    if (stopAtNewline && str[i] === '\n') return -1;
+    if (str[i] === '`') {
+      const run = countBacktickRun(str, i);
+      if (run === tickLen) return i;
+      i += run;
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function hasClosingBacktickRun(str, startIdx, tickLen) {
+  return findClosingBacktickRun(str, startIdx, tickLen, false) !== -1;
+}
+
+function replaceInlineCodeSpans(str, renderCode) {
+  if (!str.includes('`')) return str;
+  let out = '';
+  let i = 0;
+  while (i < str.length) {
+    if (str[i] === '`') {
+      if (isEscapedAt(str, i)) {
+        out += '`';
+        i++;
+        continue;
+      }
+      const run = countBacktickRun(str, i);
+      const closeIdx = findClosingBacktickRun(str, i + run, run, true);
+      if (closeIdx !== -1) {
+        let code = str.slice(i + run, closeIdx);
+        // CommonMark §6.1: strip one leading + trailing space when both present and not all spaces.
+        if (code.length >= 2 && code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) {
+          code = code.slice(1, -1);
+        }
+        if (code.length > 0) {
+          out += renderCode(code);
+          i = closeIdx + run;
+          continue;
+        }
+      }
+      out += str.slice(i, i + run);
+      i += run;
+      continue;
+    }
+    out += str[i];
+    i++;
+  }
+  return out;
+}
+
+function hasUnescapedPipeOutsideCode(line) {
+  let codeTickLen = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === '`') {
+      if (codeTickLen === 0 && isEscapedAt(line, i)) continue;
+      const run = countBacktickRun(line, i);
+      if (codeTickLen === 0) {
+        if (hasClosingBacktickRun(line, i + run, run)) {
+          codeTickLen = run;
+        }
+      } else if (run === codeTickLen) {
+        codeTickLen = 0;
+      }
+      i += run - 1;
+      continue;
+    }
+    if (codeTickLen === 0 && line[i] === '|' && !isEscapedAt(line, i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isTableCandidateLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed || !trimmed.includes('|')) return false;
+  if (/^\|.*\|$/.test(trimmed)) return true;
+  if (/^(?:#{1,6}\s|>|(?:[-*+]|\d+\.)\s|```|~~~|\$\$|\\\[)/.test(trimmed)) return false;
+  if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) return false;
+  return hasUnescapedPipeOutsideCode(trimmed);
+}
+
+function isTableBodyContinuationLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (/^(?:#{1,6}\s|>|(?:[-*+]|\d+\.)\s|```|~~~|\$\$|\\\[)/.test(trimmed)) return false;
+  if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) return false;
+  return true;
+}
+
 function parseTableRow(line) {
-  const trimmed = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !isEscapedAt(trimmed, trimmed.length - 1)) {
+    trimmed = trimmed.slice(0, -1);
+  }
   const cells = [];
   let current = '';
+  let codeTickLen = 0;
   for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
-      current += '\\|';
+    if (trimmed[i] === '`') {
+      if (codeTickLen === 0 && isEscapedAt(trimmed, i)) {
+        current += '`';
+        continue;
+      }
+      const run = countBacktickRun(trimmed, i);
+      if (codeTickLen === 0) {
+        if (hasClosingBacktickRun(trimmed, i + run, run)) {
+          codeTickLen = run;
+        }
+      } else if (run === codeTickLen) {
+        codeTickLen = 0;
+      }
+      current += trimmed.slice(i, i + run);
+      i += run - 1;
+      continue;
+    }
+    // Per GFM Example 200: escaped `\|` inside a table cell's inline code span unescapes to `|`.
+    if (codeTickLen > 0 && trimmed[i] === '\\' && trimmed[i + 1] === '|') {
+      current += '|';
       i++;
       continue;
     }
-    if (trimmed[i] === '|') {
+    if (codeTickLen === 0 && trimmed[i] === '|' && !isEscapedAt(trimmed, i)) {
       cells.push(current.trim());
       current = '';
       continue;
@@ -3561,41 +3712,472 @@ function parseTableRow(line) {
 }
 
 function isTableDivider(line) {
-  return /^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$/.test(line);
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) return false;
+  const hasOuter = trimmed.startsWith('|') && trimmed.endsWith('|');
+  const inner = trimmed.replace(/^\|/, '').replace(/\|$/, '');
+  const parts = inner.split('|').map(p => p.trim());
+  if (!hasOuter && parts.length < 2) return false;
+  return parts.length >= 1 && parts.every(p => /^:?-{1,}:?$/.test(p));
 }
 
-function padCell(rendered, targetWidth) {
-  const w = displayWidth(rendered);
-  return w < targetWidth ? rendered + ' '.repeat(targetWidth - w) : rendered;
+function isMatchingTableDivider(headerLine, dividerLine) {
+  if (!isTableDivider(dividerLine)) return false;
+  const headerCells = parseTableRow(headerLine);
+  const dividerCells = parseTableRow(dividerLine);
+  return headerCells.length > 0 && headerCells.length === dividerCells.length;
 }
 
-function renderTable(lines, c) {
+function parseTableAlignments(dividerLine, colCount) {
+  const cells = parseTableRow(dividerLine);
+  return Array.from({ length: colCount }, (_, i) => {
+    const spec = (cells[i] || '').trim();
+    const left = spec.startsWith(':');
+    const right = spec.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+function replaceCellBreaksWithSentinel(rawCell, sentinel) {
+  const str = String(rawCell ?? '');
+  if (!/<br\s*\/?>/i.test(str)) return str;
+  let out = '';
+  let codeTickLen = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === '`') {
+      if (codeTickLen === 0 && isEscapedAt(str, i)) {
+        out += '`';
+        continue;
+      }
+      const run = countBacktickRun(str, i);
+      if (codeTickLen === 0) {
+        if (hasClosingBacktickRun(str, i + run, run)) {
+          codeTickLen = run;
+        }
+      } else if (run === codeTickLen) {
+        codeTickLen = 0;
+      }
+      out += str.slice(i, i + run);
+      i += run - 1;
+      continue;
+    }
+    if (codeTickLen === 0 && str[i] === '<') {
+      const brMatch = str.slice(i).match(/^<br\s*\/?>/i);
+      if (brMatch) {
+        out += sentinel;
+        i += brMatch[0].length - 1;
+        continue;
+      }
+    }
+    out += str[i];
+  }
+  return out;
+}
+
+function trimAnsiEdgeSpaces(str, { leading = false, trailing = true } = {}) {
+  let out = String(str ?? '');
+  if (leading && out.length > 0) {
+    // O(n) linear scan: skip leading SGR sequences (including colon sub-params), then strip spaces right after them.
+    let i = 0;
+    while (i < out.length && out.charCodeAt(i) === 0x1b && out[i + 1] === '[') {
+      let j = i + 2;
+      while (j < out.length && ((out.charCodeAt(j) >= 0x30 && out.charCodeAt(j) <= 0x39) || out[j] === ';' || out[j] === ':')) j++;
+      if (j < out.length && out[j] === 'm') {
+        i = j + 1;
+      } else {
+        break;
+      }
+    }
+    let spaceEnd = i;
+    while (spaceEnd < out.length && out[spaceEnd] === ' ') spaceEnd++;
+    if (spaceEnd > i) {
+      out = out.slice(0, i) + out.slice(spaceEnd);
+    }
+  }
+  if (trailing && out.length > 0) {
+    // O(n) linear backward scan: skip trailing SGR sequences (including colon sub-params), then strip spaces right before them.
+    let tailStart = out.length;
+    while (tailStart > 0 && out[tailStart - 1] === 'm') {
+      let j = tailStart - 2;
+      while (j >= 0 && ((out.charCodeAt(j) >= 0x30 && out.charCodeAt(j) <= 0x39) || out[j] === ';' || out[j] === ':')) j--;
+      if (j >= 1 && out[j] === '[' && out.charCodeAt(j - 1) === 0x1b) {
+        tailStart = j - 1;
+      } else {
+        break;
+      }
+    }
+    let contentEnd = tailStart;
+    while (contentEnd > 0 && out[contentEnd - 1] === ' ') contentEnd--;
+    if (contentEnd < tailStart) {
+      out = out.slice(0, contentEnd) + out.slice(tailStart);
+    }
+  }
+  return out;
+}
+
+function splitAnsiOnSentinel(rendered, sentinel) {
+  const str = String(rendered ?? '');
+  const state = createSgrState();
+  const ansiRe = /\x1b\[([0-9;:]*)m/g;
+  const parts = sentinel && str.includes(sentinel) ? str.split(sentinel) : [str];
+  const out = [];
+
+  for (let idx = 0; idx < parts.length; idx++) {
+    const rawPart = parts[idx];
+    const prefix = idx > 0 ? serializeSgrState(state) : '';
+    ansiRe.lastIndex = 0;
+    let m;
+    while ((m = ansiRe.exec(rawPart)) !== null) {
+      applySgrState(state, m[1]);
+    }
+    const needsReset = hasActiveSgrState(state);
+    // Only trim spaces adjacent to `<br>` boundaries so significant spaces inside single-line code spans stay intact.
+    const segmentText = parts.length > 1
+      ? trimAnsiEdgeSpaces(prefix + rawPart, { leading: idx > 0, trailing: idx < parts.length - 1 })
+      : prefix + rawPart;
+    // Always close any dangling SGR state so cell colors/styles never bleed into borders or adjacent cells.
+    out.push(needsReset ? segmentText + '\x1b[0m' : segmentText);
+  }
+  return out.length ? out : [''];
+}
+
+function renderTableCellSegments(rawCell, c, { isHeader = false } = {}) {
+  // Expand tabs deterministically before measuring/wrapping so cell width never depends on absolute terminal column.
+  const normalized = String(rawCell ?? '').replace(/\t/g, '  ');
+  // Bounded-length collision-safe sentinel (avoids O(n^2) growth on adversarial inputs).
+  let sentinelId = 0;
+  let sentinel = '\uE000NEONBR0\uE000';
+  while (normalized.includes(sentinel)) {
+    sentinel = `\uE000NEONBR${++sentinelId}\uE000`;
+  }
+  const withBreaks = replaceCellBreaksWithSentinel(normalized, sentinel);
+  const inline = renderInlineMarkdown(withBreaks, c);
+  const styled = isHeader ? c.bold.hex('#38BDF8')(inline) : inline;
+  return splitAnsiOnSentinel(styled, withBreaks.includes(sentinel) ? sentinel : '');
+}
+
+function maxGraphemeWidthInText(str) {
+  const plain = stripVTControlCharacters(String(str ?? ''));
+  if (!plain || !/[^\x20-\x7e]/.test(plain)) return 1;
+  let maxW = 1;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(plain)) {
+    const w = graphemeWidth(segment);
+    if (w > maxW) maxW = w;
+  }
+  return maxW;
+}
+
+function alignCell(rendered, targetWidth, align = 'left') {
+  const text = String(rendered ?? '');
+  const w = displayWidth(text);
+  if (w >= targetWidth) return text;
+  const pad = targetWidth - w;
+  if (align === 'right') return ' '.repeat(pad) + text;
+  if (align === 'center') {
+    const left = Math.floor(pad / 2);
+    return ' '.repeat(left) + text + ' '.repeat(pad - left);
+  }
+  return text + ' '.repeat(pad);
+}
+
+function wrapCellLines(renderedSegments, colWidth) {
+  const out = [];
+  for (const seg of renderedSegments) {
+    if (!seg) {
+      out.push('');
+      continue;
+    }
+    const wrappedLines = wrapAnsiLine(seg, colWidth);
+    for (let i = 0; i < wrappedLines.length; i++) {
+      // Only strip wrap-induced trailing spaces when a segment actually wrapped across lines.
+      out.push(wrappedLines.length > 1 ? trimAnsiEdgeSpaces(wrappedLines[i], { leading: false, trailing: true }) : wrappedLines[i]);
+    }
+  }
+  return out.length ? out : [''];
+}
+
+function computeTableColumnWidths(naturalWidths, availContent, minGraphemeWidths = null) {
+  const colCount = naturalWidths.length;
+  const naturalSum = naturalWidths.reduce((a, b) => a + b, 0);
+  if (naturalSum <= availContent) {
+    return { mode: 'table', colWidths: [...naturalWidths] };
+  }
+
+  const minWidths = naturalWidths.map((w, i) => {
+    const floor = minGraphemeWidths ? Math.max(1, minGraphemeWidths[i] || 1) : 1;
+    return Math.max(floor, Math.min(w, w >= 24 ? 14 : 12));
+  });
+  const minSum = minWidths.reduce((a, b) => a + b, 0);
+  if (colCount >= 2 && (availContent < colCount * 4 || minSum > availContent)) {
+    return { mode: 'cards', colWidths: null };
+  }
+
+  const colWidths = new Array(colCount).fill(0);
+  const flexible = new Set(naturalWidths.map((_, i) => i));
+  let remainingBudget = Math.max(colCount, availContent);
+
+  // Water-fill: lock naturally narrow columns at their full width ONLY when doing so still leaves
+  // enough budget for every remaining flexible column's minimum width.
+  let remainingFloorSum = minSum;
+  let lockedAny = true;
+  while (lockedAny && flexible.size > 0) {
+    lockedAny = false;
+    const fairShare = remainingBudget / flexible.size;
+    for (const i of [...flexible]) {
+      const otherFloorSum = remainingFloorSum - minWidths[i];
+      if (naturalWidths[i] <= fairShare && remainingBudget - naturalWidths[i] >= otherFloorSum) {
+        colWidths[i] = naturalWidths[i];
+        remainingBudget -= naturalWidths[i];
+        remainingFloorSum = otherFloorSum;
+        flexible.delete(i);
+        lockedAny = true;
+      }
+    }
+  }
+
+  if (flexible.size > 0) {
+    const flexIdx = [...flexible];
+    const floorSum = flexIdx.reduce((acc, i) => acc + minWidths[i], 0);
+    if (remainingBudget < floorSum) {
+      // Only reachable for a 1-column ultra-narrow terminal; clamp cleanly without exceeding budget.
+      const totalNat = flexIdx.reduce((acc, i) => acc + naturalWidths[i], 0) || flexIdx.length;
+      let used = 0;
+      const fracs = flexIdx.map(i => {
+        const exact = (remainingBudget * naturalWidths[i]) / totalNat;
+        const base = Math.max(1, Math.min(naturalWidths[i], Math.floor(exact)));
+        colWidths[i] = base;
+        used += base;
+        return { i, rem: exact - base };
+      });
+      fracs.sort((a, b) => b.rem - a.rem);
+      let leftover = remainingBudget - used;
+      for (const item of fracs) {
+        if (leftover <= 0) break;
+        if (colWidths[item.i] < naturalWidths[item.i]) {
+          colWidths[item.i]++;
+          leftover--;
+        }
+      }
+    } else {
+      // Preserve every column's minimum readable/grapheme width, then distribute surplus proportionally.
+      const extra = remainingBudget - floorSum;
+      for (const i of flexIdx) colWidths[i] = minWidths[i];
+      const totalDemand = flexIdx.reduce((acc, i) => acc + Math.max(0, naturalWidths[i] - minWidths[i]), 0);
+      if (totalDemand > 0 && extra > 0) {
+        let distributed = 0;
+        const fracs = flexIdx.map(i => {
+          const demand = Math.max(0, naturalWidths[i] - minWidths[i]);
+          const exact = (extra * demand) / totalDemand;
+          const add = Math.min(demand, Math.floor(exact));
+          colWidths[i] += add;
+          distributed += add;
+          return { i, rem: exact - add };
+        });
+        fracs.sort((a, b) => b.rem - a.rem);
+        let leftover = extra - distributed;
+        for (const item of fracs) {
+          if (leftover <= 0) break;
+          if (colWidths[item.i] < naturalWidths[item.i]) {
+            colWidths[item.i]++;
+            leftover--;
+          }
+        }
+      }
+    }
+  }
+
+  return { mode: 'table', colWidths };
+}
+
+function renderTableCards(headerLabels, renderedSparseRows, c, { tableIndent, termWidth }) {
+  const out = [];
+  const indentW = displayWidth(tableIndent);
+  let maxCardGraphemeW = 1;
+  for (const h of headerLabels) maxCardGraphemeW = Math.max(maxCardGraphemeW, maxGraphemeWidthInText(h));
+  for (const entries of renderedSparseRows) {
+    for (const { segs } of entries) {
+      for (const s of segs) maxCardGraphemeW = Math.max(maxCardGraphemeW, maxGraphemeWidthInText(s));
+    }
+  }
+
+  const bulletPrefixW = termWidth >= maxCardGraphemeW + 2 ? 2 : 0;
+  const effectiveIndentW = Math.max(0, Math.min(indentW, termWidth - bulletPrefixW - maxCardGraphemeW));
+  const effectiveIndent = effectiveIndentW === indentW ? tableIndent : ' '.repeat(effectiveIndentW);
+  const rightMargin = termWidth - effectiveIndentW >= 20 ? 1 : 0;
+  const maxCardLineWidth = Math.max(maxCardGraphemeW, termWidth - effectiveIndentW - rightMargin);
+  const cardWidth = Math.max(maxCardGraphemeW, maxCardLineWidth - bulletPrefixW);
+  const bulletLead = bulletPrefixW === 2 ? `${effectiveIndent}${c.hex('#38BDF8')('▪')} ` : effectiveIndent;
+  const contLead = bulletPrefixW === 2 ? `${effectiveIndent}  ` : effectiveIndent;
+
+  if (!renderedSparseRows.length) {
+    const headerSummary = headerLabels.filter(Boolean).map(h => c.bold.hex('#38BDF8')(h)).join(c.dim(' · '));
+    for (const line of wrapAnsiLine(headerSummary, maxCardLineWidth)) {
+      out.push(`${effectiveIndent}${trimAnsiEdgeSpaces(line)}`);
+    }
+    return out.join('\n') + '\n';
+  }
+
+  for (let r = 0; r < renderedSparseRows.length; r++) {
+    if (r > 0) out.push('');
+    const entries = renderedSparseRows[r];
+    let emittedAny = false;
+    for (const { col, segs } of entries) {
+      const nonEmptySegs = segs.filter(s => displayWidth(s) > 0);
+      if (!nonEmptySegs.length) continue;
+      const label = headerLabels[col] || `Col ${col + 1}`;
+      const labelStyled = c.bold.hex('#38BDF8')(`${label}:`);
+      const firstLine = `${labelStyled} ${nonEmptySegs[0]}`;
+      const wrappedFirst = wrapAnsiLine(firstLine, cardWidth);
+      const lead = !emittedAny ? bulletLead : contLead;
+      for (let li = 0; li < wrappedFirst.length; li++) {
+        out.push((li === 0 ? lead : contLead) + trimAnsiEdgeSpaces(wrappedFirst[li]));
+      }
+      for (let si = 1; si < nonEmptySegs.length; si++) {
+        for (const wl of wrapAnsiLine(nonEmptySegs[si], cardWidth)) {
+          out.push(contLead + trimAnsiEdgeSpaces(wl));
+        }
+      }
+      emittedAny = true;
+    }
+    if (!emittedAny) {
+      out.push(`${bulletLead}${c.dim('—')}`);
+    }
+  }
+
+  return out.join('\n') + '\n';
+}
+
+function renderTable(lines, c, { width = 80, indent = '' } = {}) {
   const parsedRows = lines.map(parseTableRow);
-  const colCount = Math.max(...parsedRows.map(r => r.length));
-  const header = parsedRows[0];
+  const header = parsedRows[0] || [];
+  // Per GFM spec (Example 204), table schema is defined by the header row; excess body cells are ignored.
+  const colCount = Math.max(1, header.length);
   const body = parsedRows.slice(2);
 
+  const tableIndent = indent || '  ';
+  const indentW = displayWidth(tableIndent);
+  const termWidth = Math.max(1, Number(width) || 80);
+  const rightMargin = termWidth - indentW >= 20 ? 1 : 0;
+  const maxTableWidth = Math.max(1, termWidth - indentW - rightMargin);
+  const sepTotal = Math.max(0, colCount - 1) * 3;
+  const availContent = maxTableWidth - sepTotal;
+
+  // Early sparse card path: when column count already exceeds the width budget, avoid O(rows * cols)
+  // dense cell materialization and render only present non-empty cells directly.
+  if (colCount >= 2 && availContent < colCount * 4) {
+    const headerLabels = Array.from({ length: colCount }, (_, i) =>
+      renderTableCellSegments(header[i] ?? '', c, { isHeader: false })
+        .map(seg => stripVTControlCharacters(seg).trim())
+        .filter(Boolean)
+        .join(' '),
+    );
+    const sparseRows = body.map(row => {
+      const entries = [];
+      const limit = Math.min(row.length, colCount);
+      for (let col = 0; col < limit; col++) {
+        const raw = row[col];
+        if (!raw) continue;
+        entries.push({ col, segs: renderTableCellSegments(raw, c, { isHeader: false }) });
+      }
+      return entries;
+    });
+    return renderTableCards(headerLabels, sparseRows, c, { tableIndent, termWidth });
+  }
+
+  const alignments = parseTableAlignments(lines[1] || '', colCount);
   const renderedHeader = Array.from({ length: colCount }, (_, i) =>
-    c.bold.hex('#38BDF8')(renderInlineMarkdown(header[i] ?? '', c)),
+    renderTableCellSegments(header[i] ?? '', c, { isHeader: true }),
   );
   const renderedBody = body.map(row =>
-    Array.from({ length: colCount }, (_, i) => renderInlineMarkdown(row[i] ?? '', c)),
+    Array.from({ length: colCount }, (_, i) =>
+      renderTableCellSegments(row[i] ?? '', c, { isHeader: false }),
+    ),
   );
 
-  const colWidths = Array.from({ length: colCount }, (_, i) => {
-    let maxW = displayWidth(renderedHeader[i]);
+  const naturalWidths = Array.from({ length: colCount }, (_, i) => {
+    let maxW = 1;
+    for (const seg of renderedHeader[i]) maxW = Math.max(maxW, displayWidth(seg));
     for (const row of renderedBody) {
-      maxW = Math.max(maxW, displayWidth(row[i]));
+      for (const seg of row[i]) maxW = Math.max(maxW, displayWidth(seg));
+    }
+    return maxW;
+  });
+
+  const minGraphemeWidths = Array.from({ length: colCount }, (_, i) => {
+    let maxG = 1;
+    for (const seg of renderedHeader[i]) maxG = Math.max(maxG, maxGraphemeWidthInText(seg));
+    for (const row of renderedBody) {
+      for (const seg of row[i]) maxG = Math.max(maxG, maxGraphemeWidthInText(seg));
+    }
+    return maxG;
+  });
+
+  // Clamp indent on single-column tables when indent + widest grapheme would overflow termWidth.
+  const minSingleRowW = colCount === 1 ? minGraphemeWidths[0] : 1;
+  const effectiveTableIndentW = Math.max(0, Math.min(indentW, termWidth - minSingleRowW));
+  const effectiveTableIndent = effectiveTableIndentW === indentW ? tableIndent : ' '.repeat(effectiveTableIndentW);
+  const effectiveRightMargin = termWidth - effectiveTableIndentW >= 20 ? 1 : 0;
+  const effectiveMaxTableWidth = Math.max(minSingleRowW, termWidth - effectiveTableIndentW - effectiveRightMargin);
+  const effectiveAvailContent = effectiveMaxTableWidth - sepTotal;
+
+  const layout = computeTableColumnWidths(naturalWidths, effectiveAvailContent, minGraphemeWidths);
+  if (layout.mode === 'cards') {
+    const headerLabels = renderedHeader.map(segs =>
+      segs.map(seg => stripVTControlCharacters(seg).trim()).filter(Boolean).join(' '),
+    );
+    const sparseRows = renderedBody.map(row => {
+      const entries = [];
+      for (let col = 0; col < row.length; col++) {
+        entries.push({ col, segs: row[col] });
+      }
+      return entries;
+    });
+    return renderTableCards(headerLabels, sparseRows, c, { tableIndent, termWidth });
+  }
+
+  const wrappedHeader = renderedHeader.map((segs, i) => wrapCellLines(segs, layout.colWidths[i]));
+  const wrappedBody = renderedBody.map(row => row.map((segs, i) => wrapCellLines(segs, layout.colWidths[i])));
+
+  // Shrink-to-fit after word wrapping so unused right padding disappears while staying strictly aligned.
+  const colWidths = Array.from({ length: colCount }, (_, i) => {
+    let maxW = 1;
+    for (const l of wrappedHeader[i]) maxW = Math.max(maxW, displayWidth(l));
+    for (const row of wrappedBody) {
+      for (const l of row[i]) maxW = Math.max(maxW, displayWidth(l));
     }
     return Math.max(1, maxW);
   });
 
   const sepStr = ` ${c.dim('│')} `;
+  const ruleLine = effectiveTableIndent + c.dim(colWidths.map(w => '─'.repeat(w)).join('─┼─'));
+  const hasMultiLineBodyRow = wrappedBody.some(row => row.some(cellLines => cellLines.length > 1));
   const out = [];
-  out.push('  ' + renderedHeader.map((cell, i) => padCell(cell, colWidths[i])).join(sepStr));
-  out.push('  ' + c.dim(colWidths.map(w => '─'.repeat(w)).join('─┼─')));
-  for (const row of renderedBody) {
-    out.push('  ' + row.map((cell, i) => padCell(cell, colWidths[i])).join(sepStr));
+
+  const headerHeight = Math.max(1, ...wrappedHeader.map(cellLines => cellLines.length));
+  for (let lineIdx = 0; lineIdx < headerHeight; lineIdx++) {
+    out.push(
+      effectiveTableIndent + wrappedHeader
+        .map((cellLines, col) => alignCell(cellLines[lineIdx] ?? '', colWidths[col], alignments[col]))
+        .join(sepStr),
+    );
+  }
+  out.push(ruleLine);
+
+  for (let rowIdx = 0; rowIdx < wrappedBody.length; rowIdx++) {
+    if (hasMultiLineBodyRow && rowIdx > 0) {
+      out.push(ruleLine);
+    }
+    const row = wrappedBody[rowIdx];
+    const rowHeight = Math.max(1, ...row.map(cellLines => cellLines.length));
+    for (let lineIdx = 0; lineIdx < rowHeight; lineIdx++) {
+      out.push(
+        effectiveTableIndent + row
+          .map((cellLines, col) => alignCell(cellLines[lineIdx] ?? '', colWidths[col], alignments[col]))
+          .join(sepStr),
+      );
+    }
   }
   return out.join('\n') + '\n';
 }
@@ -3877,14 +4459,14 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
     if (!tableBuffer.length) return;
     const rows = tableBuffer;
     tableBuffer = [];
-    if (rows.length >= 2 && isTableDivider(rows[1])) {
-      write(renderTable(rows, c));
+    if (rows.length >= 2 && isMatchingTableDivider(rows[0].line, rows[1].line)) {
+      write(renderTable(rows.map(r => r.line), c, { width: currentWidth(), indent: lineIndent }));
       prevEmittedNonEmpty = true;
       consecutiveBlanks = 0;
     } else {
-      for (const row of rows) {
-        const rendered = renderNormalLine(row);
-        write(rendered + '\n');
+      for (const item of rows) {
+        const rendered = renderNormalLine(item.line);
+        write(rendered + (item.trailingNewline ? '\n' : ''));
         prevEmittedNonEmpty = Boolean(rendered.trim());
         consecutiveBlanks = prevEmittedNonEmpty ? 0 : consecutiveBlanks + 1;
       }
@@ -4027,12 +4609,24 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
       }
     }
 
-    if (/^\s*\|.*\|\s*$/.test(line)) {
-      tableBuffer.push(line);
-      return;
+    if (tableBuffer.length === 1) {
+      if (isMatchingTableDivider(tableBuffer[0].line, line)) {
+        tableBuffer.push({ line, trailingNewline });
+        return;
+      }
+      flushTable();
+    } else if (tableBuffer.length >= 2) {
+      if (isTableBodyContinuationLine(line)) {
+        tableBuffer.push({ line, trailingNewline });
+        return;
+      }
+      flushTable();
     }
 
-    flushTable();
+    if (tableBuffer.length === 0 && isTableCandidateLine(line)) {
+      tableBuffer.push({ line, trailingNewline });
+      return;
+    }
     const isBlank = !line.trim();
     if (isBlank && (lineIndent || shouldWrap)) {
       consecutiveBlanks++;
@@ -4130,8 +4724,8 @@ function fitPlain(text, maxWidth) {
   let out = '';
   let w = 0;
   const limit = maxWidth - 1;
-  for (const ch of single) {
-    const cw = displayWidth(ch);
+  for (const { segment: ch } of GRAPHEME_SEGMENTER.segment(single)) {
+    const cw = graphemeWidth(ch);
     if (w + cw > limit) break;
     out += ch;
     w += cw;
@@ -4139,18 +4733,61 @@ function fitPlain(text, maxWidth) {
   return out + '…';
 }
 
+function createSgrState() {
+  return {
+    bold: false,
+    dim: false,
+    italic: false,
+    underline: false,
+    inverse: false,
+    conceal: false,
+    strike: false,
+    fg: '',
+    bg: '',
+    other: false,
+  };
+}
+
+function hasActiveSgrState(state) {
+  return Boolean(
+    state.bold || state.dim || state.italic || state.underline ||
+    state.inverse || state.conceal || state.strike || state.fg || state.bg || state.other,
+  );
+}
+
 function applySgrState(state, codeStr) {
-  const parts = codeStr === '' ? [0] : codeStr.split(';').map(Number);
-  for (let i = 0; i < parts.length; i++) {
-    const p = parts[i];
+  const rawParts = codeStr === '' ? ['0'] : codeStr.split(';');
+  for (let i = 0; i < rawParts.length; i++) {
+    const token = rawParts[i];
+    if (token.includes(':')) {
+      const sub = token.split(':');
+      const head = Number(sub[0]);
+      if (head === 4) {
+        state.underline = sub[1] !== '0';
+        if (state.underline) state.other = true;
+      } else if (head === 38) {
+        state.fg = token;
+        state.other = true;
+      } else if (head === 48) {
+        state.bg = token;
+        state.other = true;
+      } else {
+        state.other = true;
+      }
+      continue;
+    }
+    const p = token === '' ? 0 : Number(token);
     if (p === 0 || Number.isNaN(p)) {
       state.bold = false;
       state.dim = false;
       state.italic = false;
       state.underline = false;
+      state.inverse = false;
+      state.conceal = false;
       state.strike = false;
       state.fg = '';
       state.bg = '';
+      state.other = false;
     } else if (p === 1) state.bold = true;
     else if (p === 2) state.dim = true;
     else if (p === 22) { state.bold = false; state.dim = false; }
@@ -4158,6 +4795,10 @@ function applySgrState(state, codeStr) {
     else if (p === 23) state.italic = false;
     else if (p === 4) state.underline = true;
     else if (p === 24) state.underline = false;
+    else if (p === 7) state.inverse = true;
+    else if (p === 27) state.inverse = false;
+    else if (p === 8) state.conceal = true;
+    else if (p === 28) state.conceal = false;
     else if (p === 9) state.strike = true;
     else if (p === 29) state.strike = false;
     else if ((p >= 30 && p <= 37) || (p >= 90 && p <= 97)) state.fg = String(p);
@@ -4165,16 +4806,20 @@ function applySgrState(state, codeStr) {
     else if ((p >= 40 && p <= 47) || (p >= 100 && p <= 107)) state.bg = String(p);
     else if (p === 49) state.bg = '';
     else if (p === 38 || p === 48) {
-      const mode = parts[i + 1];
-      if (mode === 5 && i + 2 < parts.length) {
-        const seq = `${p};5;${parts[i + 2]}`;
+      const mode = Number(rawParts[i + 1]);
+      if (mode === 5 && i + 2 < rawParts.length) {
+        const seq = `${p};5;${Number(rawParts[i + 2])}`;
         if (p === 38) state.fg = seq; else state.bg = seq;
         i += 2;
-      } else if (mode === 2 && i + 4 < parts.length) {
-        const seq = `${p};2;${parts[i + 2]};${parts[i + 3]};${parts[i + 4]}`;
+      } else if (mode === 2 && i + 4 < rawParts.length) {
+        const seq = `${p};2;${Number(rawParts[i + 2])};${Number(rawParts[i + 3])};${Number(rawParts[i + 4])}`;
         if (p === 38) state.fg = seq; else state.bg = seq;
         i += 4;
+      } else {
+        state.other = true;
       }
+    } else {
+      state.other = true;
     }
   }
 }
@@ -4185,6 +4830,8 @@ function serializeSgrState(state) {
   if (state.dim) codes.push('2');
   if (state.italic) codes.push('3');
   if (state.underline) codes.push('4');
+  if (state.inverse) codes.push('7');
+  if (state.conceal) codes.push('8');
   if (state.strike) codes.push('9');
   if (state.fg) codes.push(state.fg);
   if (state.bg) codes.push(state.bg);
@@ -4195,42 +4842,61 @@ function wrapAnsiLine(line, maxWidth) {
   const str = String(line ?? '');
   if (!str || maxWidth <= 0 || displayWidth(str) <= maxWidth) return [str];
 
-  const ansiRe = /\x1b\[([0-9;]*)m/g;
-  const units = [];
+  // Extract ANSI SGR transitions (including colon sub-params) alongside the plain text so grapheme
+  // segmentation matches displayWidth even when SGR boundaries occur inside multi-codepoint clusters.
+  const ansiRe = /\x1b\[([0-9;:]*)m/g;
+  const seqsByOffset = new Map();
+  let plain = '';
   let lastIndex = 0;
-  let pendingSeqs = [];
   let match;
   while ((match = ansiRe.exec(str)) !== null) {
-    const chunk = str.slice(lastIndex, match.index);
-    for (const ch of chunk) {
-      const w = displayWidth(ch);
-      if (w === 0 && units.length && !pendingSeqs.length) {
-        units[units.length - 1].ch += ch;
-      } else {
-        units.push({ ch, w, seqs: pendingSeqs });
-        pendingSeqs = [];
-      }
+    if (match.index > lastIndex) {
+      plain += str.slice(lastIndex, match.index);
     }
-    pendingSeqs.push({ raw: match[0], codes: match[1] });
+    const offset = plain.length;
+    if (!seqsByOffset.has(offset)) seqsByOffset.set(offset, []);
+    seqsByOffset.get(offset).push({ raw: match[0], codes: match[1] });
     lastIndex = ansiRe.lastIndex;
   }
-  const tail = str.slice(lastIndex);
-  for (const ch of tail) {
-    const w = displayWidth(ch);
-    if (w === 0 && units.length && !pendingSeqs.length) {
-      units[units.length - 1].ch += ch;
-    } else {
-      units.push({ ch, w, seqs: pendingSeqs });
-      pendingSeqs = [];
+  if (lastIndex < str.length) plain += str.slice(lastIndex);
+
+  const units = [];
+  let plainCol = 0;
+  for (const { segment, index } of GRAPHEME_SEGMENTER.segment(plain)) {
+    const leadingSeqs = seqsByOffset.get(index) || [];
+    if (segment === '\t') {
+      const tabW = 8 - (plainCol % 8);
+      for (let ti = 0; ti < tabW; ti++) {
+        units.push({ ch: ' ', w: 1, seqs: ti === 0 ? leadingSeqs : [], innerSeqs: [] });
+      }
+      plainCol += tabW;
+      continue;
     }
+    let rawSeg = '';
+    const innerSeqs = [];
+    for (let k = 0; k < segment.length; k++) {
+      if (k > 0) {
+        const mid = seqsByOffset.get(index + k);
+        if (mid) {
+          for (const s of mid) {
+            rawSeg += s.raw;
+            innerSeqs.push(s);
+          }
+        }
+      }
+      rawSeg += segment[k];
+    }
+    const w = graphemeWidth(segment);
+    plainCol += w;
+    units.push({ ch: rawSeg, w, seqs: leadingSeqs, innerSeqs });
   }
-  const trailingSeqs = pendingSeqs;
+  const trailingSeqs = seqsByOffset.get(plain.length) || [];
 
   // Group units into whitespace and non-whitespace tokens for clean word wrapping.
   const tokens = [];
   let curTok = null;
   for (const u of units) {
-    const isSpace = u.ch === ' ';
+    const isSpace = u.ch === ' ' && u.innerSeqs.length === 0;
     if (!curTok || curTok.isSpace !== isSpace) {
       curTok = { isSpace, units: [u], width: u.w };
       tokens.push(curTok);
@@ -4240,7 +4906,7 @@ function wrapAnsiLine(line, maxWidth) {
     }
   }
 
-  const state = { bold: false, dim: false, italic: false, underline: false, strike: false, fg: '', bg: '' };
+  const state = createSgrState();
   const lines = [];
   let buf = '';
   let col = 0;
@@ -4251,12 +4917,15 @@ function wrapAnsiLine(line, maxWidth) {
       applySgrState(state, s.codes);
     }
     buf += u.ch;
+    for (const s of u.innerSeqs) {
+      applySgrState(state, s.codes);
+    }
     col += u.w;
   }
 
   function flushLine() {
     const active = serializeSgrState(state);
-    lines.push(active ? buf + '\x1b[0m' : buf);
+    lines.push(hasActiveSgrState(state) ? buf + '\x1b[0m' : buf);
     buf = active;
     col = 0;
   }
