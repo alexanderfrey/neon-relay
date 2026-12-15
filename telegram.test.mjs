@@ -1353,7 +1353,7 @@ test('relay supports /stats [range] [metric] and renders a GitHub chart from aud
   });
   const statsMsg = api.sent.at(-1);
   assert.equal(statsMsg.extra?.format, 'html');
-  assert.match(statsMsg.text, /<b>Usage<\/b> \(Last 12w · 1 active day · 1 session\)/);
+  assert.match(statsMsg.text, /<b>Usage v\d+\.\d+\.\d+<\/b> \(Last 12w · 1 active day · 1 session\)/);
   assert.match(statsMsg.text, /<pre>[\s\S]*Mon [\s\S]*Less ·░▒▓█ More<\/pre>/);
   assert.match(statsMsg.text, /3k total/);
 

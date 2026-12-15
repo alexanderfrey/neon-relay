@@ -671,6 +671,7 @@ export function renderUsageChart(stats, {
   colorLevel = null,
   output = null,
   compactCells = false,
+  version = '',
 } = {}) {
   const resolvedLevel = color === false
     ? 0
@@ -720,8 +721,9 @@ export function renderUsageChart(stats, {
     ...(summary.costUsd !== null ? [formatUsd(summary.costUsd)] : []),
   ];
 
+  const verTag = version ? ' ' + muted(`v${String(version).replace(/^v/i, '')}`) : '';
   const lines = [
-    '  ' + accent('Usage') + '  ' + muted(headerParts.join(' · ')),
+    '  ' + accent('Usage') + verTag + '  ' + muted(headerParts.join(' · ')),
     '',
   ];
 
@@ -873,7 +875,7 @@ function escapeHtml(text) {
     .replace(/>/g, '&gt;');
 }
 
-export function renderTelegramUsageStats(stats, { weeks = null, metric = 'tokens' } = {}) {
+export function renderTelegramUsageStats(stats, { weeks = null, metric = 'tokens', version = '' } = {}) {
   const resolvedWeeks = Math.max(1, Math.min(26, Math.round(weeks ?? 26)));
   const summary = summarizeUsageWindow(stats, { weeks: resolvedWeeks, metric });
   const blocks = ['·', '░', '▒', '▓', '█'];
@@ -910,8 +912,9 @@ export function renderTelegramUsageStats(stats, { weeks = null, metric = 'tokens
     ...(summary.peakDay ? [`peak ${summary.peakDay.date} (${formatMetricPeak(summary.peakDay, metric)})`] : []),
   ].join(' · ');
 
+  const verTag = version ? ` v${escapeHtml(String(version).replace(/^v/i, ''))}` : '';
   const lines = [
-    `<b>Usage</b> (${escapeHtml(headerMeta)})`,
+    `<b>Usage${verTag}</b> (${escapeHtml(headerMeta)})`,
     `<pre>${escapeHtml(gridLines.join('\n'))}</pre>`,
     `<b>Tokens:</b> ${escapeHtml(tokenLine)}`,
     `<b>Activity:</b> ${summary.turns} turns · ${summary.requests} calls · ${summary.toolCalls} tools`,

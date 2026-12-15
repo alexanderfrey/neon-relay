@@ -202,6 +202,12 @@ test('renderUsageChart renders truecolor GitHub chart, plain block chart, and ad
   assert.match(tgHtml, /<b>Usage<\/b>/);
   assert.match(tgHtml, /<pre>[\s\S]*Mon [\s\S]*Less ·░▒▓█ More<\/pre>/);
   assert.match(tgHtml, /<b>Models:<\/b> <code>gemini-4-neon \(100k\)<\/code>/);
+
+  // Optional version renders cleanly in both terminal and Telegram headers
+  const versionedCli = renderUsageChart(stats, { width: 80, weeks: 12, color: false, version: '0.1.27' });
+  assert.match(versionedCli, /Usage v0\.1\.27\s+Last 12 weeks/);
+  const versionedTg = renderTelegramUsageStats(stats, { weeks: 16, version: 'v0.1.27' });
+  assert.match(versionedTg, /<b>Usage v0\.1\.27<\/b>/);
 });
 
 test('collectUsageStats works end-to-end with createAuditLogger output', async t => {

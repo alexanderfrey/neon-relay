@@ -2216,7 +2216,7 @@ export function createTelegramRelay({
         activeLines.push('<b>Active:</b> idle');
       }
       const lines = [
-        `<b>Model:</b> <code>${escapeHtml(session.model)}</code>${session.provider && session.provider !== 'gemini' ? ` (${escapeHtml(session.provider)})` : ''} · <b>Effort:</b> <code>${escapeHtml(session.getEffort())}</code>`,
+        `<b>Neon:</b> <code>v${escapeHtml(readLocalVersion())}</code> · <b>Model:</b> <code>${escapeHtml(session.model)}</code>${session.provider && session.provider !== 'gemini' ? ` (${escapeHtml(session.provider)})` : ''} · <b>Effort:</b> <code>${escapeHtml(session.getEffort())}</code>`,
         `<b>Workspace:</b> <code>${escapeHtml(display(session.workspace))}</code>`,
         ...(session.getExtraDirs?.().length
           ? [`<b>Read-only dirs:</b> ${session.getExtraDirs().map(d => `<code>${escapeHtml(display(d))}</code>`).join(', ')}`]
@@ -2359,7 +2359,7 @@ export function createTelegramRelay({
         includeLiveUsage: !audit?.enabled || Boolean(audit?.paused),
         pricing,
       });
-      await api.sendMessage(chatId, renderTelegramUsageStats(stats, parsed), { format: 'html' });
+      await api.sendMessage(chatId, renderTelegramUsageStats(stats, { ...parsed, version: readLocalVersion() }), { format: 'html' });
       return true;
     }
 

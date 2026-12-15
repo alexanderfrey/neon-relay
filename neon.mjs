@@ -2394,7 +2394,7 @@ async function main() {
         const q = turnQueue.snapshot();
         const ctx = session.getContext();
         const s = audit.stats();
-        log('  ' + ui.accent('Session') + '  ' + ui.muted(`${activeModel}${provider !== 'gemini' ? ` (${provider})` : ''} · effort: ${session.getEffort()} · auto-approve: ${session.getAutoApprove() ? 'on' : 'off'}`));
+        log('  ' + ui.accent('Session') + '  ' + ui.muted(`v${readLocalVersion()} · ${activeModel}${provider !== 'gemini' ? ` (${provider})` : ''} · effort: ${session.getEffort()} · auto-approve: ${session.getAutoApprove() ? 'on' : 'off'}`));
         if (baseUrl) log('  ' + ui.muted(`Backend: ${display(baseUrl)}`));
         log('  ' + ui.muted(`Workspace: ${display(workspace)}`));
         if (extraDirs.length) log('  ' + ui.muted(`Read-only dirs: ${extraDirs.map(display).join(', ')}`));
@@ -2446,6 +2446,7 @@ async function main() {
           ...parsed,
           output: process.stderr,
           width: process.stderr.columns || 80,
+          version: readLocalVersion(),
         }));
         continue;
       }
