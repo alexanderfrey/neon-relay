@@ -776,6 +776,7 @@ async function main() {
     };
   }
 
+  let telegramRuntime = null;
   function telegramStatusMeta() {
     const tgEnabled = telegramRuntime ? telegramRuntime.enabled : telegramEnabled;
     if (!tgEnabled) {
@@ -1814,8 +1815,6 @@ async function main() {
       if (panel && !panel.collapsed) panel.collapse({ status: 'ok' });
     }
   }
-
-  let telegramRuntime = null;
 
   reviewer = createSessionReviewer({
     workspace,

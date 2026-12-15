@@ -2828,3 +2828,63 @@ test('renderMarkdown wraps wide tables to terminal width, supports code pipes, <
   const spaceCodeRaw = renderMarkdown('| S | V |\n| --- | --- |\n| `   ` | x |', { width: 80, colorLevel: 3 });
   assert.match(spaceCodeRaw, /\x1b\[38;2;103;232;249m   \x1b\[39m/);
 });
+
+test('interactive neon.mjs startup under a PTY initializes cleanly and handles /status, /telegram status, and /exit', async t => {
+  const { execFileSync } = await import('node:child_process');
+  try {
+    execFileSync('python3', ['--version'], { stdio: 'ignore' });
+  } catch {
+    t.skip('python3 not available for PTY smoke test');
+    return;
+  }
+
+  const pyScript = [
+    'import os, pty, select, subprocess, sys, time',
+    'master, slave = pty.openpty()',
+    'env = os.environ.copy()',
+    'env["GEMINI_API_KEY"] = "test-smoke-key-123456"',
+    'env["TERM"] = "xterm-256color"',
+    'env.pop("TELEGRAM_BOT_TOKEN", None)',
+    'p = subprocess.Popen([sys.executable, "-c", "import os, sys; os.execv(sys.argv[1], sys.argv[1:])", os.environ["NODE_BIN"], "neon.mjs", "--no-audit"], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)',
+    'os.close(slave)',
+    'out = bytearray()',
+    'stage = 0',
+    'deadline = time.time() + 10',
+    'while time.time() < deadline:',
+    '    r, _, _ = select.select([master], [], [], 0.1)',
+    '    if r:',
+    '        try:',
+    '            chunk = os.read(master, 4096)',
+    '            if not chunk: break',
+    '            out.extend(chunk)',
+    '        except OSError:',
+    '            break',
+    '    if stage == 0 and "›".encode() in out:',
+    '        os.write(master, b"/status\\r")',
+    '        stage = 1',
+    '    elif stage == 1 and b"Telegram: off" in out:',
+    '        os.write(master, b"/telegram status\\r")',
+    '        stage = 2',
+    '    elif stage == 2 and (b"TELEGRAM_BOT_TOKEN" in out or b"token configured" in out):',
+    '        os.write(master, b"/exit\\r")',
+    '        stage = 3',
+    '    if p.poll() is not None:',
+    '        break',
+    'if p.poll() is None:',
+    '    p.terminate()',
+    'rc = p.wait(timeout=5)',
+    'os.close(master)',
+    'sys.stdout.buffer.write(f"RC={rc}\\nSTAGE={stage}\\n".encode())',
+    'sys.stdout.buffer.write(out)',
+  ].join('\n');
+
+  const raw = execFileSync('python3', ['-c', pyScript], {
+    env: { ...process.env, NODE_BIN: process.execPath },
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  const plain = stripVTControlCharacters(raw);
+  assert.match(plain, /^RC=0\nSTAGE=3\n/, plain);
+  assert.match(plain, /Session\s+v\d+\.\d+\.\d+/, plain);
+  assert.match(plain, /Telegram: off/, plain);
+});
