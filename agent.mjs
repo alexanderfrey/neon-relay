@@ -3249,17 +3249,20 @@ export function createAgentSession({
 
     if (call.invalidArgsError) {
       const msg = `${call.invalidArgsError} Retry with valid JSON arguments.`;
+      const errPayload = { error: msg };
       audit?.record('tool.result', {
         tool: name,
         callId,
         status: 'error',
         args: args ?? {},
+        ...(name === 'shell' && typeof args?.command === 'string' ? { command: args.command } : {}),
         invalidArgsError: call.invalidArgsError,
         ...(call.rawArgs !== undefined ? { rawArgs: call.rawArgs } : {}),
         error: msg,
+        modelResult: errPayload,
       }, callMeta);
       hooks?.onToolEvent?.({ phase: 'error', tool: name, error: msg, ...eventMeta });
-      return { error: msg };
+      return errPayload;
     }
 
     if (name === 'shell') {
@@ -4494,6 +4497,9 @@ export function createAgentSession({
             }
           }
           if (lastRoundKey !== null) flushPendingSubResults(lastRoundKey);
+          if (subRes?.reachedRoundCap || (subRes?.pendingCallsCount || 0) > 0) {
+            subHadTruncation = true;
+          }
           const pausedAtFlush = isAuditPaused(liveAudit);
           if (!pausedAtFlush) {
             liveAudit?.record('subagent.trace', {
@@ -5482,14 +5488,19 @@ export function createAgentSession({
                 Object.defineProperty(pausedErrResult, '_auditPaused', { value: true, enumerable: false, configurable: true });
                 return pausedErrResult;
               }
+              const errPayload = { error: error.message };
+              const callArgs = call.args ?? {};
               audit?.record('tool.result', {
                 tool: call.name,
                 callId: call.id || null,
                 status: 'error',
-                args: call.args ?? {},
+                args: callArgs,
+                ...(call.name === 'shell' && typeof callArgs.command === 'string' ? { command: callArgs.command } : {}),
+                ...(call.name === 'shell' && callArgs.cwd !== undefined && callArgs.cwd !== null && String(callArgs.cwd).trim() !== '' ? { cwd: String(callArgs.cwd) } : {}),
                 error: error.message,
+                modelResult: errPayload,
               }, { ...roundMeta, callIndex: index });
-              return { error: error.message };
+              return errPayload;
             },
           },
         );

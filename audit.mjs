@@ -1219,21 +1219,44 @@ export function createUnifiedDiff(beforeText, afterText, { path = 'file', contex
     fullOps.push({ type: 'equal', line: a.lines[i], aLine: aLine++, bLine: bLine++ });
   }
 
-  // If the only change was a trailing newline difference on an otherwise identical last line,
-  // convert the final equal op into a delete+insert pair so unified diff represents it cleanly.
-  if (nlDiffers && fullOps.length > 0 && fullOps.at(-1).type === 'equal') {
-    const last = fullOps.pop();
-    fullOps.push({ type: 'delete', line: last.line, aLine: last.aLine, bLine: last.bLine });
-    fullOps.push({ type: 'insert', line: last.line, aLine: last.aLine + 1, bLine: last.bLine });
+  // Any equal op whose EOF newline status differs between a and b (e.g. "a" -> "a\nb\n",
+  // "a\nb\n" -> "a", or "a" -> "a\nb") is NOT equal in unified diff semantics — split it
+  // into delete+insert so `\ No newline at end of file` is emitted accurately.
+  const normalizedOps = [];
+  for (const op of fullOps) {
+    if (op.type === 'equal') {
+      const aNoNl = op.aLine === aLen && a.noTrailingNewline;
+      const bNoNl = op.bLine === bLen && b.noTrailingNewline;
+      if (aNoNl !== bNoNl) {
+        normalizedOps.push({ type: 'delete', line: op.line, aLine: op.aLine, bLine: op.bLine });
+        normalizedOps.push({ type: 'insert', line: op.line, aLine: op.aLine + 1, bLine: op.bLine });
+        continue;
+      }
+    }
+    normalizedOps.push(op);
+  }
+  for (let i = 0; i < normalizedOps.length; ) {
+    if (normalizedOps[i].type === 'equal') { i++; continue; }
+    let j = i;
+    while (j < normalizedOps.length && normalizedOps[j].type !== 'equal') j++;
+    const dels = [];
+    const ins = [];
+    for (let k = i; k < j; k++) {
+      if (normalizedOps[k].type === 'delete') dels.push(normalizedOps[k]);
+      else ins.push(normalizedOps[k]);
+    }
+    const ordered = [...dels, ...ins];
+    for (let k = 0; k < ordered.length; k++) normalizedOps[i + k] = ordered[k];
+    i = j;
   }
 
   // Locate changed op ranges and group into unified diff hunks.
   const changeIndices = [];
   let additions = 0;
   let deletions = 0;
-  for (let i = 0; i < fullOps.length; i++) {
-    if (fullOps[i].type === 'insert') { additions++; changeIndices.push(i); }
-    else if (fullOps[i].type === 'delete') { deletions++; changeIndices.push(i); }
+  for (let i = 0; i < normalizedOps.length; i++) {
+    if (normalizedOps[i].type === 'insert') { additions++; changeIndices.push(i); }
+    else if (normalizedOps[i].type === 'delete') { deletions++; changeIndices.push(i); }
   }
   if (!changeIndices.length) {
     return { diff: '', bytes: 0, truncated: false, additions: 0, deletions: 0 };
@@ -1241,10 +1264,10 @@ export function createUnifiedDiff(beforeText, afterText, { path = 'file', contex
 
   const hunks = [];
   let start = Math.max(0, changeIndices[0] - context);
-  let end = Math.min(fullOps.length - 1, changeIndices[0] + context);
+  let end = Math.min(normalizedOps.length - 1, changeIndices[0] + context);
   for (let idx = 1; idx < changeIndices.length; idx++) {
     const nextStart = Math.max(0, changeIndices[idx] - context);
-    const nextEnd = Math.min(fullOps.length - 1, changeIndices[idx] + context);
+    const nextEnd = Math.min(normalizedOps.length - 1, changeIndices[idx] + context);
     if (nextStart <= end + 1) {
       end = Math.max(end, nextEnd);
     } else {
@@ -1257,12 +1280,13 @@ export function createUnifiedDiff(beforeText, afterText, { path = 'file', contex
 
   const out = [`--- a/${safePath}`, `+++ b/${safePath}`];
   for (const [hStart, hEnd] of hunks) {
-    const slice = fullOps.slice(hStart, hEnd + 1);
+    const slice = normalizedOps.slice(hStart, hEnd + 1);
     const aCount = slice.filter(o => o.type !== 'insert').length;
     const bCount = slice.filter(o => o.type !== 'delete').length;
-    const first = slice[0];
-    const aStartLine = aCount === 0 ? Math.max(0, first.aLine - 1) : first.aLine;
-    const bStartLine = bCount === 0 ? Math.max(0, first.bLine - 1) : first.bLine;
+    const firstA = slice.find(o => o.type !== 'insert') || slice[0];
+    const firstB = slice.find(o => o.type !== 'delete') || slice[0];
+    const aStartLine = aCount === 0 ? Math.max(0, firstA.aLine - 1) : firstA.aLine;
+    const bStartLine = bCount === 0 ? Math.max(0, firstB.bLine - 1) : firstB.bLine;
     out.push(`@@ -${aStartLine},${aCount} +${bStartLine},${bCount} @@`);
     for (const op of slice) {
       if (op.type === 'equal') {
@@ -2869,7 +2893,7 @@ function partitionEventsBySession(events) {
   return buckets.filter(b => b.events.length > 0);
 }
 
-function convertGeminiContentsToTrainingMessages(contents, idPrefix = 'ctx') {
+function convertGeminiContentsToTrainingMessages(contents, idPrefix = 'ctx', { markAsRestored = true } = {}) {
   if (!Array.isArray(contents)) return [];
   const out = [];
   let syntheticSeq = 0;
@@ -2927,7 +2951,9 @@ function convertGeminiContentsToTrainingMessages(contents, idPrefix = 'ctx') {
       if (msg.finishReason) assistantMsg.finishReason = msg.finishReason;
       if (msg.truncated) assistantMsg.truncated = true;
       if (mappedCalls.length) assistantMsg.tool_calls = mappedCalls;
-      Object.defineProperty(assistantMsg, '_fromRestoredContext', { value: true, enumerable: false, configurable: true });
+      if (markAsRestored) {
+        Object.defineProperty(assistantMsg, '_fromRestoredContext', { value: true, enumerable: false, configurable: true });
+      }
       out.push(assistantMsg);
     }
   }
@@ -3005,6 +3031,19 @@ function toTrainingToolResult(data) {
         status: data.status === 'ok' ? 'running' : data.status,
         background: true,
         command: data.command ?? '',
+      };
+    }
+    if (data.status === 'error' &&
+        data.exitCode === undefined &&
+        data.signal === undefined &&
+        data.stdout === undefined &&
+        data.stderr === undefined &&
+        data.modelStdout === undefined &&
+        data.modelStderr === undefined &&
+        !data.timedOut) {
+      return {
+        error: data.error || 'Tool failed.',
+        ...(data.invalidArgsError ? { invalidArgsError: data.invalidArgsError } : {}),
       };
     }
     return {
@@ -3131,7 +3170,26 @@ function applyPrunedItemsToMessages(messages, prunedItems) {
     if (!item.response) continue;
     let targetMsg = null;
     if (item.toolCallId) {
-      targetMsg = messages.find(m => m.role === 'tool' && m.tool_call_id === item.toolCallId) || null;
+      const idMatches = messages.filter(m => m.role === 'tool' && m.tool_call_id === item.toolCallId);
+      if (idMatches.length === 1) {
+        targetMsg = idMatches[0];
+      } else if (idMatches.length > 1) {
+        if (Number.isInteger(item.toolOccurrenceIndex) && item.tool) {
+          let occ = 0;
+          for (const m of messages) {
+            if (m.role === 'tool' && m.name === item.tool) {
+              if (occ === item.toolOccurrenceIndex && m.tool_call_id === item.toolCallId) {
+                targetMsg = m;
+                break;
+              }
+              occ++;
+            }
+          }
+        }
+        if (!targetMsg) {
+          targetMsg = idMatches.find(m => !m._toolPrunedDone && !m._prunedApplied) || idMatches[0];
+        }
+      }
     }
     if (!targetMsg && Number.isInteger(item.toolOccurrenceIndex) && item.tool) {
       let occ = 0;
@@ -3146,16 +3204,27 @@ function applyPrunedItemsToMessages(messages, prunedItems) {
       }
     }
     if (!targetMsg && item.tool) {
-      targetMsg = messages.find(m => m.role === 'tool' && m.name === item.tool && !m._prunedApplied) || null;
+      targetMsg = messages.find(m => m.role === 'tool' && m.name === item.tool && !m._toolPrunedDone && !m._prunedApplied) || null;
     }
     if (targetMsg) {
       targetMsg.content = JSON.stringify(item.response);
       targetMsg._prunedApplied = true;
+      Object.defineProperty(targetMsg, '_toolPrunedDone', { value: true, enumerable: false, configurable: true });
     }
   }
   for (const m of messages) {
     delete m._prunedApplied;
     delete m._mediaPrunedApplied;
+  }
+}
+
+function hasValidToolCallJsonArgs(rawArgs) {
+  if (typeof rawArgs !== 'string') return false;
+  try {
+    const parsed = JSON.parse(rawArgs);
+    return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed));
+  } catch {
+    return false;
   }
 }
 
@@ -3165,6 +3234,8 @@ function validateTrajectoryMessages(messages, tracking) {
   let duplicateToolResults = 0;
   let missingToolResults = 0;
   let missingToolCallNames = 0;
+  let invalidToolCallArgs = 0;
+  let emptyAssistantReplies = 0;
   let hasRetainedSupervision = false;
 
   for (let i = 0; i < messages.length; i++) {
@@ -3175,17 +3246,26 @@ function validateTrajectoryMessages(messages, tracking) {
       const isRecallSummary = prev?.role === 'user' && prev.content === 'Recall the summary of our earlier conversation.' && !m.tool_calls?.length;
       const isUndoAck = prev?.role === 'user' && typeof prev.content === 'string' && prev.content.startsWith('[User ran /undo');
       const isRollbackNote = typeof m.content === 'string' && /^\[Previous turn (?:was cancelled|stopped after an error)/.test(m.content) && !m.tool_calls?.length;
-      const hasSubstantiveOutput = (typeof m.content === 'string' && m.content.trim().length > 0) ||
-        (Array.isArray(m.tool_calls) && m.tool_calls.length > 0);
-      if (!m._fromRestoredContext && !isRecallSummary && !isUndoAck && !isRollbackNote && hasSubstantiveOutput) {
-        hasRetainedSupervision = true;
+      const hasVisibleText = typeof m.content === 'string' && m.content.trim().length > 0;
+      const hasToolCalls = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+      const hasSubstantiveOutput = hasVisibleText || hasToolCalls;
+      if (!m._fromRestoredContext && !isRecallSummary && !isUndoAck && !isRollbackNote) {
+        if (hasSubstantiveOutput) {
+          hasRetainedSupervision = true;
+        }
+        if (!hasToolCalls && !hasVisibleText) {
+          emptyAssistantReplies++;
+        }
       }
-      if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      if (hasToolCalls) {
         const expectedCounts = new Map();
         const expectedNames = new Map();
         for (const tc of m.tool_calls) {
           const tcName = typeof tc?.function?.name === 'string' ? tc.function.name.trim() : '';
           if (!tcName) missingToolCallNames++;
+          if (tc?.invalidArgsError || !hasValidToolCallJsonArgs(tc?.function?.arguments)) {
+            invalidToolCallArgs++;
+          }
           if (!tc?.id) {
             missingToolResults++;
             continue;
@@ -3231,6 +3311,7 @@ function validateTrajectoryMessages(messages, tracking) {
   const totalDuplicateToolResults = Math.max(duplicateToolResults, tracking.duplicateToolResults || 0);
   const totalMissingToolResults = Math.max(missingToolResults, tracking.missingToolResults || 0);
   const totalMissingToolCallNames = Math.max(missingToolCallNames, tracking.missingToolCallNames || 0);
+  const totalInvalidToolCallArgs = Math.max(invalidToolCallArgs, tracking.invalidToolCallArgs || 0);
   const hasSequenceGap = Boolean(tracking.hasSequenceGap || tracking.missingSessionStart);
   const hadTornLines = Boolean(tracking.hadTornLines);
   const structurallyValid = orphanedToolResults === 0 &&
@@ -3238,6 +3319,8 @@ function validateTrajectoryMessages(messages, tracking) {
     totalDuplicateToolResults === 0 &&
     totalMissingToolResults === 0 &&
     totalMissingToolCallNames === 0 &&
+    totalInvalidToolCallArgs === 0 &&
+    emptyAssistantReplies === 0 &&
     !hasSequenceGap &&
     !hadTornLines;
   return {
@@ -3246,6 +3329,8 @@ function validateTrajectoryMessages(messages, tracking) {
     duplicateToolResults: totalDuplicateToolResults,
     missingToolResults: totalMissingToolResults,
     missingToolCallNames: totalMissingToolCallNames,
+    invalidToolCallArgs: totalInvalidToolCallArgs,
+    emptyAssistantReplies,
     hasSequenceGap,
     hadTornLines,
     hasRetainedSupervision,
@@ -3255,22 +3340,34 @@ function validateTrajectoryMessages(messages, tracking) {
 
 function computeTrajectorySignals(segment, tracking) {
   const structure = validateTrajectoryMessages(segment.messages || [], tracking);
-  const hasFileChanges = segment.stats.filesChanged > 0 || segment.fileChanges.length > 0 || segment.stats.editSuccesses > 0;
+  const hasAnyFileChanges = segment.stats.filesChanged > 0 ||
+    segment.fileChanges.some(fc => (Number(fc?.summary?.total) || fc?.files?.length || 0) > 0) ||
+    segment.stats.editSuccesses > 0;
+  const exactCompacted = tracking.exactRetainedMinSeq >= 0;
+  const hasRetainedFileChanges = exactCompacted
+    ? (tracking.lastEditSeq >= tracking.exactRetainedMinSeq && hasAnyFileChanges)
+    : hasAnyFileChanges;
+  const verificationRetained = exactCompacted
+    ? (tracking.lastVerificationSeq >= tracking.exactRetainedMinSeq)
+    : true;
+  const hasFileChanges = hasRetainedFileChanges;
   const verifiedAfterLastEdit = hasFileChanges
-    ? (tracking.lastVerificationSeq > tracking.lastEditSeq && tracking.lastVerificationPassed)
-    : tracking.lastVerificationPassed;
+    ? (verificationRetained && tracking.lastVerificationSeq > tracking.lastEditSeq && tracking.lastVerificationPassed)
+    : (verificationRetained && tracking.lastVerificationPassed);
   const firstTryEditRate = tracking.editAttempts > 0
     ? Number((tracking.editSuccesses / tracking.editAttempts).toFixed(3))
     : null;
   const reviewVerdicts = segment.reviews.map(r => r.verdict).filter(Boolean);
   const finalReviewVerdict = reviewVerdicts.length ? reviewVerdicts.at(-1) : null;
   const hasTrackedEdit = tracking.lastEditSeq >= 0;
+  const lgtmRetained = exactCompacted ? (tracking.lastLgtmSeq >= tracking.exactRetainedMinSeq) : true;
   const lgtmCoversLastEdit = !hasTrackedEdit
     ? true
     : tracking.lastLgtmHasExplicitCoverage
       ? (tracking.lastEditTurnId !== null && tracking.lastLgtmTurnIds.has(tracking.lastEditTurnId))
       : (tracking.lastLgtmEffectiveSeq > tracking.lastEditSeq);
   const lgtmAfterLastEdit = finalReviewVerdict === 'lgtm' &&
+    lgtmRetained &&
     (!hasFileChanges || (tracking.lastLgtmSeq > tracking.lastEditSeq && lgtmCoversLastEdit));
   const resolvedByReview = reviewVerdicts.includes('issues') && lgtmAfterLastEdit;
   const hadSteer = segment.stats.steers > 0;
@@ -3290,12 +3387,15 @@ function computeTrajectorySignals(segment, tracking) {
     duplicateToolCalls,
     duplicateToolResults,
     missingToolResults,
+    invalidToolCallArgs,
+    emptyAssistantReplies,
     hasSequenceGap,
     hadTornLines,
     hasRetainedSupervision,
     structurallyValid,
   } = structure;
   const hadSubagentTruncation = Boolean(tracking.hadSubagentTruncation);
+  const hadSubagentIncomplete = Boolean(tracking.hadSubagentIncomplete);
   const textOnlyComplete = !hasMultimodalInput &&
     !hasMultimodalObservation &&
     !hasTruncatedAuditObservation &&
@@ -3303,6 +3403,7 @@ function computeTrajectorySignals(segment, tracking) {
     !hadIncompleteTurn &&
     !missingResumedContext &&
     !hadSubagentTruncation &&
+    !hadSubagentIncomplete &&
     structurallyValid &&
     hasRetainedSupervision;
 
@@ -3318,6 +3419,7 @@ function computeTrajectorySignals(segment, tracking) {
     !hadDeclinedTool &&
     !hadTruncation &&
     !hadSubagentTruncation &&
+    !hadSubagentIncomplete &&
     !hadIncompleteTurn &&
     !hadAuditPause &&
     !missingResumedContext &&
@@ -3336,6 +3438,7 @@ function computeTrajectorySignals(segment, tracking) {
     hadDeclinedTool ||
     hadTruncation ||
     hadSubagentTruncation ||
+    hadSubagentIncomplete ||
     hadLoopGuard ||
     hadIncompleteTurn ||
     hadAuditPause ||
@@ -3367,10 +3470,13 @@ function computeTrajectorySignals(segment, tracking) {
     hasMultimodalObservation,
     hasTruncatedAuditObservation,
     hadSubagentTruncation,
+    hadSubagentIncomplete,
     orphanedToolResults,
     duplicateToolCalls,
     duplicateToolResults,
     missingToolResults,
+    invalidToolCallArgs,
+    emptyAssistantReplies,
     hasSequenceGap,
     hadTornLines,
     hasRetainedSupervision,
@@ -3476,15 +3582,25 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
   let activeTurnUserText = null;
   let lastCompletedToolRoundMsgLen = -1;
   let preTurnCheckpoint = null;
+  let preTurnExactRetainedMinSeq = -1;
   let lastCompletedToolRoundCheckpoint = null;
+
+  function stampEventSeq(msg, seq) {
+    if (msg && typeof msg === 'object' && typeof seq === 'number') {
+      Object.defineProperty(msg, '_eventSeq', { value: seq, enumerable: false, configurable: true });
+    }
+    return msg;
+  }
 
   function cloneReplayMessages(messages) {
     return messages.map(m => {
       const copy = { ...m };
       if (m._hasMediaObservation) Object.defineProperty(copy, '_hasMediaObservation', { value: true, enumerable: false, configurable: true, writable: true });
       if (m._mediaPrunedDone) Object.defineProperty(copy, '_mediaPrunedDone', { value: true, enumerable: false, configurable: true });
+      if (m._toolPrunedDone) Object.defineProperty(copy, '_toolPrunedDone', { value: true, enumerable: false, configurable: true });
       if (m._status) Object.defineProperty(copy, '_status', { value: m._status, enumerable: false, configurable: true });
       if (m._fromRestoredContext) Object.defineProperty(copy, '_fromRestoredContext', { value: true, enumerable: false, configurable: true });
+      if (typeof m._eventSeq === 'number') Object.defineProperty(copy, '_eventSeq', { value: m._eventSeq, enumerable: false, configurable: true });
       return copy;
     });
   }
@@ -3618,6 +3734,7 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
     activeTurnUserText = null;
     lastCompletedToolRoundMsgLen = -1;
     preTurnCheckpoint = null;
+    preTurnExactRetainedMinSeq = -1;
     lastCompletedToolRoundCheckpoint = null;
     tracking = {
       lastEditSeq: -1,
@@ -3638,11 +3755,14 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
       hasMultimodalObservation: false,
       hasTruncatedAuditObservation: false,
       hadSubagentTruncation: false,
+      hadSubagentIncomplete: false,
       orphanedToolResults: 0,
       duplicateToolCalls: 0,
       duplicateToolResults: 0,
       missingToolResults: 0,
       missingToolCallNames: 0,
+      invalidToolCallArgs: 0,
+      exactRetainedMinSeq: -1,
       missingSessionStart: false,
       hasSequenceGap: false,
       hadTornLines: fileHadTornLines,
@@ -3775,11 +3895,9 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
           tracking.hadAuditPause = true;
         }
         if (Array.isArray(data.restoredContents) && data.restoredContents.length) {
-          const restoredMsgs = convertGeminiContentsToTrainingMessages(data.restoredContents, 'resumed');
+          const restoredMsgs = convertGeminiContentsToTrainingMessages(data.restoredContents, 'resumed', { markAsRestored: true });
           recordConvertedTruncationStats(restoredMsgs);
-          if (exactContext) {
-            segment.messages.push(...restoredMsgs);
-          }
+          segment.messages.push(...restoredMsgs);
         } else if ((data.resumedFrom.turnsRestored ?? 1) > 0 || data.resumedFrom.hadSummary) {
           tracking.missingResumedContext = true;
         }
@@ -3810,10 +3928,14 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
 
     if (type === 'file.changes') {
       segment.stats.fileChangeEvents++;
+      const changedFilesCount = Number(data?.summary?.total) || (Array.isArray(data.files) ? data.files.length : 0);
       segment.stats.filesChanged += Number(data?.summary?.total) || 0;
-      tracking.lastEditSeq = eventSeq;
+      if (changedFilesCount > 0) {
+        tracking.lastEditSeq = eventSeq;
+        const editTurnId = event.turnId ?? activeTurnId;
+        tracking.lastEditTurnId = (typeof editTurnId === 'number' && Number.isFinite(editTurnId)) ? editTurnId : null;
+      }
       const editTurnId = event.turnId ?? activeTurnId;
-      tracking.lastEditTurnId = (typeof editTurnId === 'number' && Number.isFinite(editTurnId)) ? editTurnId : null;
       segment.fileChanges.push({
         ts: ts || null,
         turnId: editTurnId ?? null,
@@ -3863,22 +3985,39 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
         }
       }
       const subMessages = Array.isArray(data.messages) ? data.messages : [];
+      const subValidation = subMessages.length ? validateTrajectoryMessages(subMessages, {}) : { structurallyValid: true };
+      const subPendingCalls = Number(data.pendingCallsCount) || 0;
       const subTruncated = Boolean(data.truncated) ||
+        data.status === 'max_rounds' ||
+        subPendingCalls > 0 ||
         subMessages.some(m => m?.role === 'assistant' && (m?.truncated || (Array.isArray(m.tool_calls) && m.tool_calls.some(tc => tc?.rawTruncated))));
+      const subIncomplete = subTruncated ||
+        data.status === 'error' ||
+        data.status === 'cancelled' ||
+        !subValidation.structurallyValid;
       if (subTruncated) tracking.hadSubagentTruncation = true;
+      if (subIncomplete) tracking.hadSubagentIncomplete = true;
+      const subTurnId = event.turnId ?? activeTurnId ?? 0;
+      const subRound = event.round ?? 0;
+      const subCallIndex = event.callIndex ?? null;
+      const resolvedParentCallId = data.parentCallId ||
+        (subCallIndex !== null ? callIdMap.get(`${subTurnId}:${subRound}:${subCallIndex}`) : null) ||
+        null;
       segment.subagentTraces.push({
         ts: ts || null,
         turnId: event.turnId ?? null,
         round: event.round ?? null,
-        parentCallId: data.parentCallId || null,
+        callIndex: subCallIndex,
+        parentCallId: resolvedParentCallId,
         tool: data.tool || 'delegate_explore',
         model: data.model || null,
         question: data.question || '',
         path: data.path || '.',
         status: data.status || 'completed',
         ...(data.error ? { error: data.error } : {}),
-        ...(data.pendingCallsCount ? { pendingCallsCount: data.pendingCallsCount } : {}),
+        ...(subPendingCalls ? { pendingCallsCount: subPendingCalls } : {}),
         ...(subTruncated ? { truncated: true } : {}),
+        ...(subIncomplete ? { incomplete: true } : {}),
         rounds: data.rounds ?? 0,
         toolCalls: data.toolCalls ?? 0,
         durationMs: data.durationMs ?? null,
@@ -3943,12 +4082,10 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
           tracking.hadAuditPause = true;
         }
         if (Array.isArray(data.restoredContents) && data.restoredContents.length) {
-          const restoredMsgs = convertGeminiContentsToTrainingMessages(data.restoredContents, 'resumed');
+          const restoredMsgs = convertGeminiContentsToTrainingMessages(data.restoredContents, 'resumed', { markAsRestored: true });
           recordConvertedTruncationStats(restoredMsgs);
-          if (exactContext) {
-            segment.messages.push(...restoredMsgs);
-          }
-        } else if (data.resumedFrom && ((data.resumedFrom.turnsRestored ?? 0) > 0 || data.resumedFrom.hadSummary) && (!Array.isArray(data.restoredContents) || !data.restoredContents.length)) {
+          segment.messages.push(...restoredMsgs);
+        } else if (data.resumedFrom && ((data.resumedFrom.turnsRestored ?? 1) > 0 || data.resumedFrom.hadSummary) && (!Array.isArray(data.restoredContents) || !data.restoredContents.length)) {
           tracking.missingResumedContext = true;
         }
       } else {
@@ -3997,10 +4134,27 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
         ...(pausedOmitted ? { pausedContentOmitted: true } : {}),
       });
       const keptMsgs = Array.isArray(data.keptMessages) && data.keptMessages.length
-        ? convertGeminiContentsToTrainingMessages(data.keptMessages, 'kept')
+        ? convertGeminiContentsToTrainingMessages(data.keptMessages, 'kept', { markAsRestored: false })
         : null;
       if (keptMsgs) recordConvertedTruncationStats(keptMsgs);
       if (exactContext && (pausedOmitted || (typeof data.summary === 'string' && data.summary.trim()))) {
+        const prevNonSys = segment.messages[0]?.role === 'system' ? segment.messages.slice(1) : segment.messages;
+        if (keptMsgs) {
+          const offset = prevNonSys.length - keptMsgs.length;
+          for (let k = 0; k < keptMsgs.length; k++) {
+            const prevMatch = offset + k >= 0 && offset + k < prevNonSys.length ? prevNonSys[offset + k] : null;
+            if (prevMatch && prevMatch.role === keptMsgs[k].role) {
+              if (prevMatch._fromRestoredContext) {
+                Object.defineProperty(keptMsgs[k], '_fromRestoredContext', { value: true, enumerable: false, configurable: true });
+              }
+              if (typeof prevMatch._eventSeq === 'number') {
+                stampEventSeq(keptMsgs[k], prevMatch._eventSeq);
+              }
+            } else if (segment.stats.turns === 0) {
+              Object.defineProperty(keptMsgs[k], '_fromRestoredContext', { value: true, enumerable: false, configurable: true });
+            }
+          }
+        }
         const nextMsgs = [];
         if (sessionMeta.systemInstruction) {
           nextMsgs.push({ role: 'system', content: sessionMeta.systemInstruction });
@@ -4015,6 +4169,16 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
           // Backwards-compatible preservation of active turn messages for older logs lacking keptMessages.
           nextMsgs.push(...segment.messages.slice(activeTurnStartMsgIdx));
         }
+        let retainedMinSeq = Infinity;
+        for (const m of nextMsgs) {
+          if (m && !m._fromRestoredContext && typeof m._eventSeq === 'number') {
+            if (m._eventSeq < retainedMinSeq) retainedMinSeq = m._eventSeq;
+          }
+        }
+        tracking.exactRetainedMinSeq = Math.max(
+          tracking.exactRetainedMinSeq,
+          Number.isFinite(retainedMinSeq) ? retainedMinSeq : eventSeq,
+        );
         segment.messages = nextMsgs;
         if (activeTurnStartMsgIdx >= 0 && activeTurnUserText !== null) {
           let foundIdx = -1;
@@ -4040,6 +4204,7 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
       flushPendingRoundTools();
       if (exactContext) {
         preTurnCheckpoint = cloneReplayMessages(segment.messages);
+        preTurnExactRetainedMinSeq = tracking.exactRetainedMinSeq;
         lastCompletedToolRoundCheckpoint = null;
       }
       if (event.turnId !== undefined && !segment.turnIds.includes(event.turnId)) {
@@ -4055,12 +4220,12 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
       activeTurnStartMsgIdx = segment.messages.length;
       activeTurnUserText = userPartsToText(parts);
       lastCompletedToolRoundMsgLen = -1;
-      segment.messages.push({
+      segment.messages.push(stampEventSeq({
         role: 'user',
         content: activeTurnUserText,
         ...(data.inputSource ? { inputSource: data.inputSource } : {}),
         ...(data.hasMultimodalInput || parts.some(p => p?.inlineData) ? { hasMultimodalInput: true } : {}),
-      });
+      }, eventSeq));
       continue;
     }
 
@@ -4073,11 +4238,11 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
       if (notes.length) {
         const atCompletedToolRoundEnd = lastCompletedToolRoundMsgLen > 0 && lastCompletedToolRoundMsgLen === segment.messages.length;
         segment.stats.steers += notes.length;
-        segment.messages.push({
+        segment.messages.push(stampEventSeq({
           role: 'user',
           content: notes.map(n => `[Mid-turn user steering]: ${n}`).join('\n'),
           steered: true,
-        });
+        }, eventSeq));
         if (atCompletedToolRoundEnd) {
           lastCompletedToolRoundMsgLen = segment.messages.length;
           if (exactContext) {
@@ -4191,12 +4356,17 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
           } else {
             expectedRoundCallNames.set(id, callName);
           }
+          const rawArgStr = call.rawArgs !== undefined ? String(call.rawArgs) : JSON.stringify(call.args ?? {});
+          if (call.invalidArgsError || !hasValidToolCallJsonArgs(rawArgStr)) {
+            roundHadStructuralError = true;
+            if (tracking) tracking.invalidToolCallArgs++;
+          }
           return {
             id,
             type: 'function',
             function: {
               name: call.name,
-              arguments: call.rawArgs !== undefined ? String(call.rawArgs) : JSON.stringify(call.args ?? {}),
+              arguments: rawArgStr,
             },
             ...(call.invalidArgsError ? { invalidArgsError: call.invalidArgsError } : {}),
             ...(call.rawTruncated ? { rawTruncated: true } : {}),
@@ -4210,7 +4380,7 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
         expectedRoundHadDuplicateIds = false;
         roundHadStructuralError = false;
       }
-      segment.messages.push(msg);
+      segment.messages.push(stampEventSeq(msg, eventSeq));
       continue;
     }
 
@@ -4257,6 +4427,9 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
       }
       if (data.auditContentTruncated || data.result?.auditContentTruncated || data.result?.auditTruncated) {
         tracking.hasTruncatedAuditObservation = true;
+      }
+      if (data.invalidArgsError) {
+        tracking.invalidToolCallArgs++;
       }
       if (data.status === 'declined') {
         segment.stats.declinedToolCalls++;
@@ -4306,12 +4479,12 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
           }
         }
       }
-      const toolMsg = {
+      const toolMsg = stampEventSeq({
         role: 'tool',
         tool_call_id: callId,
         name: data.tool || 'unknown',
         content: JSON.stringify(toTrainingToolResult(data)),
-      };
+      }, eventSeq);
       if (data.media === true || data.hasMultimodalObservation) {
         Object.defineProperty(toolMsg, '_hasMediaObservation', { value: true, enumerable: false, configurable: true, writable: true });
       }
@@ -4350,6 +4523,7 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
             segment.messages.push({ role: 'assistant', content: note });
           } else if (preTurnCheckpoint !== null) {
             segment.messages = cloneReplayMessages(preTurnCheckpoint);
+            tracking.exactRetainedMinSeq = preTurnExactRetainedMinSeq;
           } else if (activeTurnStartMsgIdx >= 0) {
             segment.messages = segment.messages.slice(0, activeTurnStartMsgIdx);
           }
@@ -4360,6 +4534,7 @@ function buildTrajectoriesForSession(events, { contextMode = 'full', tornLines =
       activeTurnUserText = null;
       lastCompletedToolRoundMsgLen = -1;
       preTurnCheckpoint = null;
+      preTurnExactRetainedMinSeq = -1;
       lastCompletedToolRoundCheckpoint = null;
       continue;
     }
@@ -4456,6 +4631,11 @@ export function buildTrajectories(events, options = {}) {
   return all;
 }
 
+function isVisibleForRound(entryRound, stepRound, stepHasRound) {
+  if (!stepHasRound || entryRound === null || entryRound === undefined) return true;
+  return entryRound < stepRound;
+}
+
 function buildShellStepsForSession(events) {
   const steps = [];
   let sessionId = null;
@@ -4464,6 +4644,7 @@ function buildShellStepsForSession(events) {
   let environment = null;
   let model = null;
   const turns = new Map();
+  const callsByKey = new Map();
   const approvals = new Map();
   const roundReasoning = new Map();
   const stepsByKey = new Map();
@@ -4515,16 +4696,21 @@ function buildShellStepsForSession(events) {
     if (type === 'turn.steer') {
       const turn = turns.get(resolvedTurnKey);
       const notes = Array.isArray(data.notes) ? data.notes.map(String).filter(Boolean) : [];
-      if (turn && notes.length) turn.steers.push(...notes);
+      const steerRound = typeof event.round === 'number' && Number.isFinite(event.round) ? event.round : null;
+      if (turn && notes.length) {
+        for (const note of notes) turn.steers.push({ text: note, round: steerRound });
+      }
       continue;
     }
 
     if (type === 'tool.result' && data.tool === 'ask_user' && data.status === 'ok') {
       const turn = turns.get(resolvedTurnKey);
+      const askRound = typeof event.round === 'number' && Number.isFinite(event.round) ? event.round : null;
       if (turn && data.result?.answer) {
         turn.clarifications.push({
           question: data.question || data.result?.question || '',
           answer: String(data.result.answer),
+          round: askRound,
         });
       }
       continue;
@@ -4536,6 +4722,20 @@ function buildShellStepsForSession(events) {
         thoughts: typeof data.thoughts === 'string' ? data.thoughts : '',
         text: typeof data.text === 'string' ? data.text : '',
       });
+      if (Array.isArray(data.toolCalls)) {
+        data.toolCalls.forEach((call, idx) => {
+          if (call?.name === 'shell') {
+            const key = `${resolvedTurnKey}:${round}:${idx}`;
+            if (!callsByKey.has(key)) callsByKey.set(key, { args: call.args ?? {} });
+          }
+        });
+      }
+      continue;
+    }
+
+    if (type === 'tool.call' && data.tool === 'shell') {
+      const key = `${resolvedTurnKey}:${event.round ?? 0}:${event.callIndex ?? 0}`;
+      callsByKey.set(key, { args: data.args ?? {} });
       continue;
     }
 
@@ -4567,17 +4767,30 @@ function buildShellStepsForSession(events) {
 
     if (type === 'tool.result' && data.tool === 'shell') {
       const turnId = event.turnId ?? activeTurnId ?? 0;
-      const round = event.round ?? 0;
+      const hasRound = typeof event.round === 'number' && Number.isFinite(event.round);
+      const round = hasRound ? event.round : 0;
       const callIndex = event.callIndex ?? 0;
       const stepKey = `${resolvedTurnKey}:${round}:${callIndex}`;
       const turn = turns.get(resolvedTurnKey) || { turnId, userGoal: '', steers: [], clarifications: [], priorCommands: [] };
       const reason = roundReasoning.get(`${resolvedTurnKey}:${round}`) || { thoughts: '', text: '' };
+      const callInfo = callsByKey.get(stepKey) || null;
       const approval = approvals.get(stepKey) || null;
+      const visibleSteers = turn.steers
+        .filter(s => isVisibleForRound(s.round, round, hasRound))
+        .map(s => s.text);
+      const visibleClarifications = turn.clarifications
+        .filter(c => isVisibleForRound(c.round, round, hasRound))
+        .map(({ question, answer }) => ({ question, answer }));
+      const visiblePriorCommands = turn.priorCommands
+        .filter(item => isVisibleForRound(item.round, round, hasRound))
+        .map(({ command, exitCode, status }) => ({ command, exitCode, status }));
       const goalParts = [
         turn.userGoal,
-        ...turn.steers.map(s => `[Mid-turn user steering]: ${s}`),
-        ...turn.clarifications.map(c => `[User answer to "${c.question}"]: ${c.answer}`),
+        ...visibleSteers.map(s => `[Mid-turn user steering]: ${s}`),
+        ...visibleClarifications.map(c => `[User answer to "${c.question}"]: ${c.answer}`),
       ].filter(Boolean);
+      const resolvedCommand = data.command ?? data.args?.command ?? callInfo?.args?.command ?? '';
+      const resolvedCwd = data.cwd ?? data.args?.cwd ?? callInfo?.args?.cwd ?? environment?.workspace ?? null;
 
       const step = {
         schema: shellStepSchemaVersion,
@@ -4591,13 +4804,13 @@ function buildShellStepsForSession(events) {
         model,
         environment,
         userGoal: goalParts.join('\n'),
-        ...(turn.steers.length ? { steers: [...turn.steers] } : {}),
-        ...(turn.clarifications.length ? { clarifications: turn.clarifications.map(c => ({ ...c })) } : {}),
+        ...(visibleSteers.length ? { steers: visibleSteers } : {}),
+        ...(visibleClarifications.length ? { clarifications: visibleClarifications } : {}),
         reasoning: reason.thoughts,
         assistantMessage: reason.text,
-        priorCommands: turn.priorCommands.map(item => ({ ...item })),
-        command: data.command ?? '',
-        cwd: data.cwd ?? environment?.workspace ?? null,
+        priorCommands: visiblePriorCommands,
+        command: resolvedCommand,
+        cwd: resolvedCwd,
         background: Boolean(data.background),
         approval: approval?.decision ?? null,
         approvalDurationMs: approval?.durationMs ?? null,
@@ -4624,6 +4837,7 @@ function buildShellStepsForSession(events) {
           command: step.command,
           exitCode: step.exitCode,
           status: step.status,
+          round: hasRound ? round : null,
         });
       }
       continue;
@@ -4702,7 +4916,7 @@ function buildEditStepsForSession(events) {
         userGoal: userPartsToText(data.parts),
         steers: [],
         clarifications: [],
-        failedPaths: new Set(),
+        failedPaths: new Map(),
       });
       continue;
     }
@@ -4715,15 +4929,20 @@ function buildEditStepsForSession(events) {
     if (type === 'turn.steer') {
       const turn = turns.get(resolvedTurnKey);
       const notes = Array.isArray(data.notes) ? data.notes.map(String).filter(Boolean) : [];
-      if (turn && notes.length) turn.steers.push(...notes);
+      const steerRound = typeof event.round === 'number' && Number.isFinite(event.round) ? event.round : null;
+      if (turn && notes.length) {
+        for (const note of notes) turn.steers.push({ text: note, round: steerRound });
+      }
       continue;
     }
     if (type === 'tool.result' && data.tool === 'ask_user' && data.status === 'ok') {
       const turn = turns.get(resolvedTurnKey);
+      const askRound = typeof event.round === 'number' && Number.isFinite(event.round) ? event.round : null;
       if (turn && data.result?.answer) {
         turn.clarifications.push({
           question: data.question || data.result?.question || '',
           answer: String(data.result.answer),
+          round: askRound,
         });
       }
       continue;
@@ -4734,6 +4953,14 @@ function buildEditStepsForSession(events) {
         thoughts: typeof data.thoughts === 'string' ? data.thoughts : '',
         text: typeof data.text === 'string' ? data.text : '',
       });
+      if (Array.isArray(data.toolCalls)) {
+        data.toolCalls.forEach((call, idx) => {
+          if (editToolNames.has(call?.name)) {
+            const key = `${resolvedTurnKey}:${round}:${idx}`;
+            if (!callsByKey.has(key)) callsByKey.set(key, { tool: call.name, args: call.args ?? {} });
+          }
+        });
+      }
       continue;
     }
     if (type === 'tool.call' && editToolNames.has(data.tool)) {
@@ -4762,22 +4989,37 @@ function buildEditStepsForSession(events) {
     }
     if (type === 'tool.result' && editToolNames.has(data.tool)) {
       const turnId = event.turnId ?? activeTurnId ?? 0;
-      const round = event.round ?? 0;
+      const hasRound = typeof event.round === 'number' && Number.isFinite(event.round);
+      const round = hasRound ? event.round : 0;
       const callIndex = event.callIndex ?? 0;
       const key = `${resolvedTurnKey}:${round}:${callIndex}`;
-      const turn = turns.get(resolvedTurnKey) || { turnId, userGoal: '', steers: [], clarifications: [], failedPaths: new Set() };
+      const turn = turns.get(resolvedTurnKey) || { turnId, userGoal: '', steers: [], clarifications: [], failedPaths: new Map() };
       const reason = roundReasoning.get(`${resolvedTurnKey}:${round}`) || { thoughts: '', text: '' };
       const callInfo = callsByKey.get(key) || { tool: data.tool, args: data.args ?? {} };
       const approval = approvals.get(key) || null;
       const targetPath = data.path || callInfo.args?.path || callInfo.args?.to || null;
       const skipped = data.status === 'skipped';
       const succeeded = data.status === 'ok';
-      const firstTry = targetPath ? !turn.failedPaths.has(targetPath) : true;
-      if (!succeeded && !skipped && targetPath) turn.failedPaths.add(targetPath);
+      const prevFailedRound = targetPath && turn.failedPaths.has(targetPath) ? turn.failedPaths.get(targetPath) : undefined;
+      const firstTry = targetPath
+        ? (prevFailedRound === undefined || !isVisibleForRound(prevFailedRound, round, hasRound))
+        : true;
+      if (!succeeded && !skipped && targetPath) {
+        const failRound = hasRound ? round : null;
+        if (prevFailedRound === undefined || (failRound !== null && (prevFailedRound === null || failRound < prevFailedRound))) {
+          turn.failedPaths.set(targetPath, failRound);
+        }
+      }
+      const visibleSteers = turn.steers
+        .filter(s => isVisibleForRound(s.round, round, hasRound))
+        .map(s => s.text);
+      const visibleClarifications = turn.clarifications
+        .filter(c => isVisibleForRound(c.round, round, hasRound))
+        .map(({ question, answer }) => ({ question, answer }));
       const goalParts = [
         turn.userGoal,
-        ...turn.steers.map(s => `[Mid-turn user steering]: ${s}`),
-        ...turn.clarifications.map(c => `[User answer to "${c.question}"]: ${c.answer}`),
+        ...visibleSteers.map(s => `[Mid-turn user steering]: ${s}`),
+        ...visibleClarifications.map(c => `[User answer to "${c.question}"]: ${c.answer}`),
       ].filter(Boolean);
 
       const step = {
@@ -4792,8 +5034,8 @@ function buildEditStepsForSession(events) {
         model,
         environment,
         userGoal: goalParts.join('\n'),
-        ...(turn.steers.length ? { steers: [...turn.steers] } : {}),
-        ...(turn.clarifications.length ? { clarifications: turn.clarifications.map(c => ({ ...c })) } : {}),
+        ...(visibleSteers.length ? { steers: visibleSteers } : {}),
+        ...(visibleClarifications.length ? { clarifications: visibleClarifications } : {}),
         reasoning: reason.thoughts,
         assistantMessage: reason.text,
         tool: data.tool,
@@ -4850,6 +5092,107 @@ const preferenceStopwords = new Set([
 
 const explicitUndoRetryPattern = /\b(?:retry|try\s+again|redo|re-do|fix\s+(?:it|that|this)(?:\s+(?:again|differently|properly|instead))?|same\s+file|that\s+change|different\s+approach|do\s+it\s+again|previous\s+change|instead\s+of\s+(?:that|editing|changing|using)|after\s+(?:the\s+)?undo|since\s+i\s+undid)\b/i;
 
+const explicitReviewResolutionPattern = /\b(?:review(?:er)?|feedback|critique|codex|claude|issue|issues|suggestion|suggestions|finding|findings|address(?:ed|ing)?\s+(?:the\s+)?(?:review|feedback|comment|issue)|fix(?:ed|ing)?\s+(?:the\s+)?(?:review|issue|bug|comment))\b/i;
+
+const reviewBoilerplateStopwords = new Set(['verdict', 'issues', 'issue', 'suggestions', 'suggestion', 'lgtm', 'review', 'reviewer']);
+
+const additiveSteerPattern = /^\s*(?:also|and(?:\s+also)?|plus|in\s+addition|additionally|while\s+you(?:'re|\s+are)\s+at\s+it|next|then|after\s+that|once\s+done|oh\s+and|btw|by\s+the\s+way|please\s+also|remember\s+to|make\s+sure\s+to\s+also|(?:don'?t|do\s+not)\s+forget\b)\b/i;
+
+const correctiveSteerPattern = /\b(?:stop|wait|no\b|don'?t(?!\s+forget)|do\s+not(?!\s+forget)|never|avoid|instead|wrong|incorrect|revert|undo|cancel|skip|drop|remove|keep\s+it|too\s+(?:much|big|complex|verbose)|not\s+that|actually\s+(?:use|do|keep|don'?t|make)|change\s+(?:that|it|approach)|switch\s+to|prefer|rather\s+than|minimal)\b/i;
+
+function classifySteerIntent(steerText) {
+  const text = String(steerText || '').trim();
+  if (!text) return { emit: false, intent: 'empty', confidence: 'none' };
+  const isAdditive = additiveSteerPattern.test(text);
+  const isCorrective = correctiveSteerPattern.test(text);
+  if (isAdditive && !isCorrective) {
+    return { emit: false, intent: 'additive', confidence: 'none' };
+  }
+  if (isCorrective) {
+    return { emit: true, intent: 'corrective', confidence: 'high' };
+  }
+  return { emit: true, intent: 'guidance', confidence: 'medium' };
+}
+
+function extractTurnDiffInfoByPath(turn) {
+  const byPath = new Map();
+  const addDiff = (path, diffText) => {
+    if (!path || typeof diffText !== 'string' || !diffText.trim()) return;
+    const key = String(path);
+    let entry = byPath.get(key);
+    if (!entry) {
+      entry = { ranges: [], tokens: new Set() };
+      byPath.set(key, entry);
+    }
+    for (const m of diffText.matchAll(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/gm)) {
+      const aStart = Number(m[1]);
+      const aCount = m[2] !== undefined ? Number(m[2]) : 1;
+      const aEnd = aStart + Math.max(0, aCount - 1);
+      entry.ranges.push([aStart, aEnd]);
+    }
+    for (const line of diffText.split('\n')) {
+      if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
+        for (const tm of line.slice(1).toLowerCase().matchAll(/[a-z_][a-z0-9_]{2,}/g)) {
+          if (!preferenceStopwords.has(tm[0])) entry.tokens.add(tm[0]);
+        }
+      }
+    }
+  };
+  for (const f of turn?.netPatch?.files || []) {
+    if (f?.path && f?.diff) addDiff(f.path, f.diff);
+  }
+  for (const fc of turn?.fileChanges || []) {
+    for (const f of fc?.files || []) {
+      if (f?.path && f?.diff) addDiff(f.path, f.diff);
+    }
+  }
+  return byPath;
+}
+
+function compareSharedFileEditRegions(turnA, turnB, sharedFiles) {
+  const infoA = extractTurnDiffInfoByPath(turnA);
+  const infoB = extractTurnDiffInfoByPath(turnB);
+  let sawComparable = false;
+  for (const filePath of sharedFiles) {
+    const a = infoA.get(filePath);
+    const b = infoB.get(filePath);
+    if (!a || !b) continue;
+    if (a.ranges.length && b.ranges.length) {
+      sawComparable = true;
+      for (const [aStart, aEnd] of a.ranges) {
+        for (const [bStart, bEnd] of b.ranges) {
+          if (aStart <= bEnd + 3 && bStart <= aEnd + 3) return true;
+        }
+      }
+    } else if (a.tokens.size && b.tokens.size) {
+      sawComparable = true;
+      for (const t of a.tokens) {
+        if (b.tokens.has(t)) return true;
+      }
+    }
+  }
+  return sawComparable ? false : null;
+}
+
+function buildPathWordSet(paths) {
+  const set = new Set();
+  for (const p of paths) {
+    const norm = String(p || '').toLowerCase();
+    if (!norm) continue;
+    set.add(norm);
+    const base = basename(norm);
+    if (base) {
+      set.add(base);
+      const ext = extname(base);
+      if (ext && base.length > ext.length) set.add(base.slice(0, -ext.length));
+    }
+    for (const part of norm.split(/[\\/._-]+/)) {
+      if (part.length >= 3) set.add(part);
+    }
+  }
+  return set;
+}
+
 function extractTurnMutatedPaths(turn, extraFiles = []) {
   const paths = new Set();
   for (const f of extraFiles || []) {
@@ -4903,16 +5246,33 @@ function matchUndoRetryLineage(undoneTurn, candidateTurn, undoEvent) {
   const candidateMutatedPaths = extractTurnMutatedPaths(candidateTurn);
   const sharedFiles = [...rejectedPaths].filter(p => candidateMutatedPaths.has(p));
   const candidateHasEdits = candidateMutatedPaths.size > 0;
-  if (sharedFiles.length > 0) {
-    return { matched: true, reason: 'shared_files', sharedFiles, confidence: 'high' };
-  }
   const candPromptLower = String(candidateTurn?.userPrompt || '').toLowerCase();
   const explicitRetry = explicitUndoRetryPattern.test(candPromptLower);
   const rejWords = extractPromptKeywords(undoneTurn?.userPrompt);
   const candWords = extractPromptKeywords(candidateTurn?.userPrompt);
   let overlap = 0;
+  const sharedPathWords = buildPathWordSet(sharedFiles);
+  let nonPathOverlap = 0;
   for (const w of candWords) {
-    if (rejWords.has(w)) overlap++;
+    if (rejWords.has(w)) {
+      overlap++;
+      if (!sharedPathWords.has(w)) nonPathOverlap++;
+    }
+  }
+  if (sharedFiles.length > 0) {
+    const regionOverlap = compareSharedFileEditRegions(undoneTurn, candidateTurn, sharedFiles);
+    if (explicitRetry || nonPathOverlap >= 1 || regionOverlap === true) {
+      return { matched: true, reason: 'shared_files', sharedFiles, confidence: 'high' };
+    }
+    if (regionOverlap === false) {
+      return { matched: false, reason: 'disjoint_section_same_file', sharedFiles, confidence: 'none' };
+    }
+    const rejTopicCount = [...rejWords].filter(w => !sharedPathWords.has(w)).length;
+    const candTopicCount = [...candWords].filter(w => !sharedPathWords.has(w)).length;
+    if (rejTopicCount >= 2 && candTopicCount >= 2) {
+      return { matched: false, reason: 'unrelated_same_file', sharedFiles, confidence: 'none' };
+    }
+    return { matched: true, reason: 'shared_files', sharedFiles, confidence: 'medium' };
   }
   const mentionsUndonePath = [...rejectedPaths].some(p => {
     const norm = p.toLowerCase();
@@ -4931,6 +5291,54 @@ function matchUndoRetryLineage(undoneTurn, candidateTurn, undoEvent) {
     return { matched: true, reason: 'prompt_overlap_edit', sharedFiles: [], confidence: 'medium' };
   }
   return { matched: false, reason: 'unrelated_followup', sharedFiles: [], confidence: 'none' };
+}
+
+function matchReviewerResolutionLineage(rev, rejectedTurn, chosenTurn) {
+  const rejectedPaths = extractTurnMutatedPaths(rejectedTurn);
+  const chosenPaths = extractTurnMutatedPaths(chosenTurn);
+  const sharedFiles = [...rejectedPaths].filter(p => chosenPaths.has(p));
+  const chosenPromptLower = String(chosenTurn?.userPrompt || '').toLowerCase();
+  const explicitReviewFix = explicitReviewResolutionPattern.test(chosenPromptLower);
+  const rejWords = extractPromptKeywords(rejectedTurn?.userPrompt);
+  const chosenWords = extractPromptKeywords(chosenTurn?.userPrompt);
+  const critiqueWords = new Set(
+    [...extractPromptKeywords(rev?.text)].filter(w => !reviewBoilerplateStopwords.has(w)),
+  );
+  let critiqueOverlap = 0;
+  let promptOverlap = 0;
+  const sharedPathWords = buildPathWordSet(sharedFiles);
+  let nonPathPromptOverlap = 0;
+  for (const w of chosenWords) {
+    if (critiqueWords.has(w)) critiqueOverlap++;
+    if (rejWords.has(w)) {
+      promptOverlap++;
+      if (!sharedPathWords.has(w)) nonPathPromptOverlap++;
+    }
+  }
+  const mentionsRejectedPath = [...rejectedPaths].some(p => {
+    const norm = p.toLowerCase();
+    const base = basename(p).toLowerCase();
+    return (norm && chosenPromptLower.includes(norm)) || (base.length >= 3 && chosenPromptLower.includes(base));
+  });
+  if (sharedFiles.length > 0) {
+    const regionOverlap = compareSharedFileEditRegions(rejectedTurn, chosenTurn, sharedFiles);
+    if (explicitReviewFix || critiqueOverlap >= 1 || nonPathPromptOverlap >= 1 || regionOverlap !== false) {
+      return { matched: true, reason: 'reviewer_lgtm_resolution', sharedFiles, confidence: 'high' };
+    }
+    return { matched: false, reason: 'unrelated_reviewer_turn', sharedFiles, confidence: 'none' };
+  }
+  if (explicitReviewFix && (critiqueOverlap >= 1 || promptOverlap >= 1 || mentionsRejectedPath || chosenPaths.size > 0)) {
+    return {
+      matched: true,
+      reason: 'reviewer_lgtm_resolution',
+      sharedFiles: [],
+      confidence: (critiqueOverlap >= 1 || mentionsRejectedPath) ? 'high' : 'medium',
+    };
+  }
+  if (critiqueOverlap >= 2 || (chosenPaths.size > 0 && (critiqueOverlap >= 1 || promptOverlap >= 2 || mentionsRejectedPath))) {
+    return { matched: true, reason: 'reviewer_prompt_resolution', sharedFiles: [], confidence: 'medium' };
+  }
+  return { matched: false, reason: 'unrelated_reviewer_turn', sharedFiles: [], confidence: 'none' };
 }
 
 function buildPreferencePairsForSession(events) {
@@ -5034,6 +5442,8 @@ function buildPreferencePairsForSession(events) {
       const chosenTurn = chosenTurnId != null ? turns.get(chosenTurnId) : null;
       if (!rejectedTurn || !chosenTurn || rejectedTurnId === chosenTurnId) continue;
       if (chosenTurn.startSeq <= rev.seq || chosenTurn.status !== 'completed' || chosenTurn.truncated || rejectedTurn.hadAuditPause || chosenTurn.hadAuditPause) continue;
+      const revLineage = matchReviewerResolutionLineage(rev, rejectedTurn, chosenTurn);
+      if (!revLineage.matched) continue;
       pairs.push({
         schema: preferencePairSchemaVersion,
         source: 'reviewer_loop',
@@ -5047,7 +5457,11 @@ function buildPreferencePairsForSession(events) {
         critique: rev.text,
         critiqueBackend: rev.backend,
         critiqueVerdict: rev.verdict,
-        lineage: { reason: 'reviewer_lgtm_resolution', confidence: 'high' },
+        lineage: {
+          reason: revLineage.reason,
+          ...(revLineage.sharedFiles.length ? { sharedFiles: revLineage.sharedFiles } : {}),
+          confidence: revLineage.confidence,
+        },
         rejected: {
           turnId: rejectedTurn.turnId,
           reply: rejectedTurn.finalReply,
@@ -5067,12 +5481,34 @@ function buildPreferencePairsForSession(events) {
 
     // 2. Human mid-turn /steer & interactive declined-approval pairs.
     const toolCategory = t => (t === 'shell' ? 'shell' : editToolNames.has(t) ? 'edit' : String(t || ''));
+    const resolveCallArgs = (turn, call) => {
+      const byId = call.callId ? turn.callsById.get(call.callId) : null;
+      const byKey = turn.callsByKey.get(`${call.round ?? 0}:${call.callIndex ?? 0}`) || null;
+      const info = byId || byKey;
+      return info && info.args && typeof info.args === 'object' ? { ...info.args } : null;
+    };
+    const resolveCallResult = (turn, call) => {
+      const byId = call.callId ? turn.resultsById.get(call.callId) : null;
+      const byKey = turn.resultsByKey.get(`${call.round ?? 0}:${call.callIndex ?? 0}`) || null;
+      return byId || byKey || null;
+    };
+    const isSuccessfulApprovedCall = (turn, approved) => {
+      const res = resolveCallResult(turn, approved);
+      if (!res) return false;
+      if (res.status !== 'ok') return false;
+      if (approved.tool === 'shell' && !res.background && res.exitCode !== undefined && res.exitCode !== null && res.exitCode !== 0) {
+        return false;
+      }
+      return true;
+    };
     for (const turn of turns.values()) {
       if (turn.hadAuditPause) continue;
       for (const steer of turn.steers) {
         const beforeRounds = turn.rounds.filter(r => r.round <= steer.afterRound);
         const afterRounds = turn.rounds.filter(r => r.round > steer.afterRound);
-        if (beforeRounds.length && afterRounds.length && turn.status === 'completed' && !turn.truncated) {
+        const steerText = steer.notes.join('\n');
+        const steerClass = classifySteerIntent(steerText);
+        if (steerClass.emit && beforeRounds.length && afterRounds.length && turn.status === 'completed' && !turn.truncated) {
           pairs.push({
             schema: preferencePairSchemaVersion,
             source: 'human_steer',
@@ -5084,22 +5520,34 @@ function buildPreferencePairsForSession(events) {
             turnId: turn.turnId,
             prompt: turn.userPrompt,
             contextMessages: turn.contextMessages,
-            critique: steer.notes.join('\n'),
-            lineage: { reason: 'mid_turn_steer', confidence: 'high' },
+            critique: steerText,
+            lineage: { reason: 'mid_turn_steer', steerIntent: steerClass.intent, confidence: steerClass.confidence },
             rejected: { rounds: serializeRounds(beforeRounds) },
             chosen: { rounds: serializeRounds(afterRounds), reply: turn.finalReply },
           });
         }
       }
-      if (turn.declinedCalls.length && turn.approvedCalls.length) {
+      if (turn.status === 'completed' && !turn.truncated && turn.declinedCalls.length && turn.approvedCalls.length) {
         for (const declined of turn.declinedCalls) {
           const declinedCat = toolCategory(declined.tool);
-          const laterApproved = turn.approvedCalls.find(a =>
-            (a.round ?? 0) > (declined.round ?? 0) &&
-            a.seq > declined.seq &&
-            toolCategory(a.tool) === declinedCat,
-          );
+          const declinedArgs = resolveCallArgs(turn, declined);
+          const declinedPath = declined.path ?? declinedArgs?.path ?? declinedArgs?.to ?? null;
+          const declinedCommand = declined.command ?? (declined.tool === 'shell' ? declinedArgs?.command ?? null : null);
+          const laterApproved = turn.approvedCalls.find(a => {
+            if ((a.round ?? 0) <= (declined.round ?? 0) || a.seq <= declined.seq) return false;
+            if (toolCategory(a.tool) !== declinedCat) return false;
+            if (!isSuccessfulApprovedCall(turn, a)) return false;
+            if (declinedCat === 'edit' && declinedPath) {
+              const aArgs = resolveCallArgs(turn, a);
+              const aPath = a.path ?? aArgs?.path ?? aArgs?.to ?? null;
+              if (aPath && aPath !== declinedPath) return false;
+            }
+            return true;
+          });
           if (laterApproved) {
+            const approvedArgs = resolveCallArgs(turn, laterApproved);
+            const approvedPath = laterApproved.path ?? approvedArgs?.path ?? approvedArgs?.to ?? null;
+            const approvedCommand = laterApproved.command ?? (laterApproved.tool === 'shell' ? approvedArgs?.command ?? null : null);
             pairs.push({
               schema: preferencePairSchemaVersion,
               source: 'declined_approval',
@@ -5114,15 +5562,19 @@ function buildPreferencePairsForSession(events) {
               lineage: { reason: 'interactive_approval_retry', category: declinedCat, confidence: 'high' },
               rejected: {
                 round: declined.round,
+                ...(declined.callId ? { callId: declined.callId } : {}),
                 tool: declined.tool,
-                command: declined.command,
-                path: declined.path,
+                command: declinedCommand,
+                path: declinedPath,
+                ...(declinedArgs ? { args: declinedArgs } : {}),
               },
               chosen: {
                 round: laterApproved.round,
+                ...(laterApproved.callId ? { callId: laterApproved.callId } : {}),
                 tool: laterApproved.tool,
-                command: laterApproved.command,
-                path: laterApproved.path,
+                command: approvedCommand,
+                path: approvedPath,
+                ...(approvedArgs ? { args: approvedArgs } : {}),
               },
             });
           }
@@ -5328,6 +5780,10 @@ function buildPreferencePairsForSession(events) {
         steers: [],
         declinedCalls: [],
         approvedCalls: [],
+        callsByKey: new Map(),
+        callsById: new Map(),
+        resultsByKey: new Map(),
+        resultsById: new Map(),
         finalReply: '',
         status: 'in_progress',
         truncated: false,
@@ -5348,6 +5804,9 @@ function buildPreferencePairsForSession(events) {
         const id = call.id || `call_${turnId}_${roundNum}_${idx}`;
         callIdMap.set(`${turnId}:${roundNum}:${idx}`, id);
         if (expectedRoundCallIds) expectedRoundCallIds.add(id);
+        const callRecord = { tool: call.name, args: call.args && typeof call.args === 'object' ? { ...call.args } : {} };
+        if (!turn.callsByKey.has(`${roundNum}:${idx}`)) turn.callsByKey.set(`${roundNum}:${idx}`, callRecord);
+        if (id && !turn.callsById.has(id)) turn.callsById.set(id, callRecord);
         return {
           id,
           type: 'function',
@@ -5378,6 +5837,15 @@ function buildPreferencePairsForSession(events) {
       });
       continue;
     }
+    if (type === 'tool.call' && turn) {
+      const roundNum = event.round ?? 0;
+      const callIndex = event.callIndex ?? 0;
+      const callId = data.callId || callIdMap.get(`${turnId}:${roundNum}:${callIndex}`) || null;
+      const callRecord = { tool: data.tool || null, args: data.args && typeof data.args === 'object' ? { ...data.args } : {} };
+      turn.callsByKey.set(`${roundNum}:${callIndex}`, callRecord);
+      if (callId) turn.callsById.set(callId, callRecord);
+      continue;
+    }
     if (type === 'tool.result' && turn) {
       if (data.pausedContentOmitted) {
         turn.hadAuditPause = true;
@@ -5391,6 +5859,13 @@ function buildPreferencePairsForSession(events) {
       }
       pendingRoundKey = roundKey;
       const callId = data.callId || callIdMap.get(`${turnId}:${roundNum}:${callIndex}`) || `call_${turnId}_${roundNum}_${callIndex}`;
+      const resultSummary = {
+        status: data.status || null,
+        exitCode: data.exitCode,
+        background: Boolean(data.background),
+      };
+      turn.resultsByKey.set(`${roundNum}:${callIndex}`, resultSummary);
+      if (callId) turn.resultsById.set(callId, resultSummary);
       const parsedResult = toTrainingToolResult(data);
       const msg = {
         role: 'tool',
@@ -5425,10 +5900,15 @@ function buildPreferencePairsForSession(events) {
     }
     if (type === 'tool.approval' && turn) {
       // Only treat genuine interactive human decisions as preference signals (not auto_approved or skipped_non_interactive).
+      const roundNum = event.round ?? null;
+      const callIndex = event.callIndex ?? 0;
+      const resolvedCallId = data.callId || (roundNum !== null ? callIdMap.get(`${turnId}:${roundNum}:${callIndex}`) : null) || null;
       if (data.decision === 'declined') {
         turn.declinedCalls.push({
           seq: eventSeq,
-          round: event.round ?? null,
+          round: roundNum,
+          callIndex,
+          callId: resolvedCallId,
           tool: data.tool || null,
           command: data.command ?? null,
           path: data.path ?? null,
@@ -5436,7 +5916,9 @@ function buildPreferencePairsForSession(events) {
       } else if (data.decision === 'approved' || data.decision === 'approved_always') {
         turn.approvedCalls.push({
           seq: eventSeq,
-          round: event.round ?? null,
+          round: roundNum,
+          callIndex,
+          callId: resolvedCallId,
           tool: data.tool || null,
           command: data.command ?? null,
           path: data.path ?? null,
@@ -5719,6 +6201,7 @@ export async function exportAuditFile(inputPath, {
         !sig.missingResumedContext &&
         !sig.hadTruncation &&
         !sig.hadSubagentTruncation &&
+        !sig.hadSubagentIncomplete &&
         !sig.hasTruncatedAuditObservation;
       const completedClean = rec.stats.completedTurns > 0 &&
         rec.stats.failedTurns === 0 &&

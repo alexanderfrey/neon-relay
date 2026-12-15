@@ -2507,4 +2507,65 @@ test('renderMarkdown and renderLatexMath render inline and display LaTeX math in
   assert.ok(safePlain.includes('Shell vars: $HOME/$USER and $host:$port stay literal.'), safePlain);
   assert.ok(safePlain.includes('Inline code $\\mathbb{Z}_2$ stays raw.'), safePlain);
   assert.ok(safePlain.includes('$$\\mathbb{Z}_2$$'), safePlain);
+
+  // 6. Codex cross-check regressions: placeholder $' amplification, ANSI-aware unicode transforms,
+  //    shell-var / decimal-currency safety, display-math state transitions, and math parser edge cases.
+  const { Chalk } = await import('chalk');
+  const { createMarkdownTerminalRenderer } = await import('./terminal.mjs');
+  const c3 = new Chalk({ level: 3 });
+
+  // No `$'` / `$&` placeholder amplification
+  const ampInput = "`$'`".repeat(16) + 'A'.repeat(100);
+  assert.equal(stripVTControlCharacters(renderMarkdown(ampInput, { colorLevel: 3, width: 5000 })), "$'".repeat(16) + 'A'.repeat(100));
+
+  // ANSI-aware Unicode transforms preserve SGR sequences
+  assert.equal(renderLatexMath('\\mathbb{\\mathbf{A}}', c3), '\x1b[1m𝔸\x1b[22m');
+  assert.equal(stripVTControlCharacters(renderLatexMath('\\hat{\\mathbf{x}}', c3)), 'x\u0302');
+  assert.equal(stripVTControlCharacters(renderLatexMath('x^{\\mathbf{1}}', c3)), 'x¹');
+  assert.equal(stripVTControlCharacters(renderLatexMath('x^{n+\\mathbf{1}}', c3)), 'xⁿ⁺¹');
+
+  // Shell-variable paths/braces and leading-dot decimal currency remain literal
+  for (const shellOrCurrency of [
+    'export PATH=$HOME/bin:$PATH',
+    '${HOME}/${USER}',
+    '$HOME$USER',
+    '$HOME/.local/bin:$PATH',
+    'Costs $.50-$.50 today.',
+  ]) {
+    assert.equal(
+      stripVTControlCharacters(renderMarkdown(shellOrCurrency, { colorLevel: 3, width: 200 })),
+      shellOrCurrency,
+      `should not treat shell/currency as math: ${shellOrCurrency}`,
+    );
+  }
+
+  // Display math edge cases: multiple inline `$$`, closing `$$.`, unclosed `$$` before fence, reused renderer after finish()
+  assert.equal(stripVTControlCharacters(renderMarkdown('$$x$$ and $$y$$', { colorLevel: 3, width: 200 })), 'x and y');
+  const closePunct = stripVTControlCharacters(renderMarkdown('$$\nx^2\n$$.\nNext paragraph', { colorLevel: 3, width: 200 }));
+  assert.ok(closePunct.includes('│ x²') && closePunct.includes('Next paragraph') && !closePunct.includes('│ Next paragraph'));
+  const unclosedFence = stripVTControlCharacters(renderMarkdown('$$\nx^2\n```js\nconst a = 1;\n```', { colorLevel: 3, width: 200 }));
+  assert.ok(unclosedFence.includes('│ x²') && unclosedFence.includes('const a = 1;'));
+  let reusedOut = '';
+  const reused = createMarkdownTerminalRenderer({ write: s => { reusedOut += s; }, colorLevel: 3, width: 200 });
+  reused.write('$$\nx^2');
+  reused.finish();
+  reused.write('\nNormal text\n');
+  reused.finish();
+  const reusedPlain = stripVTControlCharacters(reusedOut);
+  assert.ok(reusedPlain.includes('│ x²') && reusedPlain.includes('Normal text') && !reusedPlain.includes('│ Normal text'));
+
+  // Math parser edge cases: nested \text{...$y$...}, fractions, roots, literal braces, astral accents, prototype safety,
+  // multiline \frac, link labels, escaped \| in table cells, and nested bold emphasis.
+  assert.equal(stripVTControlCharacters(renderMarkdown('$x + \\text{for $y$}$', { colorLevel: 3, width: 200 })), 'x + for $y$');
+  assert.equal(renderLatexMath('\\frac{(a)+(b)}{c}'), '((a)+(b))/c');
+  assert.equal(renderLatexMath('\\frac{a}{b}^2'), '(a/b)²');
+  assert.equal(renderLatexMath('\\sqrt[q]{x}'), '^(q)√x');
+  assert.equal(renderLatexMath('\\text{\\{x\\}}'), '{x}');
+  assert.equal(renderLatexMath('\\hat𝔸'), '𝔸\u0302');
+  assert.equal(renderLatexMath('\\not\\toString'), '¬toString');
+  assert.equal(stripVTControlCharacters(renderMarkdown('$$\n\\frac{1}\n{x+1}\n$$', { colorLevel: 3, width: 200 })).trim(), '│ 1/(x+1)');
+  assert.equal(stripVTControlCharacters(renderMarkdown('[$x_1$](https://example.com)', { colorLevel: 3, width: 200 })), 'x₁ (https://example.com)');
+  assert.ok(stripVTControlCharacters(renderMarkdown('| Norm |\n| --- |\n| $\\|x\\|$ |', { colorLevel: 3, width: 200 })).includes('‖x‖'));
+  const nestedBold = renderMarkdown('**$\\mathbf{x} + y$**', { colorLevel: 3, width: 200 });
+  assert.ok(nestedBold.includes('\x1b[1mx\x1b[1m + y\x1b[22m'), `nested bold reset must re-open bold: ${JSON.stringify(nestedBold)}`);
 });

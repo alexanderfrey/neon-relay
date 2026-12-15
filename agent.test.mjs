@@ -10,7 +10,7 @@ import {
   createBackgroundProcessManager,
   loadWorkspaceContext,
 } from './agent.mjs';
-import { buildTrajectories, createAuditLogger, loadAuditSessionContext, parseAuditJsonl } from './audit.mjs';
+import { buildShellSteps, buildTrajectories, createAuditLogger, loadAuditSessionContext, parseAuditJsonl } from './audit.mjs';
 
 function makeOpenAiSse(chunks) {
   const body = chunks.map(c => `data: ${typeof c === 'string' ? c : JSON.stringify(c)}\n\n`).join('');
@@ -2186,4 +2186,74 @@ test('Milestone 5 (v0.1.23): paused file edits, paused subagent traces, mixed-fi
   await monoAudit.close();
   const monoRaw = await readFile(monoLog, 'utf8');
   assert.equal(monoRaw.includes('SECRETACCESSVALUE'), false, 'reasoningDetails slot redaction must be monotone and never un-redact across slot joins');
+});
+
+test('Training-data fidelity (v0.1.25): agent pre-spawn shell errors preserve command/modelResult and maxRounds subagent marks truncated', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agent-v0125-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'index.js'), 'export const ok = true;\n', 'utf8');
+
+  const logPath = join(dir, 'agent-v0125.jsonl');
+  const audit = createAuditLogger({ filePath: logPath, sessionId: 'agent-v0125' });
+  audit.record('session.start', { model: 'gemini-2.5-pro', provider: 'gemini', environment: { workspace: dir } });
+
+  const makeGeminiSse = parts => new Response(
+    `data: ${JSON.stringify({ candidates: [{ content: { parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 10 } })}\n\n`,
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
+
+  let req = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-2.5-pro',
+    key: 'test-key',
+    autoApprove: true,
+    audit,
+    fetchImpl: async (_url, init) => {
+      req++;
+      const body = JSON.parse(init.body);
+      const isSubagent = String(body.systemInstruction?.parts?.[0]?.text || '').includes('read-only codebase researcher');
+      if (isSubagent) {
+        // Subagent keeps issuing tool calls so maxRounds: 1 stops with pendingCallsCount: 1
+        return makeGeminiSse([{ functionCall: { name: 'find_files', args: { pattern: '*.js' } } }]);
+      }
+      if (req === 1) {
+        // Pre-spawn failing shell (nonexistent cwd) + ID-less delegate_explore with maxRounds: 1
+        return makeGeminiSse([
+          { functionCall: { name: 'shell', args: { command: 'pwd', cwd: 'does-not-exist' } } },
+          { functionCall: { name: 'delegate_explore', args: { question: 'Find JS files', maxRounds: 1 } } },
+        ]);
+      }
+      return makeGeminiSse([{ text: 'Handled both tool calls.' }]);
+    },
+  });
+
+  await session.turn([{ text: 'Run failing shell and bounded subagent' }]);
+  await audit.close();
+
+  const events = parseAuditJsonl(await readFile(logPath, 'utf8'));
+  const shellRes = events.find(e => e.type === 'tool.result' && e.data?.tool === 'shell');
+  assert.ok(shellRes, 'expected shell tool.result');
+  assert.equal(shellRes.data.command, 'pwd');
+  assert.equal(shellRes.data.cwd, 'does-not-exist');
+  assert.deepEqual(Object.keys(shellRes.data.modelResult), ['error']);
+
+  const subTrace = events.find(e => e.type === 'subagent.trace');
+  assert.ok(subTrace, 'expected subagent.trace');
+  assert.equal(subTrace.data.status, 'max_rounds');
+  assert.equal(subTrace.data.pendingCallsCount, 1);
+  assert.equal(subTrace.data.truncated, true);
+  assert.equal(subTrace.callIndex, 1);
+
+  const [traj] = buildTrajectories(events);
+  const shObs = JSON.parse(traj.messages.find(m => m.role === 'tool' && m.name === 'shell').content);
+  assert.deepEqual(Object.keys(shObs), ['error']);
+  assert.equal(traj.subagentTraces[0].parentCallId, 'call_1_1_1');
+  assert.equal(traj.signals.hadSubagentTruncation, true);
+  assert.equal(traj.signals.hadSubagentIncomplete, true);
+  assert.equal(traj.signals.textOnlyComplete, false);
+  const [shStep] = buildShellSteps(events);
+  assert.equal(shStep.command, 'pwd');
+  assert.equal(shStep.cwd, 'does-not-exist');
 });

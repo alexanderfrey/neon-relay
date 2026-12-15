@@ -2900,49 +2900,83 @@ const LATEX_SIZING_MODIFIERS = new Set([
   'mathord', 'mathop', 'mathopen', 'mathclose',
 ]);
 
-function mapUnicodeAlphabet(str, table) {
+const LATEX_ANSI_SGR_RE = /\x1b\[[0-9;]*m/g;
+
+function mapAnsiAwareText(str, fn) {
   let out = '';
-  for (const ch of str) out += table[ch] ?? ch;
+  let last = 0;
+  LATEX_ANSI_SGR_RE.lastIndex = 0;
+  let m;
+  while ((m = LATEX_ANSI_SGR_RE.exec(str)) !== null) {
+    if (m.index > last) out += fn(str.slice(last, m.index));
+    out += m[0];
+    last = m.index + m[0].length;
+  }
+  if (last < str.length) out += fn(str.slice(last));
   return out;
+}
+
+function mapUnicodeAlphabet(str, table) {
+  return mapAnsiAwareText(str, seg => {
+    let out = '';
+    for (const ch of seg) out += Object.prototype.hasOwnProperty.call(table, ch) ? table[ch] : ch;
+    return out;
+  });
 }
 
 function tryConvertScript(rendered, map, marker) {
   const plain = stripVTControlCharacters(rendered).trim();
   if (!plain) return '';
-  let converted = '';
+  let hasMapped = false;
   let allMapped = true;
   for (const ch of plain) {
     if (ch === ' ') continue;
-    const mapped = map[ch];
-    if (!mapped) {
+    if (!Object.prototype.hasOwnProperty.call(map, ch)) {
       allMapped = false;
       break;
     }
-    converted += mapped;
+    hasMapped = true;
   }
-  if (allMapped && converted) {
-    // Preserve ANSI bold/italic wrapper if the script itself was styled (e.g. ^{\mathbf{2}}).
-    return rendered === plain ? converted : rendered.replace(plain, converted);
+  if (allMapped && hasMapped) {
+    // Transform visible characters outside ANSI SGR escapes so nested styling (`x^{\mathbf{1}}`, `x^{n+\mathbf{1}}`) stays intact.
+    return mapAnsiAwareText(rendered, seg => {
+      let out = '';
+      for (const ch of seg) {
+        if (ch === ' ') continue;
+        out += Object.prototype.hasOwnProperty.call(map, ch) ? map[ch] : ch;
+      }
+      return out;
+    });
   }
   const visibleLen = [...plain].length;
   return visibleLen === 1 ? `${marker}${rendered}` : `${marker}(${rendered})`;
 }
 
 function applyCombiningAccent(text, combining) {
-  const trimmed = text.trim();
-  if (!trimmed) return '';
-  const chars = [...trimmed];
-  if (chars.length === 1) return chars[0] + combining;
-  // For multi-char \overline{AB}, place combining bar on each char when short (<= 3), else fallback.
-  if (combining === '\u0304' && chars.length <= 3) {
-    return chars.map(ch => (ch === ' ' ? ch : ch + combining)).join('');
-  }
-  return chars[0] + combining + chars.slice(1).join('');
+  const plain = stripVTControlCharacters(text).trim();
+  if (!plain) return '';
+  const visibleChars = [...plain];
+  const applyAll = combining === '\u0304' && visibleChars.length > 1 && visibleChars.length <= 3;
+  let appliedFirst = false;
+  return mapAnsiAwareText(text, seg => {
+    let out = '';
+    for (const ch of seg) {
+      if (applyAll) {
+        out += ch === ' ' ? ch : ch + combining;
+      } else if (!appliedFirst && ch !== ' ' && ch !== '\t') {
+        out += ch + combining;
+        appliedFirst = true;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  });
 }
 
 function readLatexGroup(str, start) {
   let i = start;
-  while (i < str.length && (str[i] === ' ' || str[i] === '\t')) i++;
+  while (i < str.length && (str[i] === ' ' || str[i] === '\t' || str[i] === '\n' || str[i] === '\r')) i++;
   if (i >= str.length) return { text: '', next: i };
   if (str[i] === '{') {
     let depth = 0;
@@ -2967,7 +3001,10 @@ function readLatexGroup(str, start) {
       return { text: str.slice(i, i + len), next: i + len };
     }
   }
-  return { text: str[i], next: i + 1 };
+  // Read a full Unicode code point so unbraced astral symbols like `\hat𝔸` never split UTF-16 surrogate pairs.
+  const cp = str.codePointAt(i);
+  const ch = String.fromCodePoint(cp);
+  return { text: ch, next: i + ch.length };
 }
 
 function readLatexOptionalBracket(str, start) {
@@ -2990,17 +3027,33 @@ function readLatexOptionalBracket(str, start) {
 }
 
 function renderLatexTextArg(raw) {
+  // Single-pass unescape so literal escaped braces `\{` / `\}` survive while grouping braces `{` / `}` are stripped.
   return raw
-    .replace(/\\([%&_#$^{}])/g, '$1')
     .replace(/\\(?:quad|qquad)/g, '  ')
-    .replace(/\\[,:; ]/g, ' ')
-    .replace(/[{}]/g, '');
+    .replace(/\\([%&_#$^{},:; ])|[{}]/g, (_m, esc) => {
+      if (esc === undefined) return '';
+      if (esc === ',' || esc === ':' || esc === ';') return ' ';
+      return esc;
+    });
+}
+
+function isWrappedInSingleMatchingPair(plain, openCh, closeCh) {
+  if (!plain.startsWith(openCh) || !plain.endsWith(closeCh)) return false;
+  let depth = 0;
+  for (let i = 0; i < plain.length; i++) {
+    if (plain[i] === openCh) depth++;
+    else if (plain[i] === closeCh) {
+      depth--;
+      if (depth === 0 && i < plain.length - 1) return false;
+    }
+  }
+  return depth === 0;
 }
 
 function needsFractionParens(rendered) {
   const plain = stripVTControlCharacters(rendered).trim();
-  if (!plain || plain.length <= 1) return false;
-  if ((plain.startsWith('(') && plain.endsWith(')')) || (plain.startsWith('[') && plain.endsWith(']'))) {
+  if (!plain || [...plain].length <= 1) return false;
+  if (isWrappedInSingleMatchingPair(plain, '(', ')') || isWrappedInSingleMatchingPair(plain, '[', ']')) {
     return false;
   }
   return /[\s+\-−/=<>×·]/.test(plain);
@@ -3084,12 +3137,12 @@ export function renderLatexMath(expr, c = null) {
           while (k < str.length && (str[k] === ' ' || str[k] === '\t')) k++;
           if (str[k] === '\\') {
             const relMatch = str.slice(k + 1).match(/^[A-Za-z]+/);
-            if (relMatch && LATEX_NEGATED_RELATIONS[relMatch[0]]) {
+            if (relMatch && Object.prototype.hasOwnProperty.call(LATEX_NEGATED_RELATIONS, relMatch[0])) {
               out += LATEX_NEGATED_RELATIONS[relMatch[0]];
               i = k + 1 + relMatch[0].length;
               continue;
             }
-          } else if (k < str.length && LATEX_NEGATED_RELATIONS[str[k]]) {
+          } else if (k < str.length && Object.prototype.hasOwnProperty.call(LATEX_NEGATED_RELATIONS, str[k])) {
             out += LATEX_NEGATED_RELATIONS[str[k]];
             i = k + 1;
             continue;
@@ -3105,7 +3158,15 @@ export function renderLatexMath(expr, c = null) {
           const den = parse(denArg.text, depth + 1).trim();
           const numOut = needsFractionParens(num) ? `(${num})` : num;
           const denOut = needsFractionParens(den) ? `(${den})` : den;
-          out += `${numOut}/${denOut}`;
+          const fracOut = `${numOut}/${denOut}`;
+          // If immediately raised to a power (`\frac{a}{b}^2`), group as `(a/b)²` so the exponent binds to the fraction.
+          let k = i;
+          while (k < str.length && (str[k] === ' ' || str[k] === '\t')) k++;
+          if (str[k] === '^') {
+            out += `(${fracOut})`;
+          } else {
+            out += fracOut;
+          }
           continue;
         }
         if (cmd === 'binom' || cmd === 'dbinom' || cmd === 'tbinom') {
@@ -3122,8 +3183,10 @@ export function renderLatexMath(expr, c = null) {
           let rootPrefix = '';
           if (opt) {
             i = opt.next;
-            rootPrefix = tryConvertScript(parse(opt.text, depth + 1), LATEX_SUPERSCRIPT, '^');
-            if (rootPrefix.startsWith('^')) rootPrefix = rootPrefix.slice(1);
+            const rawIdx = parse(opt.text, depth + 1);
+            const supIdx = tryConvertScript(rawIdx, LATEX_SUPERSCRIPT, '^');
+            // Preserve an explicit root-index cue (`^(q)√x`) if the index has no Unicode superscript glyph.
+            rootPrefix = supIdx.startsWith('^') ? `^(${rawIdx.trim()})` : supIdx;
           }
           const bodyArg = readLatexGroup(str, i);
           i = bodyArg.next;
@@ -3195,7 +3258,7 @@ export function renderLatexMath(expr, c = null) {
           out += parse(arg.text, depth + 1);
           continue;
         }
-        if (LATEX_COMBINING_ACCENTS[cmd]) {
+        if (Object.prototype.hasOwnProperty.call(LATEX_COMBINING_ACCENTS, cmd)) {
           const arg = readLatexGroup(str, i);
           i = arg.next;
           const inner = parse(arg.text, depth + 1);
@@ -3253,26 +3316,82 @@ export function renderLatexMath(expr, c = null) {
   return parse(src, 0).replace(/[ \t]{2,}/g, m => (m.length >= 4 ? '  ' : ' ')).trim();
 }
 
+function isEscapedAt(str, idx) {
+  let bs = 0;
+  for (let i = idx - 1; i >= 0 && str[i] === '\\'; i--) bs++;
+  return bs % 2 === 1;
+}
+
+function replaceDelimitedMathLinear(str, openDelim, closeDelim, { disallowEdgeSpace = false } = {}, render) {
+  // Strictly O(n) single-pass scanner (avoids quadratic backtracking on repeated unmatched delimiters).
+  if (!str.includes(openDelim) || !str.includes(closeDelim)) return str;
+  let out = '';
+  let idx = 0;
+  while (idx < str.length) {
+    const open = str.indexOf(openDelim, idx);
+    if (open < 0) {
+      out += str.slice(idx);
+      break;
+    }
+    if (isEscapedAt(str, open)) {
+      out += str.slice(idx, open + openDelim.length);
+      idx = open + openDelim.length;
+      continue;
+    }
+    const bodyStart = open + openDelim.length;
+    if (disallowEdgeSpace && (bodyStart >= str.length || /\s/.test(str[bodyStart]))) {
+      out += str.slice(idx, bodyStart);
+      idx = bodyStart;
+      continue;
+    }
+    let searchFrom = bodyStart;
+    let close = -1;
+    while (searchFrom < str.length) {
+      const candidate = str.indexOf(closeDelim, searchFrom);
+      const nl = str.indexOf('\n', searchFrom);
+      if (candidate < 0 || (nl >= 0 && nl < candidate)) break;
+      if (isEscapedAt(str, candidate)) {
+        searchFrom = candidate + closeDelim.length;
+        continue;
+      }
+      close = candidate;
+      break;
+    }
+    if (close < 0) {
+      // No matching closer exists on this line; skip past remaining opens on this line in O(1) amortized time.
+      const nl = str.indexOf('\n', bodyStart);
+      if (nl < 0) {
+        out += str.slice(idx);
+        break;
+      }
+      out += str.slice(idx, nl + 1);
+      idx = nl + 1;
+      continue;
+    }
+    const inner = str.slice(bodyStart, close);
+    if (!inner || (disallowEdgeSpace && /\s$/.test(inner))) {
+      out += str.slice(idx, bodyStart);
+      idx = bodyStart;
+      continue;
+    }
+    out += str.slice(idx, open) + render(inner);
+    idx = close + closeDelim.length;
+  }
+  return out;
+}
+
 function replaceInlineLatexMath(text, c, stash) {
   let out = String(text);
 
-  // 1. Inline display math `$$...$$` on a single line
-  out = out.replace(/(?<!\\)\$\$(?!\s)([^\n]+?)(?<!\s)(?<!\\)\$\$/g, (_m, expr) =>
-    stash(renderLatexMath(expr, c)),
-  );
+  // 1. Inline display math `$$...$$` and explicit LaTeX `\[...\]`, `\(...\)` (strictly O(n))
+  out = replaceDelimitedMathLinear(out, '$$', '$$', { disallowEdgeSpace: true }, expr => stash(renderLatexMath(expr, c)));
+  out = replaceDelimitedMathLinear(out, '\\[', '\\]', {}, expr => stash(renderLatexMath(expr, c)));
+  out = replaceDelimitedMathLinear(out, '\\(', '\\)', {}, expr => stash(renderLatexMath(expr, c)));
 
-  // 2. Explicit LaTeX delimiters `\[...\]` and `\(...\)`
-  out = out.replace(/(?<!\\)\\\[([^\n]+?)(?<!\\)\\\]/g, (_m, expr) =>
-    stash(renderLatexMath(expr, c)),
-  );
-  out = out.replace(/(?<!\\)\\\(([^\n]+?)(?<!\\)\\\)/g, (_m, expr) =>
-    stash(renderLatexMath(expr, c)),
-  );
-
-  // 3. Currency-safe inline `$...$` (Pandoc tex_math_dollars rules + shell-var guard):
-  //    - opening `$` cannot be escaped, preceded by `$` or alphanumeric, or followed by whitespace
-  //    - closing `$` cannot be escaped, preceded by whitespace, or followed by a digit (blocks `$5+$10`, `$5,$10`)
-  //    - also skip shell-variable patterns like `$FOO/$BAR`
+  // 2. Currency-safe & shell-variable-safe inline `$...$` (brace-depth aware):
+  //    - opening `$` cannot be escaped, preceded by `$` or alphanumeric, or followed by whitespace/`$`
+  //    - rejects shell variable expansions (`$HOME/bin:$PATH`, `${HOME}/${USER}`, `$HOME$USER`, `$HOME/.local/bin:$PATH`)
+  //      and currency ranges (`$5 to $10`, `$5+$10`, `$.50-$.50`)
   let result = '';
   let idx = 0;
   while (idx < out.length) {
@@ -3284,7 +3403,7 @@ function replaceInlineLatexMath(text, c, stash) {
     const prevCh = open > 0 ? out[open - 1] : '';
     const afterOpen = open + 1 < out.length ? out[open + 1] : '';
     if (
-      prevCh === '\\' ||
+      isEscapedAt(out, open) ||
       prevCh === '$' ||
       /[A-Za-z0-9_]/.test(prevCh) ||
       !afterOpen ||
@@ -3295,19 +3414,34 @@ function replaceInlineLatexMath(text, c, stash) {
       idx = open + 1;
       continue;
     }
-    // Search for matching unescaped closing `$` on the same line
+    // Skip shell brace expansion `${VAR}` right at the opening delimiter.
+    if (afterOpen === '{' && /^\{\s*[A-Za-z_][A-Za-z0-9_]*\s*\}/.test(out.slice(open + 1))) {
+      result += out.slice(idx, open + 1);
+      idx = open + 1;
+      continue;
+    }
+    // Search for matching unescaped closing `$` on the same line, respecting brace depth
+    // so `$x + \text{for $y$}$` matches the outer closing `$` rather than stopping inside `\text{...}`.
     let close = -1;
+    let firstUnescapedDollar = -1;
+    let braceDepth = 0;
     for (let j = open + 1; j < out.length; j++) {
       if (out[j] === '\\' && j + 1 < out.length) {
         j++;
         continue;
       }
       if (out[j] === '\n') break;
-      if (out[j] === '$') {
-        close = j;
-        break;
+      if (out[j] === '{') braceDepth++;
+      else if (out[j] === '}' && braceDepth > 0) braceDepth--;
+      else if (out[j] === '$') {
+        if (firstUnescapedDollar < 0) firstUnescapedDollar = j;
+        if (braceDepth === 0) {
+          close = j;
+          break;
+        }
       }
     }
+    if (close < 0 && braceDepth > 0) close = firstUnescapedDollar;
     if (close < 0) {
       result += out.slice(idx, open + 1);
       idx = open + 1;
@@ -3316,11 +3450,21 @@ function replaceInlineLatexMath(text, c, stash) {
     const inner = out.slice(open + 1, close);
     const beforeClose = inner[inner.length - 1] || '';
     const afterClose = close + 1 < out.length ? out[close + 1] : '';
+    const afterClose2 = close + 2 < out.length ? out[close + 2] : '';
+    const looksLikeDecimalCurrency =
+      (afterClose === '.' && /\d/.test(afterClose2)) ||
+      (/^\.\d+[^\s]*[-–—/+:,]$/.test(inner) && (/\d/.test(afterClose) || afterClose === '.'));
+    const looksLikeShellVarChain =
+      afterClose === '{' ||
+      (/^[A-Za-z_][A-Za-z0-9_]*(?:[/.:-][A-Za-z0-9_.\-/:]*)*[/:=,+*-]?$/.test(inner) &&
+        /[A-Za-z_{]/.test(afterClose) &&
+        (/[A-Z_]{2,}/.test(inner) || /[/:=,+*-]$/.test(inner)));
     const looksLikeCurrencyOrShell =
       /\s/.test(beforeClose) ||
       /[0-9]/.test(afterClose) ||
       afterClose === '$' ||
-      (/^[A-Za-z_][A-Za-z0-9_]*[/:=,+*-]$/.test(inner) && /[A-Za-z_]/.test(afterClose));
+      looksLikeDecimalCurrency ||
+      looksLikeShellVarChain;
     if (!inner || looksLikeCurrencyOrShell) {
       result += out.slice(idx, open + 1);
       idx = open + 1;
@@ -3340,42 +3484,80 @@ function renderInlineMarkdown(text, c) {
     placeholders.push(value);
     return token;
   };
+  const restorePlaceholders = str => {
+    let cur = str;
+    for (let i = placeholders.length - 1; i >= 0; i--) {
+      // Callback avoids special `$&` / `$'` replacement-pattern expansion on literal math text.
+      cur = cur.replaceAll(`\x00MDPH${i}\x00`, () => placeholders[i]);
+    }
+    return cur;
+  };
 
   // 1. Protect inline code spans first so inner symbols are never formatted.
   let out = String(text).replace(/`([^`\n]+)`/g, (_m, code) =>
     stash(c.bold.hex('#67E8F9')(code)),
   );
 
-  // 2. Markdown links [label](https://...)
+  // 2. Markdown links [label](https://...) — render inline LaTeX math inside link labels too (`[$x_1$](...)`).
   out = out.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => {
     if (label.trim() === url.trim()) {
       return stash(c.underline.hex('#60A5FA')(url));
     }
-    return stash(`${c.underline.hex('#60A5FA')(label)} ${c.dim(`(${url})`)}`);
+    const labelPlaceholders = [];
+    const labelWithMath = replaceInlineLatexMath(label, c, val => {
+      const tok = `\x00LMPH${labelPlaceholders.length}\x00`;
+      labelPlaceholders.push(val);
+      return tok;
+    });
+    let renderedLabel = labelWithMath;
+    for (let i = labelPlaceholders.length - 1; i >= 0; i--) {
+      renderedLabel = renderedLabel.replaceAll(`\x00LMPH${i}\x00`, () => labelPlaceholders[i]);
+    }
+    return stash(`${c.underline.hex('#60A5FA')(renderedLabel)} ${c.dim(`(${url})`)}`);
   });
 
   // 2.5. LaTeX math ($...$, $$...$$, \(...\), \[...\]) rendered to crisp Unicode + Chalk bold/italic
   //      and stashed BEFORE markdown emphasis/unescaping so `*`, `_`, and `\` inside math stay intact.
   out = replaceInlineLatexMath(out, c, stash);
 
-  // 3. Bold, strikethrough, and italic (avoiding underscore italics so snake_case stays intact)
-  out = out.replace(/\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*/g, (_m, inner) => c.bold(inner));
+  // 3. Bold, strikethrough, and italic (avoiding underscore italics so snake_case stays intact).
+  //    Re-open bold/italic SGR after nested resets (`**$\mathbf{x} + y$**`) so trailing text keeps enclosing emphasis.
+  out = out.replace(/\*\*(?=\S)([\s\S]+?)(?<=\S)\*\*/g, (_m, inner) => {
+    const restored = restorePlaceholders(inner).replaceAll('\x1b[22m', '\x1b[1m');
+    return stash(c.bold(restored));
+  });
   out = out.replace(/~~(?=\S)([^~\n]+?)(?<=\S)~~/g, (_m, inner) => c.strikethrough.dim(inner));
-  out = out.replace(/(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)/g, (_m, inner) => c.italic(inner));
+  out = out.replace(/(?<!\*)\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)/g, (_m, inner) => {
+    const restored = restorePlaceholders(inner).replaceAll('\x1b[23m', '\x1b[3m');
+    return stash(c.italic(restored));
+  });
 
   // 4. Unescape common backslash-escaped markdown characters
   out = out.replace(/\\([\\`*_{}[\]()#+\-.!|>~])/g, '$1');
 
-  // 5. Restore placeholders
-  for (let i = placeholders.length - 1; i >= 0; i--) {
-    out = out.replaceAll(`\x00MDPH${i}\x00`, placeholders[i]);
-  }
-  return out;
+  // 5. Restore remaining placeholders literally
+  return restorePlaceholders(out);
 }
 
 function parseTableRow(line) {
-  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-  return trimmed.split('|').map(cell => cell.trim());
+  const trimmed = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+  const cells = [];
+  let current = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] === '\\' && trimmed[i + 1] === '|') {
+      current += '\\|';
+      i++;
+      continue;
+    }
+    if (trimmed[i] === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += trimmed[i];
+  }
+  cells.push(current.trim());
+  return cells;
 }
 
 function isTableDivider(line) {
@@ -3591,8 +3773,10 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
   let codeIndent = '';
   let codeLang = '';
   let inMathBlock = false;
+  let mathOpenDelim = '';
   let mathCloseDelim = '';
   let mathIndent = '';
+  let mathLines = [];
   let tableBuffer = [];
   let prevEmittedNonEmpty = false;
   let consecutiveBlanks = 0;
@@ -3707,6 +3891,48 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
     }
   }
 
+  function flushMathBlock(trailingNewline = true, unclosed = false) {
+    if (!inMathBlock) return;
+    const savedOpen = mathOpenDelim;
+    const savedIndent = mathIndent;
+    const lines = mathLines;
+    inMathBlock = false;
+    mathOpenDelim = '';
+    mathCloseDelim = '';
+    mathIndent = '';
+    mathLines = [];
+    const nonEmpty = lines.filter(l => l.trim().length > 0);
+    if (!nonEmpty.length) {
+      if (unclosed && savedOpen) {
+        write(`${lineIndent}${savedIndent}${savedOpen}${trailingNewline ? '\n' : ''}`);
+        prevEmittedNonEmpty = true;
+        consecutiveBlanks = 0;
+      }
+      return;
+    }
+    const prefix = `${lineIndent}${savedIndent}  ${c.dim.hex('#A78BFA')('│')} `;
+    // Parse the full multi-line expression together when lines split a brace/command (e.g. `\frac{1}\n{x+1}`),
+    // while preserving explicit multi-equation line breaks cleanly.
+    const joined = nonEmpty.join('\n');
+    const needsJointParse = nonEmpty.some(l => {
+      let depth = 0;
+      for (let k = 0; k < l.length; k++) {
+        if (l[k] === '\\' && k + 1 < l.length) { k++; continue; }
+        if (l[k] === '{') depth++;
+        else if (l[k] === '}') depth--;
+      }
+      return depth !== 0 || /\\(?:frac|dfrac|tfrac|cfrac|binom|sqrt)\s*(?:\[[^\]]*\])?\s*(?:\{[^}]*\})?\s*$/.test(l.trim());
+    });
+    const toEmit = needsJointParse ? [joined.replace(/\s*\n\s*/g, ' ')] : nonEmpty;
+    for (let idx = 0; idx < toEmit.length; idx++) {
+      const renderedMath = renderLatexMath(toEmit[idx], c);
+      const isLast = idx === toEmit.length - 1;
+      write(`${formatWrappedBlock(prefix, prefix, renderedMath, savedIndent.length + 4)}${(isLast ? trailingNewline : true) ? '\n' : ''}`);
+    }
+    prevEmittedNonEmpty = true;
+    consecutiveBlanks = 0;
+  }
+
   function processLine(rawLine, trailingNewline) {
     const line = rawLine.replace(/\r$/, '');
     const fence = line.match(/^(\s*)```([a-zA-Z0-9_+-]*)\s*$/);
@@ -3731,6 +3957,7 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
 
     if (fence) {
       flushTable();
+      flushMathBlock(true, true);
       inCodeBlock = true;
       codeIndent = fence[1] || '';
       codeLang = fence[2] || '';
@@ -3745,49 +3972,41 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
     }
 
     if (inMathBlock) {
-      const trimmed = line.trim();
-      if (trimmed === mathCloseDelim) {
-        inMathBlock = false;
-        mathCloseDelim = '';
-        mathIndent = '';
+      const closeIdx = line.indexOf(mathCloseDelim);
+      if (closeIdx >= 0 && !isEscapedAt(line, closeIdx)) {
+        const beforeClose = line.slice(0, closeIdx);
+        const afterClose = line.slice(closeIdx + mathCloseDelim.length);
+        if (beforeClose.trim()) mathLines.push(beforeClose);
+        const hasAfter = afterClose.trim().length > 0;
+        flushMathBlock(hasAfter ? true : trailingNewline, false);
+        if (hasAfter) {
+          const renderedTail = renderNormalLine(afterClose.trimStart());
+          write(renderedTail + (trailingNewline ? '\n' : ''));
+          prevEmittedNonEmpty = true;
+          consecutiveBlanks = 0;
+        }
+        return;
+      }
+      mathLines.push(line);
+      return;
+    }
+
+    // Standalone single-line display math (`$$ ... $$` or `\[ ... \]`), only when a single pair spans the whole line
+    // (multiple expressions like `$$x$$ and $$y$$` fall through to `renderNormalLine`).
+    const singleDisplayMath = line.match(/^(\s*)(?:\$\$(.+?)\$\$|\\\[(.+?)\\\])\s*$/);
+    if (singleDisplayMath) {
+      const expr = singleDisplayMath[2] ?? singleDisplayMath[3] ?? '';
+      const delim = singleDisplayMath[2] !== undefined ? '$$' : '\\]';
+      if (!expr.includes(delim)) {
+        flushTable();
+        const lead = singleDisplayMath[1] || '';
+        const renderedMath = renderLatexMath(expr, c);
+        const prefix = `${lineIndent}${lead}  ${c.dim.hex('#A78BFA')('│')} `;
+        write(`${formatWrappedBlock(prefix, prefix, renderedMath, lead.length + 4)}${trailingNewline ? '\n' : ''}`);
         prevEmittedNonEmpty = true;
         consecutiveBlanks = 0;
         return;
       }
-      let content = line;
-      let closesHere = false;
-      if (trimmed.endsWith(mathCloseDelim)) {
-        const endIdx = line.lastIndexOf(mathCloseDelim);
-        content = line.slice(0, endIdx);
-        closesHere = true;
-      }
-      if (content.trim()) {
-        const renderedMath = renderLatexMath(content, c);
-        const prefix = `${lineIndent}${mathIndent}  ${c.dim.hex('#A78BFA')('│')} `;
-        write(`${formatWrappedBlock(prefix, prefix, renderedMath, mathIndent.length + 4)}${trailingNewline ? '\n' : ''}`);
-        prevEmittedNonEmpty = true;
-        consecutiveBlanks = 0;
-      }
-      if (closesHere) {
-        inMathBlock = false;
-        mathCloseDelim = '';
-        mathIndent = '';
-      }
-      return;
-    }
-
-    // Standalone single-line display math (`$$ ... $$` or `\[ ... \]`)
-    const singleDisplayMath = line.match(/^(\s*)(?:\$\$(.+?)\$\$|\\\[(.+?)\\\])\s*$/);
-    if (singleDisplayMath) {
-      flushTable();
-      const lead = singleDisplayMath[1] || '';
-      const expr = singleDisplayMath[2] ?? singleDisplayMath[3] ?? '';
-      const renderedMath = renderLatexMath(expr, c);
-      const prefix = `${lineIndent}${lead}  ${c.dim.hex('#A78BFA')('│')} `;
-      write(`${formatWrappedBlock(prefix, prefix, renderedMath, lead.length + 4)}${trailingNewline ? '\n' : ''}`);
-      prevEmittedNonEmpty = true;
-      consecutiveBlanks = 0;
-      return;
     }
 
     // Multi-line display math opener (`$$` or `\[` on its own line, or `$$ expr` without closing on same line)
@@ -3800,15 +4019,10 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
       if (!rest.includes(expectedClose)) {
         flushTable();
         inMathBlock = true;
+        mathOpenDelim = delim;
         mathCloseDelim = expectedClose;
         mathIndent = lead;
-        if (rest.trim()) {
-          const renderedMath = renderLatexMath(rest, c);
-          const prefix = `${lineIndent}${mathIndent}  ${c.dim.hex('#A78BFA')('│')} `;
-          write(`${formatWrappedBlock(prefix, prefix, renderedMath, mathIndent.length + 4)}${trailingNewline ? '\n' : ''}`);
-          prevEmittedNonEmpty = true;
-          consecutiveBlanks = 0;
-        }
+        mathLines = rest.trim() ? [rest] : [];
         return;
       }
     }
@@ -3851,6 +4065,7 @@ export function createMarkdownTerminalRenderer({ write, width = null, color = tr
         processLine(tail, false);
       }
       flushTable();
+      flushMathBlock(false, true);
       if (inCodeBlock) {
         const bar = '─'.repeat(ruleWidth(indentWidth + codeIndent.length));
         write(`${lineIndent}${codeIndent}${c.dim('╰' + bar)}\n`);
