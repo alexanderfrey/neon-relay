@@ -33,7 +33,7 @@ import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
 import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
 import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, createTelegramRuntime, parseAllowedUsers, parseTelegramCommand, runTelegramPolling } from './telegram.mjs';
-import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatResumedPreview, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTrainingSparklineLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
+import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createBackgroundExitCoalescer, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundIdRange, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatResumedPreview, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTrainingSparklineLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
 import { applyUpdate, checkForUpdate, detectInstallMode, formatDownloadProgressBar, formatUpdateCheckTerminal, readLocalVersion } from './update.mjs';
 import { normalizeExtraDirs } from './tools.mjs';
 
@@ -859,6 +859,30 @@ async function main() {
     if (interactiveChat) notifyTerminal(process.stderr, message, { enabled: bellEnabled });
   };
 
+  const bgExitCoalescer = createBackgroundExitCoalescer({
+    windowMs: 2500,
+    onEmit(batch) {
+      if (!batch?.length || !interactiveChat) return;
+      if (batch.length === 1) {
+        const info = batch[0];
+        const elapsed = formatElapsedClock(info.durationMs || 0);
+        const statusText = info.status === 'exited'
+          ? (info.exitCode != null && info.exitCode !== 0 ? `exit ${info.exitCode}` : 'done')
+          : (info.exitCode != null ? `failed (exit ${info.exitCode})` : 'failed');
+        const icon = info.status === 'failed' ? ui.error('!') : ui.success('✓');
+        const idStyled = info.status === 'failed' ? ui.error(info.jobId) : ui.sky(info.jobId);
+        const statusStyled = info.status === 'failed' ? ui.error(statusText) : ui.muted(statusText);
+        const summary = truncateLabel(display(summarizeBackgroundCommand(info.command)), 64);
+        log(`  ${icon} ${idStyled} ${statusStyled} ${ui.muted(`[${elapsed}] · ${summary}`)}`);
+        pingUser(`Neon: ${info.jobId} ${statusText}`);
+        return;
+      }
+      const range = formatBackgroundIdRange(batch.map(b => b.jobId));
+      log(`  ${ui.success('✓')} ${ui.muted(`${batch.length} background jobs finished (${range} · /bg)`)}`);
+      pingUser(`Neon: ${batch.length} background jobs finished`);
+    },
+  });
+
   session = createAgentSession({
     workspace,
     extraDirs,
@@ -891,17 +915,8 @@ async function main() {
     pricing,
     onBackgroundExit(info) {
       if (!info || !interactiveChat || info.status === 'stopped') return;
-      const elapsed = formatElapsedClock(info.durationMs || 0);
-      const statusText = info.status === 'exited'
-        ? (info.exitCode != null ? `exit ${info.exitCode}` : 'done')
-        : (info.exitCode != null ? `failed (exit ${info.exitCode})` : 'failed');
-      const icon = info.status === 'failed' ? ui.error('!') : ui.success('✓');
-      const idStyled = info.status === 'failed' ? ui.error(info.jobId) : ui.sky(info.jobId);
-      const statusStyled = info.status === 'failed' ? ui.error(statusText) : ui.muted(statusText);
-      const summary = truncateLabel(display(summarizeBackgroundCommand(info.command)), 64);
-      log(`  ${icon} ${idStyled} ${statusStyled} ${ui.muted(`[${elapsed}] · ${summary}`)}`);
       telegramRuntime?.relay?.notifyBackgroundExit?.(info);
-      pingUser(`Neon: ${info.jobId} ${statusText}`);
+      bgExitCoalescer.push(info);
     },
     onStateChange() {
       const ctx = session.getContext();
@@ -1308,7 +1323,13 @@ async function main() {
       if (rlClosed) throw new CancelledError();
       approvalActive = true;
       refreshFooter(statusContext, phaseLabel);
-      return await rl.question(promptText, signal ? { signal } : undefined);
+      const questionPromise = rl.question(promptText, signal ? { signal } : undefined);
+      live.setPromptVisible(true);
+      try {
+        return await questionPromise;
+      } finally {
+        live.setPromptVisible(false);
+      }
     } finally {
       approvalActive = false;
       if (pendingPreempt?.release === release) pendingPreempt = null;
@@ -2133,6 +2154,7 @@ async function main() {
     });
   }
 
+  let abortedDraft = null;
   function onInterrupt() {
     if (bgWatchClose) {
       lastIdleInterrupt = 0;
@@ -2163,6 +2185,7 @@ async function main() {
     if (!promptController) return;
     if (rl.line.length > 0) {
       lastIdleInterrupt = 0;
+      abortedDraft = rl.line;
       promptController.abort('clear');
       return;
     }
@@ -2332,7 +2355,12 @@ async function main() {
       } catch (error) {
         const reason = promptController.signal.aborted ? promptController.signal.reason : null;
         promptController = null;
-        live.setPromptVisible(false);
+        const draftForAbort = abortedDraft ?? rl?.line ?? '';
+        abortedDraft = null;
+        // Node's rl.question abort already emits \r\n and resets rl.prevRows (and clears rl.line);
+        // pass the captured draft to onPromptSubmitted(echo:false) so wrapped/multiline aborted rows clear cleanly.
+        if (live.promptVisible) live.onPromptSubmitted(draftForAbort, { echo: false });
+        else live.setPromptVisible(false);
         if (reason === 'preempt') {
           const preempt = pendingPreempt;
           if (preempt) {
@@ -2922,6 +2950,7 @@ async function main() {
         session.resetContext();
         reviewer.reset();
         statusContext = session.getContext();
+        bgExitCoalescer.clear();
         if (clearScreen) live.clearScreen();
         refreshFooter(statusContext, idlePhase(), session.getUsage());
         log(ui.success('✓') + (clearScreen ? ' Screen & conversation cleared.' : ' Conversation cleared.'));
@@ -3178,6 +3207,7 @@ async function main() {
           continue;
         }
         if (sub === 'clear') {
+          bgExitCoalescer.clear();
           const cleared = session.clearFinishedBackgroundJobs();
           if (pinnedBgJobId && !session.getBackgroundJobs().some(j => j.id === pinnedBgJobId)) {
             setPinnedBgJob(null);
@@ -3341,6 +3371,7 @@ async function main() {
       await turnQueue.waitForIdle();
     }
     session.bgCompactor.cancel();
+    bgExitCoalescer.clear();
     bgWatchClose?.('exit');
     if (pinnedBgUnsub) { pinnedBgUnsub(); pinnedBgUnsub = null; }
     if (pinnedBgTimer) { clearTimeout(pinnedBgTimer); pinnedBgTimer = null; }

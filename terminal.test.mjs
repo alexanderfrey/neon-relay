@@ -587,7 +587,7 @@ test('createActivityPanel groups repetitive tool calls in-place and collapses in
   panel.finishTool(s1, { tool: 'search_files', status: 'ok', path: '.', query: 'audit', totalMatches: 8, filesScanned: 3, durationMs: 12 });
 
   const sh1 = panel.startTool({ tool: 'shell', command: 'npm test' });
-  assert.ok(snapshots.at(-1).some(l => /read 3 files/.test(l)));
+  assert.ok(snapshots.at(-1).some(l => /3 reads · 1 search/.test(l)));
   assert.ok(snapshots.at(-1).some(l => /▸ Shell · npm test/.test(l)));
   panel.finishTool(sh1, { tool: 'shell', status: 'ok', command: 'npm test', exitCode: 0, durationMs: 400, filesChanged: 2 });
 
@@ -667,7 +667,7 @@ test('formatReviewCard renders compact bordered cards for LGTM and issues with a
   assert.match(capped, /Auto-review limit reached \(3\/3\)\. Run \/review apply to continue\./);
 });
 
-test('createActivityPanel closes box borders cleanly, uses full terminal width, and redraws on resize', async () => {
+test('createActivityPanel renders a slim borderless live block that adapts cleanly on resize', async () => {
   const { EventEmitter } = await import('node:events');
   const { stripVTControlCharacters } = await import('node:util');
   const plain = terminal(new PassThrough());
@@ -697,31 +697,27 @@ test('createActivityPanel closes box borders cleanly, uses full terminal width, 
   panel.finishTool(null, { tool: 'list_directory', status: 'ok', path: 'frontend/features/calendar', total: 8, durationMs: 2 });
 
   const wideLines = snapshots.at(-1);
-  assert.ok(wideLines.length >= 3);
-  // Uses full width (160 - 2 right margin = 158 total line width; not capped at 100)
-  assert.equal(wideLines[0].length, 158);
-  assert.ok(wideLines[0].startsWith('  ╭─ ') && wideLines[0].endsWith('╮'));
-  assert.ok(wideLines.at(-1).startsWith('  ╰') && wideLines.at(-1).endsWith('╯'));
-  for (const line of wideLines) {
-    assert.equal(line.length, 158);
-  }
-  for (const row of wideLines.slice(1, -1)) {
-    assert.ok(row.startsWith('  │ ') && row.endsWith(' │'));
-  }
-  // Full path is visible without premature 100-col truncation
-  assert.ok(wideLines.some(l => l.includes('frontend/features/calendar')));
+  // Slim borderless layout: 1 status line + 1 breathing spacer line above prompt (no ╭─│╰ box chrome)
+  assert.equal(wideLines.length, 2);
+  assert.equal(wideLines[1], '');
+  assert.match(wideLines[0], /#1 · Thinking · r3 · .*\(1 read · 2 searches · 2 lists\)/);
+  assert.ok(!wideLines[0].includes('╭─') && !wideLines[0].includes('╰'));
+  assert.ok(wideLines[0].length <= 158);
 
-  // Resize down to 64 columns updates immediately and keeps all borders aligned
-  output.columns = 64;
+  // Active tool adds a single ▸ line and stays within width on resize down to 50 cols
+  const activeKey = panel.startTool({ tool: 'read_file', path: 'frontend/features/calendar/very-long-component-name-for-resize-check.tsx' });
+  assert.equal(snapshots.at(-1).length, 3);
+  assert.ok(snapshots.at(-1)[1].includes('frontend/features/calendar'));
+
+  output.columns = 50;
   output.emit('resize');
   const narrowLines = snapshots.at(-1);
-  assert.equal(narrowLines[0].length, 62);
+  assert.equal(narrowLines.length, 3);
   for (const line of narrowLines) {
-    assert.equal(line.length, 62);
+    assert.ok(line.length <= 50, `Expected <= 50 cols, got ${line.length}: ${line}`);
   }
-  assert.ok(narrowLines[0].endsWith('╮'));
-  assert.ok(narrowLines.at(-1).endsWith('╯'));
 
+  panel.finishTool(activeKey, { tool: 'read_file', status: 'ok', path: 'frontend/features/calendar/very-long-component-name-for-resize-check.tsx', bytes: 200, partial: false, startLine: 1, endLine: 10, durationMs: 3 });
   panel.collapse({ status: 'ok' });
   assert.equal(output.listenerCount('resize'), 0);
 });
@@ -1056,11 +1052,19 @@ test('createStatusBar displays live background process rows below a divider and 
     summarizeBackgroundCommand(
       'CUDA_VISIBLE_DEVICES=0 PYTHONPATH=/media/alexander/Tank3/hope-experiments/hnet/venv2/lib/python3.13/site-packages /media/alexander/Tank3/hope-experiments/hnet/venv2/bin/python3 -u /media/alexander/Tank3/hope-experiments/hnet/train_sleep.py --lr 1e-4',
     ),
-    'python3 -u hnet/train_sleep.py --lr 1e-4 (gpu:0)',
+    'hnet/train_sleep.py --lr 1e-4 (gpu:0)',
   );
   assert.equal(
     summarizeBackgroundCommand('export HNET=/home/alex/hnet && python train.py --seed 9'),
-    'python train.py --seed 9',
+    'train.py --seed 9',
+  );
+  assert.equal(
+    summarizeBackgroundCommand('.venv/bin/python -u -m benchmarks.av_brain.run_phase3 --arms aco_dream_sleep --seeds 271'),
+    'run_phase3 --arms aco_dream_sleep --seeds 271',
+  );
+  assert.equal(
+    summarizeBackgroundCommand('.venv/bin/python -c "print(123)"'),
+    'python -c "print(123)"',
   );
 
   const now = Date.now();
@@ -1070,11 +1074,21 @@ test('createStatusBar displays live background process rows below a divider and 
     startedAt: now - 35981000,
     status: 'running',
   }, { width: 70, style: plain, now }));
-  assert.ok(formatted.startsWith('  ● bg-1 [09:59:41] python train.py --seed 9'));
-  assert.ok(formatted.endsWith('running'));
-  assert.equal(formatted.length, 70);
+  assert.equal(formatted, '  ● bg-1 [09:59:41] train.py --seed 9');
 
-  // Status bar expands reservedRows for running jobs, hides old finished jobs, and shows finished count in divider
+  const failedFormatted = stripVTControlCharacters(formatBackgroundJobLine({
+    id: 'bg-2',
+    command: '.venv/bin/python -u -m benchmarks.av_brain.run_phase3 --seeds 42',
+    startedAt: now - 120000,
+    endedAt: now,
+    status: 'failed',
+    exitCode: 1,
+  }, { width: 70, style: plain, now }));
+  assert.ok(failedFormatted.startsWith('  ! bg-2 [00:02:00] run_phase3 --seeds 42'));
+  assert.ok(failedFormatted.endsWith('exit 1'));
+  assert.equal(failedFormatted.length, 70);
+
+  // Status bar expands reservedRows for running jobs, caps at 3 bg rows, omits noisy "finished" count, and hides clean exited jobs during active runs
   let written = '';
   const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 90 });
   tty.on('data', chunk => { written += chunk.toString('utf8'); });
@@ -1093,10 +1107,30 @@ test('createStatusBar displays live background process rows below a divider and 
   assert.equal(bar.reservedRows, 4);
   assert.ok(written.includes('\x1b[1;20r'));
   const cleanOut = stripVTControlCharacters(written);
-  assert.ok(cleanOut.includes('background · 2 running · 1 finished'));
-  assert.ok(cleanOut.includes('● bg-1 [00:02:05] python train_v7.py'));
-  assert.ok(cleanOut.includes('● bg-2 [00:01:00] python eval_v6.py'));
+  assert.ok(cleanOut.includes('background · 2 running (/bg · Ctrl+O)'));
+  assert.equal(cleanOut.includes('finished'), false);
+  assert.ok(cleanOut.includes('● bg-1 [00:02:05] train_v7.py'));
+  assert.ok(cleanOut.includes('● bg-2 [00:01:00] eval_v6.py'));
   assert.equal(cleanOut.includes('old_stopped.py'), false);
+
+  // 6 running jobs cap to 2 shown rows + 1 overflow row (total 5 reserved rows instead of 8)
+  written = '';
+  bar.update({ tokens: 1000, estimated: false }, 'Ready', {
+    backgroundJobs: Array.from({ length: 6 }, (_, i) => ({
+      id: `bg-${105 - i}`,
+      pid: 200 + i,
+      command: `.venv/bin/python -u -m benchmarks.av_brain.run_phase3 --seeds ${42 + i}`,
+      startedAt: now - 300000,
+      status: 'running',
+    })),
+  });
+  assert.equal(bar.reservedRows, 5);
+  const cleanMany = stripVTControlCharacters(written);
+  assert.ok(cleanMany.includes('background · 6 running (/bg · Ctrl+O)'));
+  assert.ok(cleanMany.includes('bg-105'));
+  assert.ok(cleanMany.includes('bg-104'));
+  assert.equal(cleanMany.includes('bg-103'), false);
+  assert.ok(cleanMany.includes('… +4 more running (/bg · Ctrl+O)'));
 
   // When only old finished jobs remain, tray collapses back to 1 status bar row
   written = '';
@@ -1109,7 +1143,7 @@ test('createStatusBar displays live background process rows below a divider and 
   assert.ok(written.includes('\x1b[1;23r'));
   bar.close();
 
-  // Activity panel renders live update_plan checklist with ⎿ tree connector
+  // Activity panel renders compact 1-line live plan progress with active step + spacer
   const snapshots = [];
   const panel = createActivityPanel({
     live: { canLiveRender: true, setLiveBlock(lines) { snapshots.push(lines.map(stripVTControlCharacters)); }, commitLiveBlock() {}, clearLiveBlock() {} },
@@ -1124,9 +1158,9 @@ test('createStatusBar displays live background process rows below a divider and 
   });
   panel.setPhase('Thinking');
   const latest = snapshots.at(-1);
-  assert.ok(latest.some(l => l.includes('⎿  ✓ Inspect real-book data')));
-  assert.ok(latest.some(l => l.includes('● Build V8 continuous encoder')));
-  assert.ok(latest.some(l => l.includes('○ Launch V8 training')));
+  assert.equal(latest.length, 3); // header + 1 compact plan line + breathing spacer
+  assert.ok(latest[1].includes('⎿  Plan 1/3 · ● Build V8 continuous encoder'));
+  assert.equal(latest[2], '');
   panel.collapse({ status: 'ok' });
 });
 
@@ -2888,3 +2922,225 @@ test('interactive neon.mjs startup under a PTY initializes cleanly and handles /
   assert.match(plain, /Session\s+v\d+\.\d+\.\d+/, plain);
   assert.match(plain, /Telegram: off/, plain);
 });
+
+test('createBackgroundExitCoalescer batches rapid clean exits, formats ID ranges, and emits failures immediately', async () => {
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const { createBackgroundExitCoalescer, formatBackgroundIdRange } = await import('./terminal.mjs');
+
+  // ID range formatting
+  assert.equal(formatBackgroundIdRange(['bg-92']), 'bg-92');
+  assert.equal(
+    formatBackgroundIdRange(['bg-92', 'bg-93', 'bg-91', 'bg-90', 'bg-99', 'bg-97', 'bg-98', 'bg-95', 'bg-94', 'bg-96']),
+    'bg-90..bg-99',
+  );
+  assert.equal(formatBackgroundIdRange(['bg-2', 'bg-5']), 'bg-2, bg-5');
+  assert.equal(formatBackgroundIdRange(['bg-1', 'bg-2', 'bg-3', 'bg-7']), 'bg-1..bg-3, bg-7');
+
+  const emitted = [];
+  const coalescer = createBackgroundExitCoalescer({
+    windowMs: 60,
+    onEmit(batch) { emitted.push(batch); },
+  });
+
+  // Stopped jobs are ignored
+  coalescer.push({ jobId: 'bg-0', status: 'stopped' });
+  assert.equal(emitted.length, 0);
+
+  // Failures emit immediately without waiting for the batch window
+  coalescer.push({ jobId: 'bg-1', status: 'failed', exitCode: 1 });
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].length, 1);
+  assert.equal(emitted[0][0].jobId, 'bg-1');
+
+  // Rapid clean exits coalesce into a single batch
+  for (let i = 90; i <= 99; i++) {
+    coalescer.push({ jobId: `bg-${i}`, status: 'exited', exitCode: 0 });
+  }
+  assert.equal(emitted.length, 1);
+  await delay(100);
+  assert.equal(emitted.length, 2);
+  assert.equal(emitted[1].length, 10);
+  assert.equal(formatBackgroundIdRange(emitted[1].map(x => x.jobId)), 'bg-90..bg-99');
+
+  // Clear cancels any pending batch
+  coalescer.push({ jobId: 'bg-100', status: 'exited', exitCode: 0 });
+  coalescer.clear();
+  await delay(100);
+  assert.equal(emitted.length, 2);
+
+  // Fixed window does not starve under continuous arrivals, and maxBatch flushes immediately
+  const fixedBatches = [];
+  const fixed = createBackgroundExitCoalescer({
+    windowMs: 70,
+    maxBatch: 4,
+    onEmit(batch) { fixedBatches.push(batch); },
+  });
+  fixed.push({ jobId: 'bg-1', status: 'exited', exitCode: 0 });
+  await delay(40);
+  fixed.push({ jobId: 'bg-2', status: 'exited', exitCode: 0 });
+  await delay(50);
+  assert.equal(fixedBatches.length, 1);
+  assert.equal(fixedBatches[0].length, 2);
+
+  for (let i = 10; i < 14; i++) fixed.push({ jobId: `bg-${i}`, status: 'exited', exitCode: 0 });
+  assert.equal(fixedBatches.length, 2);
+  assert.equal(fixedBatches[1].length, 4);
+});
+
+test('createLiveTerminal counts blank live-block spacer rows accurately and always resets to column 1 to prevent scrollback seams', async t => {
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const { createChatInput, createLiveTerminal } = await import('./terminal.mjs');
+  let rawOut = '';
+  const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 80 });
+  tty.on('data', chunk => { rawOut += chunk.toString('utf8'); });
+
+  const rl = {
+    line: '',
+    prevRows: 0,
+    getPrompt() { return '▎ steer › '; },
+    prompt() { tty.write('▎ steer › '); },
+  };
+  const live = createLiveTerminal({ stdout: tty, stderr: tty, rl });
+  t.after(() => live.close());
+
+  // 1. Even with promptVisible=false and liveRows=0, setLiveBlock starts with \r so it never appends mid-line
+  rawOut = '';
+  live.setLiveBlock(['  ⠦ #43 · Thinking · 1s', '']);
+  assert.ok(rawOut.startsWith('\x1b[?2026h\r'), `Expected leading CR, got: ${JSON.stringify(rawOut)}`);
+
+  // 2. Subsequent update moves up 2 rows (1 text line + 1 blank spacer line) — NOT 1 row!
+  rawOut = '';
+  live.setLiveBlock(['  ⠧ #43 · Thinking · 2s', '']);
+  assert.ok(rawOut.includes('\x1b[2A\r'), `Expected move up 2 rows for blank spacer, got: ${JSON.stringify(rawOut)}`);
+
+  // 3. writeLog when no prompt/live is active still resets to column 1 with \r\x1b[K
+  live.clearLiveBlock();
+  rawOut = '';
+  live.writeLog('  ✓ bg-92 done [00:01:00] · run_phase3');
+  assert.ok(rawOut.startsWith('\r\x1b[K'), `Expected leading CR+EL on TTY writeLog, got: ${JSON.stringify(rawOut)}`);
+
+  // 4. Oversized live block + multiline prompt in a 6-row scroll region trims live lines to fit <= 6 rows and clamps submission up-move
+  const tightTty = Object.assign(new PassThrough(), { isTTY: true, rows: 11, columns: 40 });
+  const tightInput = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  let tightOut = '';
+  tightTty.on('data', chunk => { tightOut += chunk.toString('utf8'); });
+  const tightFooter = createStatusBar(tightTty, { tokens: 10 }, {
+    handleSigint: false,
+    backgroundJobs: [1, 2, 3].map(i => ({ id: `bg-${i}`, status: 'running', command: 'sleep 10', startedAt: Date.now() })),
+  });
+  const tightRl = createChatInput(tightInput, tightTty, { editorOutput: tightFooter.editorOutput, inputBackground: false });
+  const tightLive = createLiveTerminal({ stdout: tightTty, stderr: tightTty, footer: tightFooter, rl: tightRl });
+  t.after(() => { tightRl.close(); tightLive.close(); tightFooter.close(); });
+
+  assert.equal(tightFooter.reservedRows, 5); // 11 - 5 = 6 scroll rows
+  tightLive.setLiveBlock(['THINKING', 'tool', 'plan', '']);
+  const p1 = tightRl.question('steer> ');
+  tightLive.setPromptVisible(true);
+  tightRl.line = 'a\nb\nc';
+  tightRl.cursor = 5;
+  tightRl.prompt(true);
+  tightOut = '';
+  tightLive.setLiveBlock(['THINKING2', 'tool', 'plan', '']);
+  // Spacer line is dropped so 3 live rows + 3 prompt rows = 6 <= scrollRows (no extra scrolling)
+  assert.ok(tightOut.includes('THINKING2') && tightOut.includes('plan'));
+  assert.equal(tightOut.includes('plan\x1b[K\n\x1b[K\n'), false);
+
+  // Enlarging terminal after a trimmed live block recalculates liveRows from actually rendered lines (3), NOT untrimmed (4)
+  tightTty.rows = 24;
+  tightTty.emit('resize');
+  tightOut = '';
+  tightLive.setLiveBlock(['THINKING3', 'tool', 'plan', '']);
+  // oldPromptCursorRow (2) + oldLive (3 rendered) = 5A (NOT 6A!)
+  assert.ok(tightOut.includes('\x1b[5A\r'), `Expected 5A after resize from trimmed live block, got: ${JSON.stringify(tightOut)}`);
+
+  // Shrink back to 11 rows so submission tests scroll-region clamping
+  tightTty.rows = 11;
+  tightTty.emit('resize');
+  tightRl.write(null, { name: 'return' });
+  const submitted1 = await p1;
+  tightOut = '';
+  tightLive.onPromptSubmitted(submitted1, { echo: false });
+  // Clamped to scrollRows - 1 = 5 (not 6 or 7)
+  assert.ok(tightOut.includes('\x1b[5A\r'), `Expected clamped 5A move, got: ${JSON.stringify(tightOut)}`);
+
+  // 5. Exact-width submitted prompt (40 cols at width 40) moves up liveRows + 2 (accounting for readline wrap)
+  const exactTty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 40 });
+  const exactInput = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  let exactOut = '';
+  exactTty.on('data', chunk => { exactOut += chunk.toString('utf8'); });
+  const exactRl = createChatInput(exactInput, exactTty, { inputBackground: false });
+  const exactLive = createLiveTerminal({ stdout: exactTty, stderr: exactTty, rl: exactRl });
+  t.after(() => { exactRl.close(); exactLive.close(); });
+
+  exactLive.setLiveBlock(['THINKING', '']);
+  const p2 = exactRl.question('steer> ');
+  exactLive.setPromptVisible(true);
+  exactRl.line = 'x'.repeat(33); // 7 + 33 = 40 exact columns
+  exactRl.cursor = 33;
+  exactRl.prompt(true);
+  exactRl.write(null, { name: 'return' });
+  const submitted2 = await p2;
+  exactOut = '';
+  exactLive.onPromptSubmitted(submitted2, { echo: false });
+  // 2 live rows + 2 screen rows for exact-width prompt = 4A (not 3A)
+  assert.ok(exactOut.includes('\x1b[4A\r'), `Expected 4A for exact-width prompt, got: ${JSON.stringify(exactOut)}`);
+});
+
+test('background tray overflow label distinguishes mixed running/failed jobs and narrow 24-col compact plan stays within width', async t => {
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const { displayWidth } = await import('./terminal.mjs');
+  const plain = terminal(new PassThrough());
+  const now = Date.now();
+  let written = '';
+  const tty = Object.assign(new PassThrough(), { isTTY: true, rows: 24, columns: 90 });
+  tty.on('data', chunk => { written += chunk.toString('utf8'); });
+  const bar = createStatusBar(tty, { tokens: 100 }, { model: 'neon', handleSigint: false });
+  t.after(() => bar.close());
+
+  // 3 running + 1 recent failure -> 2 shown, 2 hidden (1 running + 1 failed) -> "+2 more active" (not "+2 more running")
+  written = '';
+  bar.update({ tokens: 100 }, 'Ready', {
+    backgroundJobs: [
+      { id: 'bg-1', command: 'train.py', startedAt: now - 5000, status: 'running' },
+      { id: 'bg-2', command: 'train.py', startedAt: now - 5000, status: 'running' },
+      { id: 'bg-3', command: 'train.py', startedAt: now - 5000, status: 'running' },
+      { id: 'bg-4', command: 'eval.py', startedAt: now - 5000, endedAt: now - 1000, status: 'failed', exitCode: 1 },
+    ],
+  });
+  const cleanMixed = stripVTControlCharacters(written);
+  assert.ok(cleanMixed.includes('3 running · 1 failed'), cleanMixed);
+  assert.ok(cleanMixed.includes('… +2 more active (/bg · Ctrl+O)'), cleanMixed);
+  assert.equal(cleanMixed.includes('+2 more running'), false);
+
+  // Narrow 24-col compact plan (both active and all-done) stays strictly <= 24 cols
+  const snaps = [];
+  const panel = createActivityPanel({
+    live: { canLiveRender: true, setLiveBlock(lines) { snaps.push(lines.map(stripVTControlCharacters)); }, commitLiveBlock() {}, clearLiveBlock() {} },
+    output: { columns: 24 },
+    style: plain,
+    animate: true,
+    plan: [
+      { step: 'Very long step title that must truncate', status: 'in_progress' },
+      { step: 'Second step', status: 'pending' },
+    ],
+  });
+  panel.setPhase('Thinking');
+  for (const line of snaps.at(-1)) {
+    assert.ok(displayWidth(line) <= 24, `Active 24-col plan overflowed (${displayWidth(line)}): ${line}`);
+  }
+  panel.setPlan([
+    { step: 'Step 1', status: 'done' },
+    { step: 'Step 2', status: 'done' },
+  ]);
+  for (const line of snaps.at(-1)) {
+    assert.ok(displayWidth(line) <= 24, `Completed 24-col plan overflowed (${displayWidth(line)}): ${line}`);
+  }
+  panel.collapse({ status: 'ok' });
+});
+

@@ -413,13 +413,104 @@ export function summarizeBackgroundCommand(command) {
       const parts = tok.split('/').filter(Boolean);
       if (isFirst && parts.length >= 2) return parts.at(-1);
       if (parts.length >= 3) return parts.slice(-2).join('/');
+    } else if (isFirst && tok.includes('/') && !tok.startsWith('-')) {
+      const parts = tok.split('/').filter(Boolean);
+      if (parts.length >= 2) return parts.at(-1);
     }
     return tok;
   };
 
-  const tokens = text.split(' ').map((tok, i) => shortenPathToken(tok, i === 0));
+  let tokens = text.split(' ').map((tok, i) => shortenPathToken(tok, i === 0));
+
+  // Strip repetitive Python interpreter boilerplate (`.venv/bin/python -u -m pkg.mod` -> `mod`,
+  // `python3 -u path/train.py` -> `path/train.py`) so distinguishing flags remain visible.
+  if (tokens.length >= 2 && /^python(?:3(?:\.\d+)?)?$/i.test(tokens[0])) {
+    let idx = 1;
+    while (idx < tokens.length && /^-(?:u|B|O|OO|s|E|I)$/.test(tokens[idx])) idx++;
+    if (tokens[idx] === '-m' && idx + 1 < tokens.length) {
+      const mod = tokens[idx + 1];
+      const modShort = mod.includes('.') ? mod.split('.').at(-1) : mod;
+      tokens = [modShort, ...tokens.slice(idx + 2)];
+    } else if (idx < tokens.length && /\.py$/i.test(tokens[idx]) && !tokens[idx].startsWith('-')) {
+      tokens = tokens.slice(idx);
+    }
+  }
+
   const summary = tokens.join(' ');
   return tags.length ? `${summary} (${tags.join(', ')})` : summary;
+}
+
+export function formatBackgroundIdRange(ids = []) {
+  const list = Array.isArray(ids) ? ids.filter(Boolean).map(String) : [];
+  if (!list.length) return '';
+  if (list.length === 1) return list[0];
+  const parsed = [];
+  const other = [];
+  for (const id of list) {
+    const m = id.match(/^bg-(\d+)$/);
+    if (m) parsed.push(Number(m[1]));
+    else other.push(id);
+  }
+  const uniqNums = [...new Set(parsed)].sort((a, b) => a - b);
+  const groups = [];
+  let i = 0;
+  while (i < uniqNums.length) {
+    let j = i;
+    while (j + 1 < uniqNums.length && uniqNums[j + 1] === uniqNums[j] + 1) j++;
+    const runLen = j - i + 1;
+    if (runLen >= 3) groups.push(`bg-${uniqNums[i]}..bg-${uniqNums[j]}`);
+    else {
+      for (let k = i; k <= j; k++) groups.push(`bg-${uniqNums[k]}`);
+    }
+    i = j + 1;
+  }
+  const all = [...groups, ...new Set(other)];
+  if (all.length <= 4) return all.join(', ');
+  return `${all.slice(0, 3).join(', ')} +${all.length - 3}`;
+}
+
+export function createBackgroundExitCoalescer({ onEmit, windowMs = 2500, maxBatch = 25 } = {}) {
+  let pending = [];
+  let timer = null;
+
+  function flush() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!pending.length) return;
+    const batch = pending;
+    pending = [];
+    onEmit?.(batch);
+  }
+
+  function push(info) {
+    if (!info || info.status === 'stopped') return;
+    if (info.status === 'failed') {
+      onEmit?.([info]);
+      return;
+    }
+    pending.push(info);
+    if (pending.length >= Math.max(1, Number(maxBatch) || 25)) {
+      flush();
+      return;
+    }
+    // Fixed batch window (do not reset on subsequent exits) so continuous sweeps never starve notifications.
+    if (!timer) {
+      timer = setTimeout(flush, Math.max(50, Number(windowMs) || 2500));
+      timer.unref?.();
+    }
+  }
+
+  function clear() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    pending = [];
+  }
+
+  return { push, flush, clear };
 }
 
 export function formatBackgroundJobLine(job, { width = 80, style = ui, now = Date.now() } = {}) {
@@ -432,18 +523,6 @@ export function formatBackgroundJobLine(job, { width = 80, style = ui, now = Dat
       : status === 'failed'
         ? style.error('!')
         : style.muted('■');
-  const statusPlain = status === 'running'
-    ? 'running'
-    : status === 'exited'
-      ? (job?.exitCode != null ? `exit ${job.exitCode}` : 'done')
-      : status === 'failed'
-        ? (job?.exitCode != null ? `exit ${job.exitCode}` : 'failed')
-        : 'stopped';
-  const statusStyled = status === 'running'
-    ? style.success(statusPlain)
-    : status === 'failed'
-      ? style.error(statusPlain)
-      : style.muted(statusPlain);
   const idPlain = job?.id ? String(job.id) : '';
   const idStyled = idPlain
     ? (status === 'running'
@@ -456,15 +535,31 @@ export function formatBackgroundJobLine(job, { width = 80, style = ui, now = Dat
   const clock = `[${formatElapsedClock(endRef - (job?.startedAt || now))}]`;
   const cmdSummary = summarizeBackgroundCommand(job?.command || '');
 
-  // Layout: "  ● bg-47 [HH:MM:SS] <command...>  <status>"
   const idSegmentLen = idPlain ? idPlain.length + 1 : 0;
   const prefixPlainLen = 2 + 1 + 1 + idSegmentLen + clock.length + 1;
+
+  // Running jobs already show the green ● dot; drop the redundant trailing "running" label to free command space.
+  if (status === 'running') {
+    const cmdBudget = Math.max(8, cols - prefixPlainLen);
+    const cmdFitted = fitPlain(cmdSummary, cmdBudget);
+    const cmdStyled = style.slate ? style.slate(cmdFitted) : cmdFitted;
+    return `  ${dot} ${idStyled ? idStyled + ' ' : ''}${style.muted(clock)} ${cmdStyled}`;
+  }
+
+  const statusPlain = status === 'exited'
+    ? (job?.exitCode != null ? `exit ${job.exitCode}` : 'done')
+    : status === 'failed'
+      ? (job?.exitCode != null ? `exit ${job.exitCode}` : 'failed')
+      : 'stopped';
+  const statusStyled = status === 'failed'
+    ? style.error(statusPlain)
+    : style.muted(statusPlain);
+
+  // Layout for finished/failed jobs: "  ! bg-47 [HH:MM:SS] <command...>  <exit N>"
   const suffixPlainLen = 2 + statusPlain.length;
   const cmdBudget = Math.max(8, cols - prefixPlainLen - suffixPlainLen);
   const cmdFitted = fitPlain(cmdSummary, cmdBudget);
-  const cmdStyled = status === 'running'
-    ? (style.slate ? style.slate(cmdFitted) : cmdFitted)
-    : style.muted(cmdFitted);
+  const cmdStyled = style.muted(cmdFitted);
   const gap = Math.max(2, cols - prefixPlainLen - displayWidth(cmdFitted) - statusPlain.length);
   return `  ${dot} ${idStyled ? idStyled + ' ' : ''}${style.muted(clock)} ${cmdStyled}${' '.repeat(gap)}${statusStyled}`;
 }
@@ -807,27 +902,36 @@ export function createStatusBar(output, initialContext, options = {}) {
 
   function visibleBgJobs(termRows, now = Date.now()) {
     if (!backgroundJobs.length || !termRows) {
-      return { shown: [], hiddenCount: 0, runningCount: 0, finishedCount: 0, rowCount: 0 };
+      return { shown: [], hiddenCount: 0, runningCount: 0, failedCount: 0, finishedCount: 0, rowCount: 0 };
     }
     const running = [];
-    const recent = [];
+    const recentFailed = [];
+    const recentExited = [];
+    let failedCount = 0;
     for (const job of backgroundJobs) {
       if (job.status === 'running') {
         running.push(job);
-      } else if (job.endedAt && now - job.endedAt < recentFinishedTtlMs) {
-        recent.push(job);
+      } else {
+        if (job.status === 'failed') failedCount++;
+        if (job.endedAt && now - job.endedAt < recentFinishedTtlMs) {
+          if (job.status === 'failed') recentFailed.push(job);
+          else recentExited.push(job);
+        }
       }
     }
-    const activeJobs = [...running, ...recent];
+    // Keep the tray focused: while jobs are running or recently failed, omit clean exit-0 completions.
+    const activeJobs = (running.length > 0 || recentFailed.length > 0)
+      ? [...running, ...recentFailed]
+      : recentExited;
     const runningCount = running.length;
     const finishedCount = backgroundJobs.length - runningCount;
     if (!activeJobs.length) {
-      return { shown: [], hiddenCount: 0, runningCount: 0, finishedCount, rowCount: 0 };
+      return { shown: [], hiddenCount: 0, runningCount: 0, failedCount, finishedCount, rowCount: 0 };
     }
-    // Never let background rows shrink the main scrolling pane below 6 rows.
-    const maxBgLines = Math.max(0, Math.min(6, termRows - 8));
+    // Cap pinned background tray at 3 rows max (and never shrink scrolling pane below 6 rows).
+    const maxBgLines = Math.max(0, Math.min(3, termRows - 8));
     if (maxBgLines <= 0) {
-      return { shown: [], hiddenCount: activeJobs.length, runningCount, finishedCount, rowCount: 0 };
+      return { shown: [], hiddenCount: activeJobs.length, runningCount, failedCount, finishedCount, rowCount: 0 };
     }
     const shown = [];
     let usedRows = 0;
@@ -846,6 +950,7 @@ export function createStatusBar(output, initialContext, options = {}) {
       shown,
       hiddenCount,
       runningCount,
+      failedCount,
       finishedCount,
       rowCount: usedRows + (hiddenCount > 0 ? 1 : 0),
     };
@@ -1102,10 +1207,10 @@ export function createStatusBar(output, initialContext, options = {}) {
     return `${title} ${style.muted('─'.repeat(fill))}`;
   }
 
-  function formatBgTrayDivider(width, { runningCount = 0, finishedCount = 0 } = {}) {
+  function formatBgTrayDivider(width, { runningCount = 0, failedCount = 0 } = {}) {
     const parts = [];
     if (runningCount > 0) parts.push(style.success(`${runningCount} running`));
-    if (finishedCount > 0) parts.push(style.muted(`${finishedCount} finished`));
+    if (failedCount > 0) parts.push(style.error(`${failedCount} failed`));
     const hint = width >= 54 ? ' (/bg · Ctrl+O)' : (width >= 40 ? ' (/bg)' : '');
     const title = `${style.muted('──')} ${style.slate ? style.slate('background') : style.muted('background')}${parts.length ? style.muted(' · ') + parts.join(style.muted(' · ')) : ''}${hint ? style.muted(hint) : ''}`;
     const titleW = displayWidth(title);
@@ -1169,8 +1274,8 @@ export function createStatusBar(output, initialContext, options = {}) {
         trayLines.push('  ' + style.muted(`… +${pinned.otherJobsCount} other background ${pinned.otherJobsCount === 1 ? 'process' : 'processes'} (/bg · Ctrl+O)`));
       }
     } else if (tray.bg.shown.length) {
-      const { shown, hiddenCount, runningCount, finishedCount } = tray.bg;
-      trayLines.push(formatBgTrayDivider(width, { runningCount, finishedCount }));
+      const { shown, hiddenCount, runningCount, failedCount } = tray.bg;
+      trayLines.push(formatBgTrayDivider(width, { runningCount, failedCount }));
       for (const { job, showChart } of shown) {
         trayLines.push(formatBackgroundJobLine(job, { width, style, now }));
         if (showChart) {
@@ -1179,7 +1284,10 @@ export function createStatusBar(output, initialContext, options = {}) {
         }
       }
       if (hiddenCount > 0) {
-        trayLines.push('  ' + style.muted(`… +${hiddenCount} more active background ${hiddenCount === 1 ? 'process' : 'processes'} (/bg)`));
+        const shownRunning = shown.filter(x => x.job.status === 'running').length;
+        const hiddenRunning = Math.max(0, runningCount - shownRunning);
+        const moreLabel = hiddenRunning === hiddenCount ? 'running' : 'active';
+        trayLines.push('  ' + style.muted(`… +${hiddenCount} more ${moreLabel} (/bg · Ctrl+O)`));
       }
     }
     trayLines.push(styleBarLine(line));
@@ -1412,8 +1520,8 @@ export function displayWidth(text) {
 }
 
 function visualRows(text, columns) {
-  if (!text) return 0;
   const cols = Math.max(1, columns || 80);
+  if (!text) return 1;
   return Math.max(1, Math.ceil(displayWidth(text) / cols));
 }
 
@@ -2057,6 +2165,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   let partialReply = '';
   let partialRows = 0;
   let liveLines = [];
+  let renderedLiveLines = [];
   let liveRows = 0;
   let lastPromptTotalRows = 0;
   let lastVisiblePrompt = '';
@@ -2076,11 +2185,45 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     return total;
   }
 
+  function countPromptScreenRows(lines, columns) {
+    const cols = Math.max(1, columns || 80);
+    let total = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const segs = String(lines[i]).replace(/\r\n/g, '\n').split('\n');
+      for (let j = 0; j < segs.length; j++) {
+        const isLast = i === lines.length - 1 && j === segs.length - 1;
+        const w = displayWidth(segs[j]);
+        total += isLast ? (w === 0 ? 1 : Math.floor(w / cols) + 1) : visualRows(segs[j], cols);
+      }
+    }
+    return Math.max(1, total);
+  }
+
+  function fitLiveLinesToBudget(lines, columns, maxRows) {
+    if (!lines.length || maxRows <= 0) return [];
+    let candidate = lines;
+    if (countRows(candidate, columns) <= maxRows) return candidate;
+    // Drop trailing breathing spacer first when vertical space is tight.
+    if (candidate.length > 1 && candidate[candidate.length - 1] === '') {
+      candidate = candidate.slice(0, -1);
+      if (countRows(candidate, columns) <= maxRows) return candidate;
+    }
+    const kept = [];
+    let used = 0;
+    for (const line of candidate) {
+      const r = countRows([line], columns);
+      if (used + r > maxRows) break;
+      kept.push(line);
+      used += r;
+    }
+    return kept;
+  }
+
   function measurePromptTotalRows(columns) {
     if (!canRedraw || !promptVisible) return 0;
     const promptStr = typeof rl.getPrompt === 'function' ? rl.getPrompt() : '';
     const text = promptStr + (rl.line || '');
-    const rows = countRows([text], columns);
+    const rows = countPromptScreenRows([text], columns);
     return Math.max((rl.prevRows || 0) + 1, rows);
   }
 
@@ -2108,7 +2251,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   function onResize() {
     const cols = stderr.columns || 80;
     if (partialReply) partialRows = countRows([partialReply], cols);
-    if (liveLines.length) liveRows = countRows(liveLines, cols);
+    if (renderedLiveLines.length) liveRows = countRows(renderedLiveLines, cols);
     if (canRedraw && promptVisible) lastPromptTotalRows = measurePromptTotalRows(cols);
   }
   if (stderrTty) stderr.on('resize', onResize);
@@ -2138,9 +2281,11 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     if (nextLiveLines !== undefined) liveLines = nextLiveLines;
     if (canRedraw && promptVisible) rl.prevRows = 0;
 
+    const scrollRows = Math.max(1, (stderr.rows || 24) - (footer?.reservedRows || 0));
+    const safeUp = Math.min(up, Math.max(0, scrollRows - 1));
     let buf = '\x1b[?2026h';
-    if (up > 0) buf += `\x1b[${up}A\r`;
-    else if (oldTotalRows > 0) buf += '\r';
+    if (safeUp > 0) buf += `\x1b[${safeUp}A\r`;
+    else if (stderrTty) buf += '\r';
 
     let writtenRows = 0;
 
@@ -2179,12 +2324,22 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       writtenRows += countRows(permanentStderrLines, cols);
     }
 
-    // 3. Active live block
+    // 3. Active live block (trimmed to scroll region budget so oversized frames never scroll on redraw)
     if (drawLive && stderrTty && liveLines.length) {
-      buf += formatOverwriteLines(liveLines);
-      liveRows = countRows(liveLines, cols);
-      writtenRows += liveRows;
+      const estPromptRows = (drawPrompt && canRedraw && promptVisible) ? measurePromptTotalRows(cols) : 0;
+      const estPartialRows = (partialReply && sharedTty && promptVisible) ? countRows([partialReply], cols) : 0;
+      const liveBudget = Math.max(0, scrollRows - estPromptRows - estPartialRows);
+      const renderedLive = fitLiveLinesToBudget(liveLines, cols, liveBudget);
+      renderedLiveLines = renderedLive;
+      if (renderedLive.length) {
+        buf += formatOverwriteLines(renderedLive);
+        liveRows = countRows(renderedLive, cols);
+        writtenRows += liveRows;
+      } else {
+        liveRows = 0;
+      }
     } else if (includeLive) {
+      renderedLiveLines = [];
       liveRows = 0;
     }
 
@@ -2266,6 +2421,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     const next = Array.isArray(lines) ? lines.map(String) : (lines ? [String(lines)] : []);
     if (suspended) {
       liveLines = next;
+      renderedLiveLines = [];
       liveRows = 0;
       return;
     }
@@ -2283,11 +2439,13 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   function clearLiveBlock() {
     if (suspended) {
       liveLines = [];
+      renderedLiveLines = [];
       liveRows = 0;
       return;
     }
     if (!stderrTty || !liveLines.length) {
       liveLines = [];
+      renderedLiveLines = [];
       liveRows = 0;
       return;
     }
@@ -2298,6 +2456,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     const finalLines = Array.isArray(lines) ? lines.map(String) : (lines ? [String(lines)] : []);
     if (suspended) {
       liveLines = [];
+      renderedLiveLines = [];
       liveRows = 0;
       for (const fl of finalLines) queueDeferred('log', fl);
       return;
@@ -2305,6 +2464,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     if (!stderrTty) {
       if (finalLines.length) stderr.write(finalLines.join('\n') + '\n');
       liveLines = [];
+      renderedLiveLines = [];
       liveRows = 0;
       return;
     }
@@ -2333,7 +2493,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     const hasPrompt = canRedraw && promptVisible;
     const hasLive = stderrTty && liveLines.length > 0;
     if (!hasPrompt && !hasLive) {
-      stderr.write(line + '\n');
+      stderr.write((stderrTty ? '\r\x1b[K' : '') + line + '\n');
       return;
     }
     const flushPartial = (partialReply && sharedTty && promptVisible) ? partialReply + '\n' : '';
@@ -2387,7 +2547,10 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
   function setPromptVisible(visible) {
     const next = Boolean(visible);
     if (!next) {
-      if (promptVisible) liveRows = 0;
+      if (promptVisible) {
+        renderedLiveLines = [];
+        liveRows = 0;
+      }
       partialReply = '';
       partialRows = 0;
     }
@@ -2405,26 +2568,37 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     const submitted = String(submittedText ?? '');
     const submittedLines = submitted.replace(/\r\n/g, '\n').split('\n');
     const submittedWithPrompt = submittedLines.map((seg, i) => (i === 0 ? promptStr + seg : seg));
-    const submittedRows = Math.max(1, countRows(submittedWithPrompt, cols));
+    const submittedScreenRows = countPromptScreenRows(submittedWithPrompt, cols);
+    const echoedRows = Math.max(1, countRows(submittedWithPrompt, cols));
+    const maxScrollRows = Math.max(1, (stderr.rows || 24) - (footer?.reservedRows || 0));
 
     // When an active live block or partial reply was above the prompt as the user hit Enter,
     // lift the submitted prompt cleanly ABOVE the live region so the panel is never torn or duplicated.
     if (canRedraw && wasVisible && !suspended && (liveRows > 0 || partialRows > 0)) {
-      const up = liveRows + partialRows + submittedRows;
+      const rawUp = liveRows + partialRows + submittedScreenRows;
+      const safeUp = Math.min(rawUp, Math.max(0, maxScrollRows - 1));
       let buf = '\x1b[?2026h';
-      if (up > 0) buf += `\x1b[${up}A\r`;
+      if (safeUp > 0) buf += `\x1b[${safeUp}A\r`;
+      else if (stderrTty) buf += '\r';
       let writtenRows = 0;
       if (echo && submitted.trim()) {
         buf += rl.inputBackground
           ? formatStyledInputLines(submittedWithPrompt, cols, rl.inputBackground)
           : formatOverwriteLines(submittedWithPrompt);
-        writtenRows += submittedRows;
+        writtenRows += echoedRows;
       }
       if (liveLines.length) {
-        buf += formatOverwriteLines(liveLines);
-        liveRows = countRows(liveLines, cols);
-        writtenRows += liveRows;
+        const renderedLive = fitLiveLinesToBudget(liveLines, cols, maxScrollRows);
+        renderedLiveLines = renderedLive;
+        if (renderedLive.length) {
+          buf += formatOverwriteLines(renderedLive);
+          liveRows = countRows(renderedLive, cols);
+          writtenRows += liveRows;
+        } else {
+          liveRows = 0;
+        }
       } else {
+        renderedLiveLines = [];
         liveRows = 0;
       }
       if (partialReply && sharedTty) {
@@ -2444,7 +2618,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
         partialReply = '';
         partialRows = 0;
       }
-      const extraRows = up - writtenRows;
+      const extraRows = Math.max(0, safeUp - writtenRows);
       if (extraRows > 0) {
         buf += clearExtraRowsSeq(extraRows, 0);
       }
@@ -2455,16 +2629,16 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
       return;
     }
 
-    const maxScrollRows = Math.max(1, (stderr.rows || 24) - (footer?.reservedRows || 0));
-    if (!echo && canRedraw && wasVisible && !suspended && submittedRows < maxScrollRows) {
+    if (!echo && canRedraw && wasVisible && !suspended && submittedScreenRows < maxScrollRows) {
       let buf = '\x1b[?2026h';
-      buf += `\x1b[${submittedRows}A\r`;
-      buf += clearExtraRowsSeq(submittedRows, 0);
+      buf += `\x1b[${submittedScreenRows}A\r`;
+      buf += clearExtraRowsSeq(submittedScreenRows, 0);
       buf += '\x1b[?2026l';
       stderr.write(buf);
     }
 
     promptVisible = false;
+    renderedLiveLines = [];
     liveRows = 0;
     partialReply = '';
     partialRows = 0;
@@ -2517,6 +2691,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     const pending = deferredWrites.splice(0, deferredWrites.length);
     const savedLive = liveLines;
     liveLines = [];
+    renderedLiveLines = [];
     liveRows = 0;
     for (const item of pending) {
       if (item.kind === 'log') writeLog(item.text);
@@ -2529,6 +2704,7 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
 
   function clearScreen() {
     liveLines = [];
+    renderedLiveLines = [];
     liveRows = 0;
     partialReply = '';
     partialRows = 0;
@@ -5273,8 +5449,8 @@ export function createActivityPanel({
   }
 
   function renderLiveLines() {
-    const width = getWidth();
-    const innerWidth = Math.max(4, width - 4);
+    const cols = Math.max(24, Number(output?.columns) || 80);
+    const maxLineWidth = Math.max(20, cols - 4);
     const spin = frames[frame % frames.length];
     const elapsed = formatDurationShort(performance.now() - startedAt);
     const headerParts = [
@@ -5285,99 +5461,42 @@ export function createActivityPanel({
       elapsed,
     ].filter(Boolean);
     const titleBase = headerParts.join(' · ');
-    const maxHeaderWidth = Math.max(2, width - 6);
-    const baseHeader = `${spin} ${titleBase}`;
-    const labelRoom = Math.max(0, maxHeaderWidth - displayWidth(baseHeader) - 3);
-    const titleLabel = (label && labelRoom >= 12) ? ` · ${fitPlain(label, labelRoom)}` : '';
-    const headerText = fitPlain(`${baseHeader}${titleLabel}`, maxHeaderWidth);
-    const topFill = Math.max(1, width - displayWidth(headerText) - 5);
-    const frameBorder = style.sky || style.muted;
-    const topLine = `  ${frameBorder('╭─ ')}${style.accent(headerText)}${frameBorder(' ' + '─'.repeat(topFill) + '╮')}`;
-
-    function frameRow(content) {
-      return `  ${frameBorder('│')} ${padRight(content, innerWidth)} ${frameBorder('│')}`;
-    }
 
     const stats = aggregateStats();
-    const rows = [];
-
-    // Collapsed completed categories (keeps vertical footprint tiny even across 30+ tool calls)
-    const inspectParts = [];
+    const compactParts = [];
     if (stats.reads.length) {
-      inspectParts.push(`read ${stats.reads.length} ${stats.reads.length === 1 ? 'file' : 'files'} (${summarizeNames(stats.reads, 2)})`);
+      compactParts.push(`${stats.reads.length} ${stats.reads.length === 1 ? 'read' : 'reads'}`);
     }
     if (stats.searches.length) {
-      inspectParts.push(`searched ${stats.searches.length === 1 ? JSON.stringify(fitPlain(stats.searches[0], 20)) : `${stats.searches.length} queries`}`);
+      compactParts.push(`${stats.searches.length} ${stats.searches.length === 1 ? 'search' : 'searches'}`);
     }
     if (stats.lists.length) {
-      inspectParts.push(`listed ${summarizeNames(stats.lists, 2)}`);
+      compactParts.push(`${stats.lists.length} ${stats.lists.length === 1 ? 'list' : 'lists'}`);
     }
-    if (inspectParts.length) {
-      rows.push(frameRow(`${style.success('✓')} ${style.muted(fitPlain(inspectParts.join(' · '), innerWidth - 2))}`));
-    }
-
     if (stats.edits.length) {
-      const declinedEdits = stats.edits.filter(e => e.status === 'declined').length;
-      if (stats.edits.length === 1) {
-        const e = stats.edits[0];
-        const verb = e.tool === 'write_file'
-          ? 'write'
-          : e.tool === 'delete_file'
-            ? 'delete'
-            : e.tool === 'move_file'
-              ? 'move'
-              : 'edit';
-        const mark = e.status === 'ok' ? style.success('✓') : style.muted('–');
-        const detail = e.status === 'declined'
-          ? 'declined'
-          : e.change === 'deleted'
-            ? 'deleted'
-            : e.change === 'moved'
-              ? `from ${e.fromPath || ''}`
-              : e.change === 'added'
-                ? `added, ${e.lines ?? 0} lines`
-                : e.change === 'unchanged'
-                  ? 'unchanged'
-                  : `+${e.additions ?? 0}/-${e.deletions ?? 0}`;
-        rows.push(frameRow(`${mark} ${style.muted(fitPlain(`${verb} ${e.path} (${detail})`, innerWidth - 2))}`));
-      } else {
-        const paths = stats.edits.map(e => e.path || 'file');
-        const mark = declinedEdits > 0 ? style.attention('!') : style.success('✓');
-        const suffix = declinedEdits ? ` · ${declinedEdits} declined` : '';
-        rows.push(frameRow(`${mark} ${style.muted(fitPlain(`edited ${stats.edits.length} files (${summarizeNames(paths, 2)})${suffix}`, innerWidth - 2))}`));
-      }
+      compactParts.push(`${stats.edits.length} ${stats.edits.length === 1 ? 'edit' : 'edits'}`);
     }
-
     if (stats.shells.length) {
-      const okCount = stats.shells.filter(s => s.status === 'ok').length;
       const failCount = stats.shells.filter(s => s.status === 'error').length;
-      const declinedCount = stats.shells.filter(s => s.status === 'declined').length;
-      if (stats.shells.length === 1) {
-        const s = stats.shells[0];
-        const mark = s.status === 'ok' ? style.success('✓') : s.status === 'declined' ? style.muted('–') : style.attention('!');
-        const detail = s.status === 'ok'
-          ? (s.filesChanged ? `${s.filesChanged} ${s.filesChanged === 1 ? 'file' : 'files'} changed` : 'ok')
-          : s.status === 'declined'
-            ? 'declined'
-            : `exit ${s.exitCode ?? '?'}`;
-        const cmdText = fitPlain(`shell (${detail}): ${s.command}`, innerWidth - 2);
-        rows.push(frameRow(`${mark} ${style.muted(cmdText)}`));
-      } else {
-        const mark = failCount > 0 ? style.attention('!') : style.success('✓');
-        const parts = [`${stats.shells.length} shell`, `${okCount} ok`];
-        if (failCount) parts.push(`${failCount} failed`);
-        if (declinedCount) parts.push(`${declinedCount} declined`);
-        if (stats.filesChanged) parts.push(`${stats.filesChanged} ${stats.filesChanged === 1 ? 'file' : 'files'} changed`);
-        rows.push(frameRow(`${mark} ${style.muted(fitPlain(parts.join(' · '), innerWidth - 2))}`));
-      }
+      compactParts.push(`${stats.shells.length} shell${failCount ? `, ${failCount} failed` : ''}`);
     }
-
     if (stats.errors.length) {
-      const latestErr = stats.errors.at(-1);
-      rows.push(frameRow(`${style.attention('!')} ${style.muted(fitPlain(`${latestErr.tool}: ${latestErr.error}`, innerWidth - 2))}`));
+      compactParts.push(`${stats.errors.length} ${stats.errors.length === 1 ? 'err' : 'errs'}`);
     }
 
-    // Active in-flight tools (grouped if multiple parallel reads/searches)
+    const baseHeader = `${spin} ${titleBase}`;
+    const statsText = compactParts.length ? `(${compactParts.join(' · ')})` : '';
+    const statsRoom = statsText ? displayWidth(statsText) + 2 : 0;
+    const labelRoom = Math.max(0, maxLineWidth - displayWidth(baseHeader) - statsRoom - 3);
+    const titleLabel = (label && labelRoom >= 12) ? ` · ${fitPlain(label, labelRoom)}` : '';
+    const headerPlain = fitPlain(`${baseHeader}${titleLabel}`, maxLineWidth);
+    const remForStats = maxLineWidth - displayWidth(headerPlain) - 2;
+    const statsSuffix = statsText && remForStats >= 10
+      ? `  ${style.muted(fitPlain(statsText, remForStats))}`
+      : '';
+    const out = [`  ${style.accent(headerPlain)}${statsSuffix}`];
+
+    // Active in-flight tools (only shown when 1+ tools are actively running)
     const activeList = [...activeTools.values()];
     if (activeList.length === 1) {
       const item = activeList[0];
@@ -5414,36 +5533,42 @@ export function createActivityPanel({
             : item.tool === 'start_plan'
               ? `Plan · ${item.title || ''}`
               : `${item.tool}${toolDur}`;
-      rows.push(frameRow(`${style.accent('▸')} ${fitPlain(activeLabel, innerWidth - 2)}`));
+      out.push(`    ${style.accent('▸')} ${fitPlain(activeLabel, Math.max(12, maxLineWidth - 4))}`);
     } else if (activeList.length > 1) {
       const names = activeList.map(i => i.path || i.query || i.command || i.jobId || i.tool);
-      rows.push(frameRow(`${style.accent('▸')} ${fitPlain(`Running ${activeList.length} tools (${summarizeNames(names, 3)})`, innerWidth - 2)}`));
+      out.push(`    ${style.accent('▸')} ${fitPlain(`Running ${activeList.length} tools (${summarizeNames(names, 3)})`, Math.max(12, maxLineWidth - 4))}`);
     }
 
-    const bottomLine = `  ${frameBorder('╰' + '─'.repeat(Math.max(1, width - 2)) + '╯')}`;
-    const out = [topLine, ...rows.slice(-4), bottomLine];
+    // Compact 1-line plan progress (current active step + done/total), strictly bounded to terminal width
     if (planSteps.length > 0) {
       const done = planSteps.filter(s => s.status === 'done').length;
-      const planMax = Math.max(16, (output?.columns || 80) - 10);
-      for (let i = 0; i < Math.min(planSteps.length, 6); i++) {
-        const item = planSteps[i];
-        const prefix = i === 0 ? style.muted('  ⎿  ') : '     ';
-        const icon = item.status === 'done'
-          ? style.success('✓')
-          : item.status === 'in_progress'
-            ? style.accent('●')
-            : style.muted('○');
-        const text = item.status === 'done'
-          ? style.muted(fitPlain(item.step, planMax))
-          : item.status === 'in_progress'
-            ? style.strong(fitPlain(item.step, planMax))
-            : style.muted(fitPlain(item.step, planMax));
-        out.push(`${prefix}${icon} ${text}`);
-      }
-      if (planSteps.length > 6) {
-        out.push(`     ${style.muted(`… +${planSteps.length - 6} more (${done}/${planSteps.length} done)`)}`);
+      const total = planSteps.length;
+      const activeStep = planSteps.find(s => s.status === 'in_progress') || planSteps.find(s => s.status !== 'done');
+      const lead = `  ⎿  Plan ${done}/${total} · `;
+      const maxPlanWidth = Math.max(8, cols - 2);
+      const avail = maxPlanWidth - displayWidth(lead) - 2; // 2 cols for "<icon> "
+      if (activeStep) {
+        if (avail >= 4) {
+          const icon = activeStep.status === 'in_progress' ? style.accent('●') : style.muted('○');
+          const text = activeStep.status === 'in_progress'
+            ? style.strong(fitPlain(activeStep.step, avail))
+            : style.muted(fitPlain(activeStep.step, avail));
+          out.push(`${style.muted(lead)}${icon} ${text}`);
+        } else {
+          out.push(style.muted(fitPlain(`  ⎿  Plan ${done}/${total} · ${activeStep.step}`, maxPlanWidth)));
+        }
+      } else {
+        const doneLabel = avail >= 18 ? 'All steps complete' : 'Done';
+        if (avail >= 4) {
+          out.push(`${style.muted(lead)}${style.success('✓')} ${style.muted(fitPlain(doneLabel, avail))}`);
+        } else {
+          out.push(style.muted(fitPlain(`  ⎿  Plan ${done}/${total} ✓`, maxPlanWidth)));
+        }
       }
     }
+
+    // 1-row visual breathing gap between live activity and the steer/queue input prompt
+    out.push('');
     return out;
   }
 

@@ -1566,7 +1566,7 @@ test('relay supports /bg to list, inspect logs, stop, and clear background proce
   await relay.handleUpdate({ update_id: 320, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg' } });
   const bgListText = api.sent.at(-1).text;
   assert.match(bgListText, /Running \(1\)/);
-  assert.match(bgListText, /bg-1.*python3 train\.py \(gpu:0\)/);
+  assert.match(bgListText, /bg-1.*train\.py \(gpu:0\)/);
   assert.match(bgListText, /\+2 older finished/);
 
   // notifyBackgroundExit pushes a concise failure alert to the active chat
@@ -1578,7 +1578,7 @@ test('relay supports /bg to list, inspect logs, stop, and clear background proce
     command: 'CUDA_VISIBLE_DEVICES=0 PYTHONPATH=/a/b/c /a/b/venv/bin/python3 /a/b/train_sleep.py',
   });
   assert.match(api.sent.at(-1).text, /🔴 <b>bg-46<\/b> failed \(exit 1\) \[00:21:33\]/);
-  assert.match(api.sent.at(-1).text, /python3 b\/train_sleep\.py \(gpu:0\)/);
+  assert.match(api.sent.at(-1).text, /b\/train_sleep\.py \(gpu:0\)/);
 
   await relay.handleUpdate({ update_id: 321, message: { chat: { id: 42 }, from: { id: 42 }, text: '/bg logs bg-1' } });
   assert.match(api.sent.at(-1).text, /epoch 1 loss=0\.42/);
