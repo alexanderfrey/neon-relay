@@ -1638,10 +1638,11 @@ test('graceful offline wait-and-resume handles prolonged disconnects, mid-stream
     formatOfflineDuration,
     isCancelled,
     isNetworkDisconnectError,
+    isTimeoutError,
     parseOfflineWaitMs,
   } = await import('./agent.mjs');
 
-  // 1. Helpers & error classification (including Node 22 AggregateError + TimeoutError)
+  // 1. Helpers & error classification (including Node 22 AggregateError; TimeoutError is classified separately from offline disconnects)
   assert.equal(parseOfflineWaitMs(undefined), 30 * 60 * 1000);
   assert.equal(parseOfflineWaitMs('120'), 120_000);
   assert.equal(parseOfflineWaitMs('0'), 0);
@@ -1660,7 +1661,8 @@ test('graceful offline wait-and-resume handles prolonged disconnects, mid-stream
   const badUrlErr = new TypeError('Invalid URL');
   assert.equal(isNetworkDisconnectError(dnsErr), true);
   assert.equal(isNetworkDisconnectError(aggErr), true);
-  assert.equal(isNetworkDisconnectError(timeoutErr), true);
+  assert.equal(isTimeoutError(timeoutErr), true);
+  assert.equal(isNetworkDisconnectError(timeoutErr), false);
   assert.equal(isNetworkDisconnectError(badUrlErr), false);
   assert.equal(isNetworkDisconnectError(new CancelledError()), false);
 

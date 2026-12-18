@@ -20,8 +20,9 @@ import {
   reportedTokens,
   transcriptParts,
 } from './context.mjs';
-import { readGeminiStream, streamedReply } from './gemini-stream.mjs';
+import { readGeminiStream, readResponseTextWithTimeout, streamedReply } from './gemini-stream.mjs';
 import {
+  classifyPlanRecoveryCategory,
   defaultPlanRelPath,
   formatPlanMarkdown as formatPlanBlueprint,
   normalizeAutoPlanMode,
@@ -373,6 +374,62 @@ export function formatOfflineDuration(ms) {
   return hrs > 0 ? `${hrs}h ${pad(mins)}m` : `${mins}m ${pad(secs)}s`;
 }
 
+export function parseTimeoutMs(value, defaultMs = 180_000) {
+  if (value === undefined || value === null || String(value).trim() === '') return defaultMs;
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === '0' || normalized === 'off' || normalized === 'false' || normalized === 'no' || normalized === 'infinite' || normalized === 'none') {
+    return 0;
+  }
+  const secs = Number(normalized);
+  if (Number.isFinite(secs) && secs > 0) return Math.round(secs * 1000);
+  return defaultMs;
+}
+
+function hasNonRetryableHttpStatus(error) {
+  const queue = [error];
+  const seen = new Set();
+  while (queue.length) {
+    const cur = queue.shift();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    const st = Number(cur.status);
+    if (Number.isInteger(st) && st >= 400 && st < 500 && st !== 408 && st !== 429) return true;
+    const msg = String(cur.message || '');
+    const m = msg.match(/\bHTTP\s+(\d{3})\b/i);
+    if (m) {
+      const code = Number(m[1]);
+      if (code >= 400 && code < 500 && code !== 408 && code !== 429) return true;
+    }
+    if (cur.cause) queue.push(cur.cause);
+    if (Array.isArray(cur.errors)) {
+      for (const nested of cur.errors) queue.push(nested);
+    }
+  }
+  return false;
+}
+
+export function isTimeoutError(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (hasNonRetryableHttpStatus(error)) return false;
+  const queue = [error];
+  const seen = new Set();
+  while (queue.length) {
+    const cur = queue.shift();
+    if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+    seen.add(cur);
+    if (cur.name === 'TimeoutError' || Boolean(cur.timeoutKind)) return true;
+    const code = String(cur.code || '');
+    if (code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') return true;
+    const msg = String(cur.message || '');
+    if (/\b(?:operation timed out|request timed out|stream stalled)\b/i.test(msg)) return true;
+    if (cur.cause) queue.push(cur.cause);
+    if (Array.isArray(cur.errors)) {
+      for (const nested of cur.errors) queue.push(nested);
+    }
+  }
+  return false;
+}
+
 const NETWORK_DISCONNECT_CODES = new Set([
   'ENOTFOUND',
   'EAI_AGAIN',
@@ -392,14 +449,13 @@ const NETWORK_DISCONNECT_CODES = new Set([
   'ERR_SOCKET_CLOSED',
   'UND_ERR_CONNECT_TIMEOUT',
   'UND_ERR_SOCKET',
-  'UND_ERR_HEADERS_TIMEOUT',
-  'UND_ERR_BODY_TIMEOUT',
   'UND_ERR_CLOSED',
 ]);
 
 export function isNetworkDisconnectError(error, signal = null) {
   if (!error || isCancelled(error, signal) || signal?.aborted) return false;
-  if (error?.name === 'TimeoutError') return true;
+  if (hasNonRetryableHttpStatus(error)) return false;
+  if (isTimeoutError(error)) return false;
   const queue = [error];
   const seen = new Set();
   while (queue.length) {
@@ -2934,6 +2990,10 @@ export function createAgentSession({
   offlineWaitMs = 30 * 60 * 1000,
   offlineInitialBackoffMs = 1000,
   offlineMaxBackoffMs = 15_000,
+  requestTimeoutMs = 180_000,
+  streamIdleTimeoutMs = 180_000,
+  streamProgressTimeoutMs = undefined,
+  maxTimeoutRetries = 3,
 } = {}) {
   const isGemini = provider === 'gemini';
   const geminiBase = baseUrl ? normalizeBaseUrl(baseUrl) : 'https://generativelanguage.googleapis.com/v1beta';
@@ -3010,14 +3070,111 @@ export function createAgentSession({
     return planItems.map(item => `- ${icon(item.status)} ${item.step}`).join('\n');
   }
 
-  function fetchWithTimeout(url, body, headers, signal) {
-    return fetchImpl(url, {
-      method: 'POST',
-      redirect: 'error',
-      signal: signal ? AbortSignal.any([AbortSignal.timeout(180000), signal]) : AbortSignal.timeout(180000),
-      headers: { 'content-type': 'application/json', ...headers },
-      body: JSON.stringify(body),
-    });
+  function createHeadersTimeoutError(timeoutMs) {
+    const secs = Math.max(1, Math.round(timeoutMs / 1000));
+    const err = new Error(`Request timed out waiting for response headers (${secs}s).`);
+    err.name = 'TimeoutError';
+    err.code = 'UND_ERR_HEADERS_TIMEOUT';
+    err.timeoutKind = 'headers';
+    return err;
+  }
+
+  async function fetchWithTimeout(url, body, headers, signal, { keepTimeoutForBody = false } = {}) {
+    const useTimeout = Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0;
+    if (keepTimeoutForBody) {
+      const reqSignal = useTimeout
+        ? (signal ? AbortSignal.any([AbortSignal.timeout(requestTimeoutMs), signal]) : AbortSignal.timeout(requestTimeoutMs))
+        : signal;
+      return fetchImpl(url, {
+        method: 'POST',
+        redirect: 'error',
+        ...(reqSignal ? { signal: reqSignal } : {}),
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      });
+    }
+
+    const reqController = new AbortController();
+    let onParentAbort = null;
+    const cleanupSignal = () => {
+      if (signal && onParentAbort) {
+        signal.removeEventListener('abort', onParentAbort);
+        onParentAbort = null;
+      }
+    };
+    if (signal) {
+      if (signal.aborted) {
+        reqController.abort(signal.reason);
+      } else {
+        onParentAbort = () => reqController.abort(signal.reason);
+        signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+
+    let headersTimer = null;
+    let headersTimeoutErr = null;
+    if (useTimeout && !reqController.signal.aborted) {
+      headersTimer = setTimeout(() => {
+        headersTimeoutErr = createHeadersTimeoutError(requestTimeoutMs);
+        reqController.abort(headersTimeoutErr);
+      }, requestTimeoutMs);
+    }
+
+    try {
+      const response = await fetchImpl(url, {
+        method: 'POST',
+        redirect: 'error',
+        signal: reqController.signal,
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      });
+      if (headersTimer) {
+        clearTimeout(headersTimer);
+        headersTimer = null;
+      }
+      if (response && typeof response === 'object') {
+        Object.defineProperty(response, '_abortStream', {
+          value: reason => { try { reqController.abort(reason); } catch {} },
+          enumerable: false,
+          configurable: true,
+        });
+        Object.defineProperty(response, '_cleanupSignal', {
+          value: cleanupSignal,
+          enumerable: false,
+          configurable: true,
+        });
+      } else {
+        cleanupSignal();
+      }
+      return response;
+    } catch (error) {
+      if (headersTimer) {
+        clearTimeout(headersTimer);
+        headersTimer = null;
+      }
+      cleanupSignal();
+      if (headersTimeoutErr && !signal?.aborted) throw headersTimeoutErr;
+      throw error;
+    }
+  }
+
+  function makeStreamReadOptions(response, signal, extra = {}) {
+    return {
+      idleTimeoutMs: streamIdleTimeoutMs,
+      ...(streamProgressTimeoutMs !== undefined ? { progressTimeoutMs: streamProgressTimeoutMs } : {}),
+      signal,
+      onTimeout: err => response?._abortStream?.(err),
+      ...extra,
+    };
+  }
+
+  async function readClonedBodyTextSafely(response, signal) {
+    try {
+      return await readResponseTextWithTimeout(response.clone(), makeStreamReadOptions(response, signal));
+    } catch (err) {
+      if (isTimeoutError(err) || isCancelled(err, signal) || signal?.aborted) throw err;
+      return '';
+    }
   }
 
   function openAiHeaders() {
@@ -3058,9 +3215,11 @@ export function createAgentSession({
       : rawWait;
   }
 
-  async function postWithRetry(requestFn, signal, onRetry, { allowOfflineWait = true, onReconnect = null } = {}) {
+  async function postWithRetry(requestFn, signal, onRetry, { allowOfflineWait = true, onReconnect = null, timeoutBudget = null } = {}) {
     const retryable = new Set([429, 500, 502, 503, 504]);
     const maxHttpAttempts = 3;
+    const defaultCap = Math.max(0, Number.isFinite(maxTimeoutRetries) ? maxTimeoutRetries : 3);
+    const budget = timeoutBudget || { used: 0, max: defaultCap };
     let httpAttempts = 0;
     let quickErrorAttempts = 0;
     let offlineSince = null;
@@ -3072,6 +3231,19 @@ export function createAgentSession({
         response = await requestFn();
       } catch (error) {
         if (isCancelled(error, signal) || signal?.aborted) throw error;
+        if (isTimeoutError(error)) {
+          if (budget.used >= budget.max) throw error;
+          budget.used++;
+          const baseMs = Math.min(offlineMaxBackoffMs, offlineInitialBackoffMs * (2 ** Math.min(budget.used, 4)));
+          const jitter = Math.min(400, Math.floor(baseMs * 0.2 * Math.random()));
+          const waitMs = baseMs + jitter;
+          onRetry?.(
+            `${providerLabel} timed out · retrying (${budget.used}/${budget.max}) in ${Math.max(1, Math.ceil(waitMs / 1000))}s`,
+            { offline: false, timeout: true, waitMs, attempt: budget.used, maxAttempts: budget.max },
+          );
+          await delay(waitMs, undefined, { signal });
+          continue;
+        }
         const disconnect = isNetworkDisconnectError(error, signal);
         if (disconnect && allowOfflineWait && offlineWaitMs > 0) {
           if (offlineSince === null) offlineSince = Date.now();
@@ -3090,12 +3262,12 @@ export function createAgentSession({
             signal,
             offlineSince,
             onTick: isOffline
-              ? (remMs, elMs) => onRetry?.(formatMsg(remMs, elMs), { offline: true, elapsedMs: elMs, waitMs: remMs, attempt: offlineAttempts })
+              ? (remMs, elMs) => onRetry?.(formatMsg(remMs, elMs), { offline: true, elapsedMs: elMs, waitMs: remMs, attempt: offlineAttempts, tick: true })
               : null,
           });
           continue;
         }
-        if (error?.name === 'TimeoutError' || quickErrorAttempts >= maxHttpAttempts) throw error;
+        if (quickErrorAttempts >= maxHttpAttempts) throw error;
         quickErrorAttempts++;
         const baseMs = Math.min(offlineMaxBackoffMs, offlineInitialBackoffMs * quickErrorAttempts);
         const jitter = Math.min(400, Math.floor(baseMs * 0.2 * Math.random()));
@@ -3120,13 +3292,14 @@ export function createAgentSession({
         ? retryAfter * 1000
         : (1000 * httpAttempts * httpAttempts) + Math.floor(Math.random() * 500);
       await response.body?.cancel().catch(() => {});
+      response?._cleanupSignal?.();
       onRetry?.(`${providerLabel} busy (HTTP ${response.status}) · retrying in ${Math.ceil(waitMs / 1000)}s`, { offline: false, waitMs, attempt: httpAttempts });
       await delay(waitMs, undefined, { signal });
     }
   }
 
-  async function postOpenAiChat(body, signal, onRetry, { buildFallbackBody = null, allowOfflineWait = true, onReconnect = null } = {}) {
-    const retryOpts = { allowOfflineWait, onReconnect };
+  async function postOpenAiChat(body, signal, onRetry, { buildFallbackBody = null, allowOfflineWait = true, onReconnect = null, timeoutBudget = null } = {}) {
+    const retryOpts = { allowOfflineWait, onReconnect, timeoutBudget };
     const reqBody = openAiIncludeUsage
       ? { ...body, stream: true, stream_options: { include_usage: true } }
       : { ...body, stream: true };
@@ -3137,9 +3310,10 @@ export function createAgentSession({
       retryOpts,
     );
     if (response.status === 400) {
-      const clonedText = await response.clone().text().catch(() => '');
+      const clonedText = await readClonedBodyTextSafely(response, signal);
       if (openAiIncludeUsage && /stream_options|include_usage/i.test(clonedText)) {
         await response.body?.cancel().catch(() => {});
+        response?._cleanupSignal?.();
         openAiIncludeUsage = false;
         response = await postWithRetry(
           () => fetchWithTimeout(openAiChatEndpoint, { ...body, stream: true }, openAiHeaders(), signal),
@@ -3149,6 +3323,7 @@ export function createAgentSession({
         );
       } else if (openAiCacheControl && buildFallbackBody && /cache_control|ephemeral|content/i.test(clonedText)) {
         await response.body?.cancel().catch(() => {});
+        response?._cleanupSignal?.();
         openAiCacheControl = false;
         const fallbackBody = buildFallbackBody();
         const retryBody = openAiIncludeUsage
@@ -3176,6 +3351,7 @@ export function createAgentSession({
         { generateContentRequest: { model: 'models/' + modelName, ...settings, contents } },
         { 'x-goog-api-key': key },
         signal,
+        { keepTimeoutForBody: true },
       ),
       signal,
       onRetry,
@@ -3218,7 +3394,16 @@ export function createAgentSession({
         onRetry,
         { allowOfflineWait, onReconnect },
       );
-      await readGeminiStream(response, text => { summary += text; }, update => Object.assign(sumUsage, update));
+      try {
+        await readGeminiStream(
+          response,
+          text => { summary += text; },
+          update => Object.assign(sumUsage, update),
+          makeStreamReadOptions(response, signal),
+        );
+      } finally {
+        response?._cleanupSignal?.();
+      }
     } else {
       const transcriptText = transcriptParts(contents)
         .map(p => (typeof p.text === 'string' ? p.text : `[inline ${p.inlineData?.mimeType || 'media'}]`))
@@ -3231,7 +3416,16 @@ export function createAgentSession({
         ],
         max_tokens: 4096,
       }, signal, onRetry, { allowOfflineWait, onReconnect });
-      await readOpenAiStream(response, text => { summary += text; }, update => Object.assign(sumUsage, update));
+      try {
+        await readOpenAiStream(
+          response,
+          text => { summary += text; },
+          update => Object.assign(sumUsage, update),
+          makeStreamReadOptions(response, signal),
+        );
+      } finally {
+        response?._cleanupSignal?.();
+      }
     }
 
     usageTracker.record(sumUsage);
@@ -3265,7 +3459,16 @@ export function createAgentSession({
         ),
         signal,
       );
-      await readGeminiStream(response, text => { out += text; }, update => Object.assign(auxUsage, update));
+      try {
+        await readGeminiStream(
+          response,
+          text => { out += text; },
+          update => Object.assign(auxUsage, update),
+          makeStreamReadOptions(response, signal),
+        );
+      } finally {
+        response?._cleanupSignal?.();
+      }
     } else {
       const messages = [
         ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
@@ -3276,7 +3479,16 @@ export function createAgentSession({
         messages,
         max_tokens: 4096,
       }, signal);
-      await readOpenAiStream(response, text => { out += text; }, update => Object.assign(auxUsage, update));
+      try {
+        await readOpenAiStream(
+          response,
+          text => { out += text; },
+          update => Object.assign(auxUsage, update),
+          makeStreamReadOptions(response, signal),
+        );
+      } finally {
+        response?._cleanupSignal?.();
+      }
     }
     usageTracker.record(auxUsage);
     audit?.record('model.auxiliary', {
@@ -4596,6 +4808,13 @@ export function createAgentSession({
         postEditCheck: false,
         maxRounds: subMaxRounds,
         pricing,
+        offlineWaitMs,
+        offlineInitialBackoffMs,
+        offlineMaxBackoffMs,
+        requestTimeoutMs,
+        streamIdleTimeoutMs,
+        streamProgressTimeoutMs,
+        maxTimeoutRetries,
       });
       const promptText = focusPath && focusPath !== '.'
         ? `Focus directory: ${focusPath}\n\nQuestion: ${question}`
@@ -4823,6 +5042,7 @@ export function createAgentSession({
   }
 
   function isRetryableStreamError(error) {
+    if (hasNonRetryableHttpStatus(error)) return false;
     const msg = String(error?.message || '');
     const code = String(error?.code || error?.cause?.code || '');
     return (
@@ -5286,8 +5506,15 @@ export function createAgentSession({
             hooks?.onUsage?.(liveContext, showedReply, liveUsage);
           };
           const onRetryNotice = (msg, meta = {}) => {
-            retries++;
-            audit?.record('model.retry', { attempt: retries, message: msg, offline: Boolean(meta.offline) }, roundMeta);
+            if (!meta?.tick) {
+              retries++;
+              audit?.record('model.retry', {
+                attempt: retries,
+                message: msg,
+                offline: Boolean(meta.offline),
+                ...(meta.timeout ? { timeout: true } : {}),
+              }, roundMeta);
+            }
             hooks?.onRetry?.(msg, { turnId, round: rounds, attempt: retries, ...meta });
           };
           const onReconnectNotice = ({ elapsedMs = 0, attempts = 0 } = {}) => {
@@ -5297,7 +5524,25 @@ export function createAgentSession({
 
           let streamOfflineSince = null;
           let streamOfflineAttempts = 0;
+          let announcedStreamReconnect = false;
           let nonNetworkStreamAttempts = 0;
+          const timeoutCap = Math.max(0, Number.isFinite(maxTimeoutRetries) ? maxTimeoutRetries : 3);
+          const timeoutBudget = { used: 0, max: timeoutCap };
+          // Notify UI on first meaningful progress, but keep streamOfflineSince anchored until the stream completes
+          // so recurring mid-stream disconnects cannot reset the offlineWaitMs budget indefinitely.
+          const announceStreamReconnected = ({ final = false } = {}) => {
+            if (streamOfflineSince !== null) {
+              if (!announcedStreamReconnect) {
+                announcedStreamReconnect = true;
+                onReconnectNotice({ elapsedMs: Date.now() - streamOfflineSince, attempts: streamOfflineAttempts });
+              }
+              if (final) {
+                streamOfflineSince = null;
+                streamOfflineAttempts = 0;
+                announcedStreamReconnect = false;
+              }
+            }
+          };
           for (let streamAttempt = 0; ; streamAttempt++) {
             for (const k of Object.keys(usage)) delete usage[k];
             showedReply = false;
@@ -5319,6 +5564,8 @@ export function createAgentSession({
               hooks?.onStreamText?.(safe, { turnId, round: rounds, context: liveContext });
             });
 
+            let activeResponse = null;
+            let enteredStream = false;
             try {
               if (isGemini) {
                 const wantThoughts = Boolean(geminiIncludeThoughts && audit?.enabled && !audit.paused);
@@ -5342,12 +5589,13 @@ export function createAgentSession({
                   ),
                   signal,
                   onRetryNotice,
-                  { onReconnect: onReconnectNotice },
+                  { onReconnect: onReconnectNotice, timeoutBudget },
                 );
                 if (response.status === 400 && wantThoughts) {
-                  const clonedText = await response.clone().text().catch(() => '');
+                  const clonedText = await readClonedBodyTextSafely(response, signal);
                   if (/includeThoughts|thinkingConfig|thinking/i.test(clonedText)) {
                     await response.body?.cancel().catch(() => {});
+                    response?._cleanupSignal?.();
                     geminiIncludeThoughts = false;
                     response = await postWithRetry(
                       () => fetchWithTimeout(
@@ -5358,12 +5606,19 @@ export function createAgentSession({
                       ),
                       signal,
                       onRetryNotice,
-                      { onReconnect: onReconnectNotice },
+                      { onReconnect: onReconnectNotice, timeoutBudget },
                     );
                   }
                 }
-                hooks?.onReceiving?.({ turnId, round: rounds });
-                content = await readGeminiStream(response, text => reply.append(display(text)), onUsageUpdate);
+                activeResponse = response;
+                enteredStream = true;
+                hooks?.onReceiving?.({ turnId, round: rounds, retryAttempt: retries });
+                content = await readGeminiStream(
+                  response,
+                  text => reply.append(display(text)),
+                  onUsageUpdate,
+                  makeStreamReadOptions(response, signal, { onProgress: announceStreamReconnected }),
+                );
               } else {
                 const buildOpenAiBody = useCache => ({
                   model: modelName,
@@ -5379,19 +5634,36 @@ export function createAgentSession({
                 const response = await postOpenAiChat(openAiBody, signal, onRetryNotice, {
                   buildFallbackBody: () => buildOpenAiBody(false),
                   onReconnect: onReconnectNotice,
+                  timeoutBudget,
                 });
-                hooks?.onReceiving?.({ turnId, round: rounds });
-                content = await readOpenAiStream(response, text => reply.append(display(text)), onUsageUpdate);
+                activeResponse = response;
+                enteredStream = true;
+                hooks?.onReceiving?.({ turnId, round: rounds, retryAttempt: retries });
+                content = await readOpenAiStream(
+                  response,
+                  text => reply.append(display(text)),
+                  onUsageUpdate,
+                  makeStreamReadOptions(response, signal, { onProgress: announceStreamReconnected }),
+                );
               }
-              if (streamOfflineSince !== null) {
-                onReconnectNotice({ elapsedMs: Date.now() - streamOfflineSince, attempts: streamOfflineAttempts });
-                streamOfflineSince = null;
-                streamOfflineAttempts = 0;
-              }
+              announceStreamReconnected({ final: true });
               break;
             } catch (streamError) {
-              if (!showedReply && !isCancelled(streamError, signal) && !signal?.aborted) {
-                if (isNetworkDisconnectError(streamError, signal) && offlineWaitMs > 0) {
+              announcedStreamReconnect = false;
+              if (enteredStream && !showedReply && !isCancelled(streamError, signal) && !signal?.aborted) {
+                if (isTimeoutError(streamError)) {
+                  if (timeoutBudget.used < timeoutBudget.max) {
+                    timeoutBudget.used++;
+                    const baseMs = Math.min(offlineMaxBackoffMs, offlineInitialBackoffMs * (2 ** Math.min(timeoutBudget.used, 4)));
+                    const waitMs = baseMs + Math.floor(Math.random() * 400);
+                    onRetryNotice(
+                      `Stream timed out · retrying (${timeoutBudget.used}/${timeoutBudget.max}) in ${Math.max(1, Math.ceil(waitMs / 1000))}s`,
+                      { offline: false, timeout: true, waitMs, attempt: timeoutBudget.used, maxAttempts: timeoutBudget.max },
+                    );
+                    await delay(waitMs, undefined, { signal });
+                    continue;
+                  }
+                } else if (isNetworkDisconnectError(streamError, signal) && offlineWaitMs > 0) {
                   if (streamOfflineSince === null) streamOfflineSince = Date.now();
                   streamOfflineAttempts++;
                   const elapsedMs = Date.now() - streamOfflineSince;
@@ -5406,7 +5678,7 @@ export function createAgentSession({
                       signal,
                       offlineSince: streamOfflineSince,
                       onTick: isOffline
-                        ? (remMs, elMs) => onRetryNotice(formatMsg(remMs, elMs), { offline: true, elapsedMs: elMs, waitMs: remMs })
+                        ? (remMs, elMs) => onRetryNotice(formatMsg(remMs, elMs), { offline: true, elapsedMs: elMs, waitMs: remMs, tick: true })
                         : null,
                     });
                     continue;
@@ -5420,6 +5692,8 @@ export function createAgentSession({
                 }
               }
               throw streamError;
+            } finally {
+              activeResponse?._cleanupSignal?.();
             }
           }
         } catch (error) {
@@ -6026,11 +6300,12 @@ export function createAgentSession({
       let rollbackNote = null;
       let auditRollbackNote = null;
       if (lastCompletedToolRoundContext) {
+        const safeCategory = classifyPlanRecoveryCategory(error);
         rollbackNote = cancelled
           ? '[Previous turn was cancelled after completing the tool steps above.]'
           : endErrorPaused
             ? '[Previous turn stopped after an error following the tool steps above.]'
-            : `[Previous turn stopped after an error (${truncateLabel(redact(error.message), 120)}) following the tool steps above.]`;
+            : `[Previous turn stopped after an error (${safeCategory}) following the tool steps above.]`;
         auditRollbackNote = rollbackNote;
         context = appendMessage(lastCompletedToolRoundContext, markAuditPaused({ role: 'model', parts: [{ text: rollbackNote }] }, endErrorPaused || isAuditPaused(audit)));
         onStateChange?.();

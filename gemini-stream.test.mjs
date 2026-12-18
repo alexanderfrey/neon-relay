@@ -77,3 +77,91 @@ test('readGeminiStream attaches partialContent and finishReason when a stream is
     },
   );
 });
+
+test('readGeminiStream resets idleTimeoutMs on every chunk and aborts genuinely stalled streams with TimeoutError', async () => {
+  // 1. Active stream whose total runtime exceeds idleTimeoutMs succeeds because chunks keep arriving
+  const { readable: activeReadable, writable: activeWritable } = new TransformStream();
+  const activeWriter = activeWritable.getWriter();
+  const activeOut = [];
+  const activePromise = readGeminiStream(
+    new Response(activeReadable),
+    text => activeOut.push(text),
+    () => {},
+    { idleTimeoutMs: 70 },
+  );
+  const enc = new TextEncoder();
+  await activeWriter.write(enc.encode(event({ content: { parts: [{ thought: true, text: 't1' }] } })));
+  await new Promise(r => setTimeout(r, 35));
+  await activeWriter.write(enc.encode(': keepalive\r\n\r\n'));
+  await new Promise(r => setTimeout(r, 35));
+  await activeWriter.write(enc.encode(event({ content: { parts: [{ text: 'alive' }] }, finishReason: 'STOP' })));
+  await activeWriter.close();
+  const activeRes = await activePromise;
+  assert.deepEqual(activeOut, ['alive']);
+  assert.equal(activeRes.parts.length, 2);
+
+  // 2. Stalled stream aborts with TimeoutError, calls onTimeout, and preserves partialContent
+  const { readable: stallReadable, writable: stallWritable } = new TransformStream();
+  const stallWriter = stallWritable.getWriter();
+  let timedOutErr = null;
+  const stallPromise = readGeminiStream(
+    new Response(stallReadable),
+    () => {},
+    () => {},
+    { idleTimeoutMs: 50, onTimeout: err => { timedOutErr = err; } },
+  );
+  await stallWriter.write(enc.encode(event({ content: { parts: [{ thought: true, text: 'before stall' }] } })));
+  await assert.rejects(
+    stallPromise,
+    err => {
+      assert.equal(err.name, 'TimeoutError');
+      assert.equal(err.timeoutKind, 'stream_idle');
+      assert.equal(err.code, 'UND_ERR_BODY_TIMEOUT');
+      assert.match(err.message, /stream stalled/i);
+      assert.ok(err.partialContent);
+      assert.equal(err.partialContent.parts[0].text, 'before stall');
+      return true;
+    },
+  );
+  assert.ok(timedOutErr && timedOutErr.name === 'TimeoutError');
+});
+
+test('readGeminiStream bounds stalled error bodies, keepalive-only zombies, and preserves structured SSE error metadata', async () => {
+  const enc = new TextEncoder();
+
+  // 1. Stalled non-OK error response body aborts with TimeoutError instead of hanging
+  const { readable: errReadable } = new TransformStream();
+  await assert.rejects(
+    readGeminiStream(new Response(errReadable, { status: 403 }), () => {}, () => {}, { idleTimeoutMs: 40 }),
+    err => err.name === 'TimeoutError' && err.timeoutKind === 'stream_idle',
+  );
+
+  // 2. Keepalive-only stream triggers progressTimeoutMs (stream_progress)
+  const { readable: kaReadable, writable: kaWritable } = new TransformStream();
+  const kaWriter = kaWritable.getWriter();
+  const kaInterval = setInterval(() => {
+    kaWriter.write(enc.encode(': keepalive\r\n\r\n')).catch(() => {});
+  }, 15);
+  try {
+    await assert.rejects(
+      readGeminiStream(new Response(kaReadable), () => {}, () => {}, { idleTimeoutMs: 50, progressTimeoutMs: 65 }),
+      err => err.name === 'TimeoutError' && err.timeoutKind === 'stream_progress',
+    );
+  } finally {
+    clearInterval(kaInterval);
+    kaWriter.close().catch(() => {});
+  }
+
+  // 3. Structured SSE error preserves status, providerCode, and providerStatus
+  const errSse = `data: ${JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE', message: 'Try again later.' } })}\n\n`;
+  await assert.rejects(
+    readGeminiStream(new Response(errSse), () => {}, () => {}),
+    err => {
+      assert.equal(err.message, 'Try again later.');
+      assert.equal(err.status, 503);
+      assert.equal(err.providerCode, 503);
+      assert.equal(err.providerStatus, 'UNAVAILABLE');
+      return true;
+    },
+  );
+});

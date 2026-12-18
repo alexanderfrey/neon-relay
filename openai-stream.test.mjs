@@ -650,3 +650,107 @@ test('readOpenAiStream preserves interleaved reasoning/text order, captures unna
   assert.equal(dupMsgs[3].tool_call_id, 'dup');
   assert.equal(dupMsgs[4].tool_call_id, 'call_1_1_1');
 });
+
+test('readOpenAiStream resets idleTimeoutMs on incoming chunks and aborts stalled streams with TimeoutError', async () => {
+  const enc = new TextEncoder();
+  // 1. Active stream exceeding idleTimeoutMs overall succeeds
+  const { readable: activeReadable, writable: activeWritable } = new TransformStream();
+  const activeWriter = activeWritable.getWriter();
+  const out = [];
+  const activePromise = readOpenAiStream(
+    new Response(activeReadable, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    t => out.push(t),
+    () => {},
+    { idleTimeoutMs: 70 },
+  );
+  await activeWriter.write(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'A' } }] })}\n\n`));
+  await new Promise(r => setTimeout(r, 35));
+  await activeWriter.write(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'B' } }] })}\n\n`));
+  await new Promise(r => setTimeout(r, 35));
+  await activeWriter.write(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'C' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`));
+  await activeWriter.close();
+  await activePromise;
+  assert.equal(out.join(''), 'ABC');
+
+  // 2. Stalled stream throws TimeoutError and attaches partialContent
+  const { readable: stallReadable, writable: stallWritable } = new TransformStream();
+  const stallWriter = stallWritable.getWriter();
+  let onTimeoutCalled = false;
+  const stallPromise = readOpenAiStream(
+    new Response(stallReadable, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    () => {},
+    () => {},
+    { idleTimeoutMs: 50, onTimeout: () => { onTimeoutCalled = true; } },
+  );
+  await stallWriter.write(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: 'partial' } }] })}\n\n`));
+  await assert.rejects(
+    stallPromise,
+    err => {
+      assert.equal(err.name, 'TimeoutError');
+      assert.equal(err.timeoutKind, 'stream_idle');
+      assert.equal(err.partialContent?.parts?.[0]?.text, 'partial');
+      return true;
+    },
+  );
+  assert.equal(onTimeoutCalled, true);
+});
+
+test('readOpenAiStream bounds stalled JSON/error bodies, keepalive-only streams, and preserves structured error metadata', async () => {
+  const enc = new TextEncoder();
+
+  // 1. Stalled non-OK error body times out cleanly
+  const { readable: errReadable } = new TransformStream();
+  await assert.rejects(
+    readOpenAiStream(
+      new Response(errReadable, { status: 401, headers: { 'content-type': 'application/json' } }),
+      () => {},
+      () => {},
+      { idleTimeoutMs: 40 },
+    ),
+    err => err.name === 'TimeoutError' && err.timeoutKind === 'stream_idle',
+  );
+
+  // 2. Stalled HTTP 200 application/json body times out cleanly
+  const { readable: jsonReadable } = new TransformStream();
+  await assert.rejects(
+    readOpenAiStream(
+      new Response(jsonReadable, { status: 200, headers: { 'content-type': 'application/json' } }),
+      () => {},
+      () => {},
+      { idleTimeoutMs: 40 },
+    ),
+    err => err.name === 'TimeoutError' && err.timeoutKind === 'stream_idle',
+  );
+
+  // 3. Keepalive-only SSE stream aborts on progressTimeoutMs
+  const { readable: kaReadable, writable: kaWritable } = new TransformStream();
+  const kaWriter = kaWritable.getWriter();
+  const kaInterval = setInterval(() => {
+    kaWriter.write(enc.encode(': keepalive\n\n')).catch(() => {});
+  }, 15);
+  try {
+    await assert.rejects(
+      readOpenAiStream(
+        new Response(kaReadable, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+        () => {},
+        () => {},
+        { idleTimeoutMs: 50, progressTimeoutMs: 65 },
+      ),
+      err => err.name === 'TimeoutError' && err.timeoutKind === 'stream_progress',
+    );
+  } finally {
+    clearInterval(kaInterval);
+    kaWriter.close().catch(() => {});
+  }
+
+  // 4. Structured SSE error preserves status and providerCode
+  const errSse = `data: ${JSON.stringify({ error: { code: 503, type: 'server_error', message: 'Upstream busy' } })}\n\n`;
+  await assert.rejects(
+    readOpenAiStream(
+      new Response(errSse, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+      () => {},
+      () => {},
+    ),
+    err => err.status === 503 && err.providerCode === 503 && err.providerType === 'server_error',
+  );
+});

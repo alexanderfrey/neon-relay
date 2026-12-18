@@ -1122,6 +1122,7 @@ export function createTelegramRelay({
   createTaskPanel = null,
   auditDirs = null,
   pricing = null,
+  planMaxRetries = 8,
 } = {}) {
   const pendingApprovals = new Map();
   const pendingQuestions = new Map();
@@ -1596,10 +1597,17 @@ export function createTelegramRelay({
             panel?.setPhase(round > 1 ? `Thinking · round ${round}` : 'Thinking', { round });
             flushStatus(false).catch(() => {});
           },
-          onReceiving({ round }) {
-            taskState.phase = 'Receiving';
-            onPhase?.('Receiving', null, session.getUsage?.());
-            panel?.setPhase('Receiving', { round });
+          onReceiving({ round, retryAttempt = 0 } = {}) {
+            const label = retryAttempt > 0 ? `Receiving (retry ${retryAttempt})` : 'Receiving';
+            taskState.phase = label;
+            onPhase?.(retryAttempt > 0 ? `Receiving · retry ${retryAttempt}` : 'Receiving', null, session.getUsage?.());
+            panel?.setPhase(label, { round });
+            if (retryAttempt > 0 || /retrying|offline|timed out/i.test(statusHeader)) {
+              statusHeader = retryAttempt > 0
+                ? `⏳ Task #${item.id} · Receiving (retry ${retryAttempt})…`
+                : (round > 1 ? `⏳ Task #${item.id} · Receiving · round ${round}…` : `⏳ Task #${item.id} · Receiving…`);
+              flushStatus(false).catch(() => {});
+            }
           },
           onBatchStart(batch, total, pending) {
             const first = batch.items[0].index + 1;
@@ -1617,7 +1625,7 @@ export function createTelegramRelay({
           onRetry(msg, meta = {}) {
             taskState.phase = meta?.offline ? 'Offline · waiting' : msg;
             statusHeader = `⏳ Task #${item.id} · ${msg}`;
-            onPhase?.(meta?.offline ? 'Offline' : 'Retrying', null, session.getUsage?.());
+            onPhase?.(meta?.offline ? 'Offline' : (meta?.timeout ? 'Timed out · retrying' : 'Retrying'), null, session.getUsage?.());
             panel?.setPhase(msg);
             flushStatus(false).catch(() => {});
           },
@@ -1718,41 +1726,46 @@ export function createTelegramRelay({
       if (typingTimer) clearInterval(typingTimer);
       statusActive = false;
       const secs = (result.durationMs / 1000).toFixed(1);
-      if (stepLines.length === 0 && statusMessageId && typeof api.deleteMessage === 'function') {
-        if (pendingEditTimer) {
-          clearTimeout(pendingEditTimer);
-          pendingEditTimer = null;
+      try {
+        if (stepLines.length === 0 && statusMessageId && typeof api.deleteMessage === 'function') {
+          if (pendingEditTimer) {
+            clearTimeout(pendingEditTimer);
+            pendingEditTimer = null;
+          }
+          await api.deleteMessage(chatId, statusMessageId).catch(() => {});
+        } else {
+          const parts = [
+            stepLines.length > 0
+              ? `✓ ${stepLines.length} ${stepLines.length === 1 ? 'step' : 'steps'}`
+              : `✓ Task #${item.id} done`,
+            ...(editedFiles.size ? [`edited ${editedFiles.size} ${editedFiles.size === 1 ? 'file' : 'files'}`] : []),
+            ...(result.shellCommands ? [`${result.shellCommands} shell`] : []),
+            ...(failedSteps ? [`${failedSteps} failed`] : []),
+            `${secs}s`,
+          ];
+          statusHeader = parts.join(' · ');
+          await flushStatus(true);
         }
-        await api.deleteMessage(chatId, statusMessageId).catch(() => {});
-      } else {
-        const parts = [
-          stepLines.length > 0
-            ? `✓ ${stepLines.length} ${stepLines.length === 1 ? 'step' : 'steps'}`
-            : `✓ Task #${item.id} done`,
-          ...(editedFiles.size ? [`edited ${editedFiles.size} ${editedFiles.size === 1 ? 'file' : 'files'}`] : []),
-          ...(result.shellCommands ? [`${result.shellCommands} shell`] : []),
-          ...(failedSteps ? [`${failedSteps} failed`] : []),
-          `${secs}s`,
-        ];
-        statusHeader = parts.join(' · ');
-        await flushStatus(true);
-      }
 
-      const replyText = (result.replyText || '').trim() || '(Task completed with no text reply.)';
-      const replyExtra = {
-        format: 'markdown',
-        ...((audit?.enabled && feedbackButtons)
-          ? {
-              reply_markup: {
-                inline_keyboard: [[
-                  { text: '👍 Good', callback_data: `fb:${result.turnId}:good` },
-                  { text: '👎 Bad', callback_data: `fb:${result.turnId}:bad` },
-                ]],
-              },
-            }
-          : {}),
-      };
-      await api.sendMessage(chatId, replyText, replyExtra);
+        const replyText = (result.replyText || '').trim() || '(Task completed with no text reply.)';
+        const replyExtra = {
+          format: 'markdown',
+          ...((audit?.enabled && feedbackButtons)
+            ? {
+                reply_markup: {
+                  inline_keyboard: [[
+                    { text: '👍 Good', callback_data: `fb:${result.turnId}:good` },
+                    { text: '👎 Bad', callback_data: `fb:${result.turnId}:bad` },
+                  ]],
+                },
+              }
+            : {}),
+        };
+        await api.sendMessage(chatId, replyText, replyExtra);
+      } catch (deliveryError) {
+        // Model turn already completed; isolate outbound Telegram delivery failures so they never trigger plan/turn retries.
+        log(`[telegram] Delivery error after task #${item.id} completed: ${display(redact(deliveryError?.message || String(deliveryError)))}`);
+      }
       activeToolKeys.clear();
       panel?.collapse({ status: 'ok' });
       const usageInfo = formatUsageStats(result.usage ?? session.getUsage?.());
@@ -1935,8 +1948,14 @@ export function createTelegramRelay({
         statusHeader = round > 1 ? `💻 ⏳ ${taskLabel} · Round ${round}…` : `💻 ⏳ ${taskLabel} · Thinking…`;
         scheduleFlushStatus(false);
       },
-      onReceiving() {
-        taskState.phase = 'Receiving';
+      onReceiving({ round = 1, retryAttempt = 0 } = {}) {
+        taskState.phase = retryAttempt > 0 ? `Receiving (retry ${retryAttempt})` : 'Receiving';
+        if (retryAttempt > 0 || /retrying|offline|timed out/i.test(statusHeader)) {
+          statusHeader = retryAttempt > 0
+            ? `💻 ⏳ ${taskLabel} · Receiving (retry ${retryAttempt})…`
+            : (round > 1 ? `💻 ⏳ ${taskLabel} · Receiving · round ${round}…` : `💻 ⏳ ${taskLabel} · Receiving…`);
+          scheduleFlushStatus(false);
+        }
       },
       onStreamStart() {
         taskState.awaitingInput = false;
@@ -2121,6 +2140,19 @@ export function createTelegramRelay({
   const turnQueue = externalQueue || createTurnQueue({
     isCancelled,
     createCancelError: () => new CancelledError(),
+    shouldRun(item) {
+      if (item?.planMilestone && planRunner && !planRunner.isMilestoneItemCurrent(item)) {
+        return false;
+      }
+      return true;
+    },
+    onDrop(droppedItems, reason) {
+      for (const dropped of droppedItems) {
+        if (dropped?.planMilestone) {
+          planRunner?.onQueuedMilestoneDropped?.(dropped, reason);
+        }
+      }
+    },
     onQueued: onTaskQueued,
     run: runTask,
     async onComplete(result, item) {
@@ -2152,9 +2184,20 @@ export function createTelegramRelay({
     planRunner = createPlanRunner({
       workspace: session.workspace,
       enqueueMilestone: item => turnQueue.enqueue(item),
+      removeQueuedMilestones: () => turnQueue.removePending(item => Boolean(item?.planMilestone)),
+      maxTransientRetries: planMaxRetries,
       onMilestoneComplete(snap, milestone) {
         sendPlanNotification(
           `✅ <b>Plan ${snap.done}/${snap.total} (${snap.percent}%)</b>\n<code>${escapeHtml(planBar(snap, 40))}</code>\n${escapeHtml(truncateLabel(display(milestone.text), 100))}`,
+          { silent: true, chatId: snap.chatId },
+        );
+      },
+      onPlanRetry(snap, { error, attempt, maxAttempts, waitMs }) {
+        const cap = Number.isFinite(maxAttempts) ? String(maxAttempts) : '∞';
+        const waitLabel = formatOfflineDuration(waitMs);
+        const errText = truncateLabel(display(redact(error?.message || 'Transient error')), 120);
+        sendPlanNotification(
+          `↻ <b>Plan auto-retrying</b> (${attempt}/${cap} in ${escapeHtml(waitLabel)})\n${escapeHtml(errText)}`,
           { silent: true, chatId: snap.chatId },
         );
       },
@@ -2367,12 +2410,17 @@ export function createTelegramRelay({
     if (normalized === '/cancel') {
       const { cancelledActive, clearedQueued } = turnQueue.cancelActive({ clearQueue: true });
       const cancelledReview = Boolean(reviewer?.cancel());
-      if (!cancelledActive && !clearedQueued && !cancelledReview) {
+      const hadPendingPlanRetry = Boolean(planRunner?.snapshot?.()?.retrying);
+      const cancelledPlanRetry = hadPendingPlanRetry
+        ? Boolean(planRunner?.pause('Plan execution paused (pending retry cancelled). Send /plan run to resume.'))
+        : false;
+      if (!cancelledActive && !clearedQueued && !cancelledReview && !cancelledPlanRetry) {
         await api.sendMessage(chatId, 'Nothing is running.');
       } else {
         const parts = [];
         if (cancelledActive) parts.push('Cancelled active task');
         if (cancelledReview) parts.push('cancelled active review');
+        if (cancelledPlanRetry) parts.push('cancelled pending plan retry');
         if (clearedQueued) parts.push(`cleared ${clearedQueued} queued ${clearedQueued === 1 ? 'task' : 'tasks'}`);
         await api.sendMessage(chatId, parts.join(' and ') + '.');
       }
@@ -2429,6 +2477,9 @@ export function createTelegramRelay({
     }
 
     if (normalized === '/reset' || normalized === '/clear') {
+      if (planRunner?.running) {
+        planRunner.pause('Plan execution paused (conversation cleared). Send /plan run to resume.');
+      }
       turnQueue.cancelActive({ clearQueue: true });
       await turnQueue.waitForIdle();
       session.resetContext();
@@ -3508,6 +3559,9 @@ export function createTelegramRelay({
     for (const pending of pendingQuestions.values()) pending.cancel();
     pendingQuestions.clear();
     pendingResumes.clear();
+    if (!externalPlanRunner) {
+      planRunner?.pause?.();
+    }
     if (!externalQueue) {
       turnQueue.cancelActive({ clearQueue: true });
       await turnQueue.waitForIdle();
@@ -3832,6 +3886,15 @@ export function createTelegramRuntime({
           prevController.abort(new CancelledError());
         }
         const removedItems = turnQueue?.removePending?.(item => item.chatId !== undefined) ?? [];
+        for (const removed of removedItems) {
+          if (removed?.planMilestone) {
+            prevRelay?.planRunner?.onQueuedMilestoneDropped?.(removed, 'clear');
+          }
+        }
+        const prevPlanSnap = prevRelay?.planRunner?.snapshot?.();
+        if (prevPlanSnap?.running && prevPlanSnap.chatId !== null && prevPlanSnap.retrying) {
+          prevRelay.planRunner.pause('Plan execution paused (Telegram disconnected). Run /plan run to resume.');
+        }
         const active = turnQueue?.snapshot?.().active;
         let cancelledActive = false;
         if (active && active.chatId !== undefined) {

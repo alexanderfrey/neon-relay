@@ -21,6 +21,7 @@ import {
   loadWorkspaceContext,
   parseEffort,
   parseOfflineWaitMs,
+  parseTimeoutMs,
   parseUsagePricing,
   readLocalEnv,
   resolveBackendConfig,
@@ -30,7 +31,7 @@ import {
 import { auditSanitizationVersion, captureEnvironment, captureWorkspaceBaseline, createAuditLogger, defaultAuditDir, defaultExportPath, exportAuditFile, formatRelativeTime, listAuditSessions, loadAuditSessionContext, resolveAuditTarget, sanitizeValue } from './audit.mjs';
 import { createTurnQueue } from './queue.mjs';
 import { createSessionReviewer, resolveReviewerConfig } from './reviewer.mjs';
-import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, planBar, readPlanFile } from './plan.mjs';
+import { autoPlanModes, buildPlanDraftPrompt, buildPlanEditPrompt, clearPlanFile, createPlanRunner, defaultPlanRelPath, normalizeAutoPlanMode, parsePlanCommand, parsePlanMaxRetries, planBar, readPlanFile } from './plan.mjs';
 import { collectUsageStats, parseStatsArgs, renderMiniUsageChart, renderUsageChart } from './stats.mjs';
 import { createTelegramApi, createTelegramRelay, createTelegramRuntime, parseAllowedUsers, parseTelegramCommand, runTelegramPolling } from './telegram.mjs';
 import { activity, appendPromptHistory, completeSlashCommand, createActivityPanel, createBackgroundExitCoalescer, createChatInput, createLiveTerminal, createMarkdownTerminalRenderer, createStatusBar, defaultHistoryPath, formatBackgroundIdRange, formatBackgroundJobLine, formatDiffPreview, formatElapsedClock, formatReplyHeader, formatResumedPreview, formatReviewCard, formatShellCommand, formatSlashSuggestionsLine, formatTrainingSparklineLine, formatTurnDivider, helpText, loadPromptHistory, notifyTerminal, openBackgroundWatchView, renderTerminalBufferLines, startProgress, statusLine, summarizeBackgroundCommand, taskNotice, terminal, ui, welcome } from './terminal.mjs';
@@ -463,6 +464,11 @@ async function main() {
       enableBackgroundCompaction: true,
       shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
       offlineWaitMs: parseOfflineWaitMs(getConfigValue(['NEON_OFFLINE_WAIT_SECONDS'], process.env, localEnv)),
+      requestTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_REQUEST_TIMEOUT_SECONDS'], process.env, localEnv)),
+      streamIdleTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_IDLE_TIMEOUT_SECONDS'], process.env, localEnv)),
+      ...(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv)
+        ? { streamProgressTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv), 360_000) }
+        : {}),
       pricing,
       onBackgroundExit(info) {
         relay?.notifyBackgroundExit?.(info);
@@ -531,6 +537,7 @@ async function main() {
       initialFeedbackButtons,
       auditDirs: [...new Set([audit.filePath ? dirname(audit.filePath) : null, defaultAuditDir({ ...localEnv, ...process.env })].filter(Boolean))],
       pricing,
+      planMaxRetries: parsePlanMaxRetries(getConfigValue(['NEON_PLAN_MAX_RETRIES'], process.env, localEnv)),
       log: line => console.error(line),
     });
 
@@ -828,7 +835,38 @@ async function main() {
     return { queuedItems: items };
   }
 
+  let planRetryFooterTimer = null;
+  function syncPlanRetryFooterTimer() {
+    const snap = planRunner?.snapshot?.();
+    const needsTimer = Boolean(snap?.running && snap?.retrying && footer);
+    if (needsTimer && !planRetryFooterTimer) {
+      planRetryFooterTimer = setInterval(() => {
+        const cur = planRunner?.snapshot?.();
+        if (!cur?.running || !cur?.retrying) {
+          clearInterval(planRetryFooterTimer);
+          planRetryFooterTimer = null;
+          return;
+        }
+        if (!turnQueue?.snapshot?.().busy && !approvalActive) {
+          refreshFooter(statusContext, idlePhase(), statusUsage);
+        }
+      }, 1000);
+      planRetryFooterTimer.unref?.();
+    } else if (!needsTimer && planRetryFooterTimer) {
+      clearInterval(planRetryFooterTimer);
+      planRetryFooterTimer = null;
+    }
+  }
+
   function idlePhase() {
+    const planSnap = planRunner?.snapshot?.();
+    if (planSnap?.running && planSnap?.retrying) {
+      const remMs = Number.isFinite(planSnap.retrying.retryAt)
+        ? Math.max(0, planSnap.retrying.retryAt - Date.now())
+        : (planSnap.retrying.waitMs || 0);
+      const waitSec = Math.max(1, Math.ceil(remMs / 1000));
+      return `Plan retry ${planSnap.retrying.attempt}/${Number.isFinite(planSnap.retrying.maxAttempts) ? planSnap.retrying.maxAttempts : '∞'} in ${waitSec}s`;
+    }
     const parts = ['Ready'];
     if (session?.getAutoApprove()) parts.push('auto');
     if (session?.bgCompactor.running) parts.push('compressing');
@@ -921,6 +959,11 @@ async function main() {
     })(),
     enableBackgroundCompaction: interactiveChat,
     offlineWaitMs: parseOfflineWaitMs(getConfigValue(['NEON_OFFLINE_WAIT_SECONDS'], process.env, localEnv)),
+    requestTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_REQUEST_TIMEOUT_SECONDS'], process.env, localEnv)),
+    streamIdleTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_IDLE_TIMEOUT_SECONDS'], process.env, localEnv)),
+    ...(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv)
+      ? { streamProgressTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv), 360_000) }
+      : {}),
     shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
     pricing,
     onBackgroundExit(info) {
@@ -1483,6 +1526,10 @@ async function main() {
           onRetry(msg, meta = {}) {
             if (meta?.offline) {
               refreshFooter(latestStreamContext, 'Offline · waiting');
+            } else if (meta?.timeout) {
+              refreshFooter(latestStreamContext, 'Timed out · retrying');
+            } else {
+              refreshFooter(latestStreamContext, 'Retrying');
             }
             tgMirror?.onRetry?.(msg, meta);
             if (usePanel) ensurePanel().setPhase(msg);
@@ -1497,10 +1544,15 @@ async function main() {
             if (usePanel) ensurePanel().setPhase(round > 1 ? `Thinking · round ${round}` : 'Thinking', { round });
             else roundProgress?.update('Reconnected · continuing…');
           },
-          onReceiving({ round }) {
-            tgMirror?.onReceiving?.({ round });
-            if (usePanel) ensurePanel().setPhase('Receiving', { round });
-            else roundProgress?.update(`Receiving ${providerLabel} response · round ` + round);
+          onReceiving({ round, retryAttempt = 0 } = {}) {
+            const panelLabel = retryAttempt > 0 ? `Receiving (retry ${retryAttempt})` : 'Receiving';
+            const footerLabel = retryAttempt > 0
+              ? `Receiving · retry ${retryAttempt}`
+              : (round > 1 ? `Round ${round}` : 'Receiving');
+            refreshFooter(latestStreamContext, footerLabel);
+            tgMirror?.onReceiving?.({ round, retryAttempt });
+            if (usePanel) ensurePanel().setPhase(panelLabel, { round });
+            else roundProgress?.update(`${panelLabel} ${providerLabel} response · round ` + round);
           },
           onUsage(liveContext, showedReply, liveUsage) {
             statusContext = liveContext;
@@ -2015,6 +2067,19 @@ async function main() {
   turnQueue = chat ? createTurnQueue({
     isCancelled,
     createCancelError: () => new CancelledError(),
+    shouldRun(item) {
+      if (item?.planMilestone && planRunner && !planRunner.isMilestoneItemCurrent(item)) {
+        return false;
+      }
+      return true;
+    },
+    onDrop(droppedItems, reason) {
+      for (const dropped of droppedItems) {
+        if (dropped?.planMilestone) {
+          planRunner?.onQueuedMilestoneDropped?.(dropped, reason);
+        }
+      }
+    },
     onStateChange(state) {
       if (!state.busy && !approvalActive) {
         refreshFooter(session.getContext(), idlePhase(), session.getUsage());
@@ -2136,13 +2201,27 @@ async function main() {
     planRunner = createPlanRunner({
       workspace,
       enqueueMilestone: item => turnQueue.enqueue(item),
+      removeQueuedMilestones: () => turnQueue.removePending(item => Boolean(item?.planMilestone)),
+      maxTransientRetries: parsePlanMaxRetries(getConfigValue(['NEON_PLAN_MAX_RETRIES'], process.env, localEnv)),
       onStateChange() {
+        syncPlanRetryFooterTimer();
         refreshFooter(statusContext, turnQueue.snapshot().busy ? currentPhase : idlePhase(), statusUsage);
       },
       onMilestoneComplete(snap, milestone) {
         log(`  ${ui.success('✓')} ${ui.accent(`Plan ${snap.done}/${snap.total} (${snap.percent}%)`)}  ${ui.muted(truncateLabel(display(milestone.text), 80))}`);
         telegramRuntime?.relay?.sendPlanNotification?.(
           `✅ <b>Plan ${snap.done}/${snap.total} (${snap.percent}%)</b>\n<code>${escHtml(planBar(snap, 40))}</code>\n${escHtml(truncateLabel(display(milestone.text), 100))}`,
+          { silent: true, chatId: snap.chatId },
+        );
+      },
+      onPlanRetry(snap, { error, attempt, maxAttempts, waitMs, milestone }) {
+        const cap = Number.isFinite(maxAttempts) ? String(maxAttempts) : '∞';
+        const waitLabel = formatOfflineDuration(waitMs);
+        const errText = truncateLabel(display(redact(error?.message || 'Transient error')), 100);
+        const stepTag = milestone ? `milestone ${milestone.stepNumber}/${milestone.totalSteps}` : `${snap.done}/${snap.total}`;
+        log(`  ${ui.attention('↻')} ${ui.muted(`Plan auto-retrying ${stepTag} (${attempt}/${cap}) in ${waitLabel} · ${errText}`)}`);
+        telegramRuntime?.relay?.sendPlanNotification?.(
+          `↻ <b>Plan auto-retrying</b> (${attempt}/${cap} in ${escHtml(waitLabel)})\n${escHtml(errText)}`,
           { silent: true, chatId: snap.chatId },
         );
       },
@@ -2568,7 +2647,11 @@ async function main() {
         session?.clearSteer?.();
         const { cancelledActive, clearedQueued } = turnQueue.cancelActive({ clearQueue: true });
         const cancelledReview = Boolean(reviewer?.cancel());
-        if (!cancelledActive && !clearedQueued && !cancelledReview) {
+        const hadPendingPlanRetry = Boolean(planRunner?.snapshot?.()?.retrying);
+        const cancelledPlanRetry = hadPendingPlanRetry
+          ? Boolean(planRunner?.pause('Plan execution paused (pending retry cancelled). Run /plan run to resume.'))
+          : false;
+        if (!cancelledActive && !clearedQueued && !cancelledReview && !cancelledPlanRetry) {
           log('  ' + ui.muted('Nothing is running.'));
         } else {
           if (cancelledReview && !cancelledActive) log('  ' + ui.muted('Cancelled active review.'));
@@ -3030,6 +3113,9 @@ async function main() {
       }
       if (line.toLowerCase() === '/clear' || line.toLowerCase() === '/reset') {
         const clearScreen = line.toLowerCase() === '/clear';
+        if (planRunner?.running) {
+          planRunner.pause('Plan execution paused (conversation cleared). Run /plan run to resume.');
+        }
         turnQueue.cancelActive({ clearQueue: true });
         await turnQueue.waitForIdle();
         compressionNotice = null;
@@ -3455,6 +3541,13 @@ async function main() {
     if (chat) {
       process.off('SIGINT', onInterrupt);
       rl?.off('SIGINT', onInterrupt);
+    }
+    if (planRetryFooterTimer) {
+      clearInterval(planRetryFooterTimer);
+      planRetryFooterTimer = null;
+    }
+    if (planRunner) {
+      planRunner.pause();
     }
     if (telegramRuntime) {
       await telegramRuntime.stop({ reason: 'shutdown', recordAudit: false, force: true });

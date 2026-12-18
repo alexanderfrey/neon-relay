@@ -2,12 +2,14 @@ export function createTurnQueue({
   run,
   isCancelled = (_error, signal) => Boolean(signal?.aborted),
   createCancelError = () => Object.assign(new Error('Cancelled.'), { name: 'AbortError' }),
+  shouldRun = null,
   onStateChange,
   onQueued,
   onStart,
   onComplete,
   onError,
   onCancel,
+  onDrop,
 }) {
   let nextId = 1;
   let active = null;
@@ -39,13 +41,27 @@ export function createTurnQueue({
   async function drain() {
     while (pending.length) {
       const item = pending.shift();
+      if (typeof shouldRun === 'function') {
+        let allowed = true;
+        try { allowed = shouldRun(item) !== false; } catch { allowed = false; }
+        if (!allowed) {
+          onStateChange?.(snapshot());
+          continue;
+        }
+      }
       const controller = new AbortController();
       active = { ...item, controller, startedAt: Date.now() };
       try {
         onStart?.(item, item.wasQueued);
         onStateChange?.(snapshot());
         const result = await run(item, controller.signal);
-        await onComplete?.(result, item);
+        if (controller.signal.aborted) {
+          try {
+            await onCancel?.(createCancelError(), item);
+          } catch {}
+        } else {
+          await onComplete?.(result, item);
+        }
       } catch (error) {
         if (isCancelled(error, controller.signal)) {
           try {
@@ -81,18 +97,26 @@ export function createTurnQueue({
   }
 
   function cancelActive({ clearQueue = true } = {}) {
-    const clearedQueued = clearQueue ? pending.splice(0).length : 0;
+    const dropped = clearQueue ? pending.splice(0) : [];
+    const clearedQueued = dropped.length;
     let cancelledActive = false;
     if (active && !active.controller.signal.aborted) {
       cancelledActive = true;
       active.controller.abort(createCancelError());
+    }
+    if (dropped.length) {
+      try { onDrop?.(dropped, 'cancel'); } catch {}
     }
     if (cancelledActive || clearedQueued) onStateChange?.(snapshot());
     return { cancelledActive, clearedQueued };
   }
 
   function clearPending() {
-    const cleared = pending.splice(0).length;
+    const dropped = pending.splice(0);
+    const cleared = dropped.length;
+    if (dropped.length) {
+      try { onDrop?.(dropped, 'clear'); } catch {}
+    }
     if (cleared) onStateChange?.(snapshot());
     return cleared;
   }

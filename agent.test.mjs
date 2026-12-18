@@ -9,7 +9,10 @@ import {
   CancelledError,
   createAgentSession,
   createBackgroundProcessManager,
+  isNetworkDisconnectError,
+  isTimeoutError,
   loadWorkspaceContext,
+  parseTimeoutMs,
 } from './agent.mjs';
 import { buildShellSteps, buildTrajectories, createAuditLogger, loadAuditSessionContext, parseAuditJsonl } from './audit.mjs';
 
@@ -2462,4 +2465,236 @@ test('M7 Codex regressions: mid-round pause omits tool.responses, custom runTool
   });
   await roSession.turn([{ text: 'Try undeclared shell' }]);
   assert.deepEqual(seenCustomTools, [], 'custom runToolImpl must not be called for undeclared tools');
+});
+
+test('split headers/stream-idle timeouts do not kill active streams, retry timeouts separately from offline waits, and report retryAttempt', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agent-timeouts-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Helpers distinguish TimeoutError from network disconnects
+  assert.equal(parseTimeoutMs('', 180_000), 180_000);
+  assert.equal(parseTimeoutMs('0', 180_000), 0);
+  assert.equal(parseTimeoutMs('45', 180_000), 45_000);
+  const timeoutErr = Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' });
+  assert.equal(isTimeoutError(timeoutErr), true);
+  assert.equal(isNetworkDisconnectError(timeoutErr), false);
+  const netErr = Object.assign(new Error('fetch failed'), { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) });
+  assert.equal(isTimeoutError(netErr), false);
+  assert.equal(isNetworkDisconnectError(netErr), true);
+
+  // 2. Active Gemini stream running longer than BOTH requestTimeoutMs and streamIdleTimeoutMs succeeds!
+  const enc = new TextEncoder();
+  const activeSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-4-neon',
+    key: 'AIzaSyFakeKey000000000000000000000000000',
+    requestTimeoutMs: 60,
+    streamIdleTimeoutMs: 60,
+    fetchImpl: async () => {
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      (async () => {
+        await new Promise(r => setTimeout(r, 30));
+        await writer.write(enc.encode(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'step 1' }] } }] })}\n\n`));
+        await new Promise(r => setTimeout(r, 30));
+        await writer.write(enc.encode(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'step 2' }] } }] })}\n\n`));
+        await new Promise(r => setTimeout(r, 30));
+        await writer.write(enc.encode(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Finished long stream!' }] }, finishReason: 'STOP' }] })}\n\n`));
+        await writer.close();
+      })();
+      return new Response(readable, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const activeOut = await activeSession.turn([{ text: 'Think slowly but steadily' }]);
+  assert.equal(activeOut.replyText, 'Finished long stream!');
+
+  // 3. Stalled stream before visible output retries with timeout: true (NOT offline: true!) and passes retryAttempt to onReceiving
+  let stallCall = 0;
+  const retryEvents = [];
+  const receivingEvents = [];
+  const stallRecoverSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-4-neon',
+    key: 'AIzaSyFakeKey000000000000000000000000000',
+    requestTimeoutMs: 60,
+    streamIdleTimeoutMs: 45,
+    maxTimeoutRetries: 2,
+    offlineInitialBackoffMs: 10,
+    offlineMaxBackoffMs: 25,
+    fetchImpl: async () => {
+      stallCall++;
+      if (stallCall <= 2) {
+        // Headers arrive immediately, then stream stalls silently
+        const { readable } = new TransformStream();
+        return new Response(readable, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Recovered on attempt 3.' }] }, finishReason: 'STOP' }] })}\n\n`;
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const recOut = await stallRecoverSession.turn([{ text: 'Recover from stall' }], undefined, {}, {
+    onRetry: (msg, meta) => retryEvents.push({ msg, meta }),
+    onReceiving: info => receivingEvents.push(info),
+  });
+  assert.equal(recOut.replyText, 'Recovered on attempt 3.');
+  assert.equal(stallCall, 3);
+  assert.equal(retryEvents.length, 2);
+  assert.equal(retryEvents.every(e => e.meta.offline === false && e.meta.timeout === true), true);
+  assert.deepEqual(receivingEvents.map(e => e.retryAttempt), [0, 1, 2]);
+
+  // 4. Headers timeout respects maxTimeoutRetries cap instead of looping for 30 minutes as "Offline"
+  let hdrCalls = 0;
+  const hdrRetries = [];
+  const hdrFailSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-4-neon',
+    key: 'AIzaSyFakeKey000000000000000000000000000',
+    requestTimeoutMs: 35,
+    streamIdleTimeoutMs: 50,
+    maxTimeoutRetries: 2,
+    offlineWaitMs: 30 * 60 * 1000,
+    offlineInitialBackoffMs: 10,
+    offlineMaxBackoffMs: 20,
+    fetchImpl: async (_url, init) => {
+      hdrCalls++;
+      return new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal.reason || new Error('aborted')), { once: true });
+      });
+    },
+  });
+  await assert.rejects(
+    hdrFailSession.turn([{ text: 'Headers hang' }], undefined, {}, {
+      onRetry: (msg, meta) => hdrRetries.push({ msg, meta }),
+    }),
+    err => {
+      assert.equal(err.name, 'TimeoutError');
+      assert.equal(err.timeoutKind, 'headers');
+      return true;
+    },
+  );
+  assert.equal(hdrCalls, 3, 'initial attempt + 2 retries, NOT 30-min offline loop');
+  assert.equal(hdrRetries.length, 2);
+  assert.equal(hdrRetries.every(e => e.meta.offline === false && e.meta.timeout === true), true);
+});
+
+test('recursive timeout classification, shared round timeout budget, non-inflating offline ticks, and timely stream reconnect', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-agent-codex-checks-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Wrapped TimeoutError & AggregateError(UND_ERR_BODY_TIMEOUT) are TimeoutError, NOT offline disconnects;
+  //    HTTP 400 "terminated" is NOT a network disconnect either.
+  const wrappedTimeout = Object.assign(new TypeError('fetch failed'), {
+    cause: new DOMException('The operation timed out.', 'TimeoutError'),
+  });
+  const aggBodyTimeout = Object.assign(new TypeError('terminated'), {
+    cause: new AggregateError([Object.assign(new Error('Body Timeout Error'), { code: 'UND_ERR_BODY_TIMEOUT' })], 'agg'),
+  });
+  const http400Term = Object.assign(new Error('Backend HTTP 400: session terminated'), { status: 400 });
+  assert.equal(isTimeoutError(wrappedTimeout), true);
+  assert.equal(isNetworkDisconnectError(wrappedTimeout), false);
+  assert.equal(isTimeoutError(aggBodyTimeout), true);
+  assert.equal(isNetworkDisconnectError(aggBodyTimeout), false);
+  assert.equal(isNetworkDisconnectError(http400Term), false);
+
+  // 2. Alternating headers timeout + stream stall share ONE maxTimeoutRetries budget per round!
+  let altCalls = 0;
+  const altSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-4-neon',
+    key: 'AIzaSyFakeKey000000000000000000000000000',
+    requestTimeoutMs: 35,
+    streamIdleTimeoutMs: 35,
+    maxTimeoutRetries: 1,
+    offlineInitialBackoffMs: 10,
+    offlineMaxBackoffMs: 20,
+    fetchImpl: async (_url, init) => {
+      altCalls++;
+      if (altCalls % 2 === 1) {
+        // Headers hang
+        return new Promise((_res, rej) => {
+          init.signal?.addEventListener('abort', () => rej(init.signal.reason || new Error('aborted')), { once: true });
+        });
+      }
+      // Stream stalls immediately after headers
+      const { readable } = new TransformStream();
+      return new Response(readable, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  await assert.rejects(altSession.turn([{ text: 'Alternate failures' }]), err => err.name === 'TimeoutError');
+  assert.equal(altCalls, 2, '1 initial attempt + 1 shared timeout retry across headers & stream');
+
+  // 3. Offline countdown ticks do NOT inflate retryAttempt; stream reconnect fires before onStreamStart
+  let netAttempt = 0;
+  const eventOrder = [];
+  const receivingAttempts = [];
+  const tickSession = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-4-neon',
+    key: 'AIzaSyFakeKey000000000000000000000000000',
+    offlineWaitMs: 30_000,
+    offlineInitialBackoffMs: 1200,
+    offlineMaxBackoffMs: 2200,
+    fetchImpl: async () => {
+      netAttempt++;
+      if (netAttempt <= 2) {
+        // Fail mid-stream before any visible text so stream offline loop runs with ticks on attempt 2
+        const failingStream = new ReadableStream({
+          pull() {
+            throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+          },
+        });
+        return new Response(failingStream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }
+      const body = `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'Back online' }] }, finishReason: 'STOP' }] })}\n\n`;
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const tickOut = await tickSession.turn([{ text: 'Check ticks' }], undefined, {}, {
+    onReceiving: info => receivingAttempts.push(info.retryAttempt),
+    onReconnect: () => eventOrder.push('reconnect'),
+    onStreamStart: () => eventOrder.push('streamStart'),
+  });
+  assert.equal(tickOut.replyText, 'Back online');
+  assert.deepEqual(receivingAttempts, [0, 1, 2], 'countdown ticks must not inflate retryAttempt');
+  assert.deepEqual(eventOrder, ['reconnect', 'streamStart'], 'stream reconnect must fire before onStreamStart');
+
+  // 4. Permanent HTTP 4xx errors with retry-sounding text ("session terminated", "request timed out") NEVER retry
+  let perm400Calls = 0;
+  const perm400Session = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-4-neon',
+    key: 'AIzaSyFakeKey000000000000000000000000000',
+    fetchImpl: async () => {
+      perm400Calls++;
+      return new Response(JSON.stringify({ error: { code: 400, message: 'session terminated' } }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  await assert.rejects(perm400Session.turn([{ text: 'Bad request' }]), /400/);
+  assert.equal(perm400Calls, 1, 'HTTP 400 with "terminated" text must not retry');
+
+  let perm401Calls = 0;
+  const perm401Session = createAgentSession({
+    workspace: dir,
+    provider: 'gemini',
+    modelName: 'gemini-4-neon',
+    key: 'AIzaSyFakeKey000000000000000000000000000',
+    fetchImpl: async () => {
+      perm401Calls++;
+      return new Response(JSON.stringify({ error: { code: 401, message: 'request timed out' } }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+  await assert.rejects(perm401Session.turn([{ text: 'Unauthorized' }]), /401/);
+  assert.equal(perm401Calls, 1, 'HTTP 401 with "request timed out" text must not retry');
 });

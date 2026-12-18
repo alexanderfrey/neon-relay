@@ -2856,3 +2856,91 @@ test('createTelegramRuntime.stop({ force: true }) aborts an in-flight start clea
   assert.equal(runtime.enabled, false);
   assert.equal(runtime.transitioning, false);
 });
+
+test('Telegram delivery errors after a completed turn do not trigger plan error/replay, and onReceiving refreshes status header', async () => {
+  const api = createFakeTelegramApi();
+  let sendFailOnce = true;
+  const origSend = api.sendMessage.bind(api);
+  api.sendMessage = async (chatId, text, extra) => {
+    if (sendFailOnce && text.includes('Milestone finished cleanly.')) {
+      sendFailOnce = false;
+      throw new Error('Telegram HTTP 429: Too Many Requests');
+    }
+    return origSend(chatId, text, extra);
+  };
+
+  let turnCalls = 0;
+  let planCompletedCalls = 0;
+  let planErrorCalls = 0;
+  const fakePlanRunner = {
+    isMilestoneItemCurrent: () => true,
+    onQueuedMilestoneDropped: () => false,
+    async onMilestoneTurnComplete() { planCompletedCalls++; },
+    onMilestoneTurnCancelled() {},
+    onMilestoneTurnError() { planErrorCalls++; return { retrying: false }; },
+    snapshot: () => ({ running: false, paused: false, retrying: null, total: 1, done: 1, percent: 100 }),
+    pause() {},
+  };
+
+  const session = {
+    model: 'gemini-4-neon',
+    workspace: '/tmp/ws',
+    bgCompactor: { awaitPending: async () => {}, cancel() {}, running: false },
+    getEffort: () => 'default',
+    getAutoApprove: () => true,
+    getContext: () => ({ contents: [], tokens: 100, upperBound: 1000, estimated: false, hasSummary: false }),
+    getUsage: () => ({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 0, totalTokens: 120, calls: 1 }),
+    async turn(_parts, _signal, _opts, hooks) {
+      turnCalls++;
+      hooks?.onRoundStart?.({ round: 1, pending: 100 });
+      hooks?.onRetry?.('Gemini timed out · retrying (1/3) in 2s', { offline: false, timeout: true, attempt: 1 });
+      hooks?.onReceiving?.({ round: 1, retryAttempt: 1 });
+      return { replyText: 'Milestone finished cleanly.', durationMs: 500, shellCommands: 0, turnId: 1 };
+    },
+  };
+
+  const logs = [];
+  const relay = createTelegramRelay({
+    api,
+    session,
+    allowedUsers: new Set(['42']),
+    planRunner: fakePlanRunner,
+    log: line => logs.push(line),
+    statusThrottleMs: 0,
+    typingIntervalMs: 0,
+  });
+
+  relay.turnQueue.enqueue({
+    chatId: 42,
+    label: 'Plan [1/1]: Step 1',
+    parts: [{ text: 'Execute step 1' }],
+    inputSource: 'telegram',
+    planMilestone: { index: 0, lineNumber: 4, text: 'Step 1', stepNumber: 1, totalSteps: 1 },
+    planAutonomous: true,
+  });
+  await relay.turnQueue.waitForIdle();
+
+  assert.equal(turnCalls, 1, 'completed milestone must not be replayed on Telegram delivery failure');
+  assert.equal(planCompletedCalls, 1, 'planRunner.onMilestoneTurnComplete must still run');
+  assert.equal(planErrorCalls, 0, 'planRunner.onMilestoneTurnError must NOT fire on Telegram delivery failure');
+  assert.ok(logs.some(l => /Delivery error after task #1 completed/i.test(l)));
+  assert.ok(api.edits.some(e => e.text.includes('Receiving (retry 1)')), 'onReceiving should refresh status header after retry');
+
+  // /reset while a plan retry is armed pauses the plan so it cannot resume in a cleared session
+  let resetPaused = false;
+  const armedRunner = {
+    running: true,
+    paused: false,
+    pause() { resetPaused = true; armedRunner.running = false; },
+    snapshot: () => ({ running: armedRunner.running, paused: !armedRunner.running, retrying: armedRunner.running ? { attempt: 1, maxAttempts: 8, waitMs: 15000 } : null }),
+  };
+  const resetRelay = createTelegramRelay({
+    api,
+    session: { ...session, resetContext() {} },
+    allowedUsers: new Set(['42']),
+    planRunner: armedRunner,
+    log: () => {},
+  });
+  await resetRelay.handleUpdate({ update_id: 99, message: { chat: { id: 42, type: 'private' }, from: { id: 42 }, text: '/reset' } });
+  assert.equal(resetPaused, true, '/reset must pause an armed plan retry');
+});
