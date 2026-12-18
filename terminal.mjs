@@ -177,13 +177,26 @@ function formatStyledInputSegment(seg, columns, inputBg, { restoreCursor = false
 }
 
 function formatStyledInputBody(text, columns, inputBg) {
-  const segs = String(text).split('\n');
+  const segs = String(text).replace(/\r\n/g, '\n').split('\n');
   if (segs.length === 1) {
     return formatStyledInputSegment(segs[0], columns, inputBg, { restoreCursor: true });
   }
   return segs
     .map((seg, idx) => formatStyledInputSegment(seg, columns, inputBg, { restoreCursor: idx === segs.length - 1 }))
     .join('\r\n');
+}
+
+function formatStyledInputContinuation(text, columns, inputBg) {
+  const segs = String(text).replace(/\r\n/g, '\n').split('\n');
+  const head = segs[0]
+    ? `${inputBg}${preserveInputBackground(segs[0], inputBg)}${RESET_INPUT_BG}`
+    : '';
+  if (segs.length === 1) return head;
+  const tail = segs
+    .slice(1)
+    .map((seg, idx, arr) => formatStyledInputSegment(seg, columns, inputBg, { restoreCursor: idx === arr.length - 1 }))
+    .join('\r\n');
+  return `${head}\r\n${tail}`;
 }
 
 function formatStyledInputLines(lines, columns, inputBg) {
@@ -1934,6 +1947,7 @@ export function createChatInput(input, output, {
   let rl = null;
   let rlOutput = editorOutput;
   let onEditorResize = null;
+  let observedMultilinePrefix = '';
   if (resolvedInputBg) {
     let expectRefreshBody = false;
     let expectWrapSpace = false;
@@ -1952,6 +1966,7 @@ export function createChatInput(input, output, {
         const eraseMatch = str.match(/^((?:\x1b\[[0-9;?]*[A-Za-z]|\r)*?\x1b\[(?:0?J|[02]?K))([\s\S]*)$/);
         if (eraseMatch) {
           const [, prefix, rest] = eraseMatch;
+          observedMultilinePrefix = '';
           if (!rest) {
             expectRefreshBody = true;
             expectWrapSpace = false;
@@ -1964,7 +1979,7 @@ export function createChatInput(input, output, {
           const bodyRaw = tailMatch ? tailMatch[1] : rest;
           const suffix = tailMatch ? tailMatch[2] : '';
           const styled = formatStyledInputBody(bodyRaw, cols, resolvedInputBg);
-          const lastSeg = bodyRaw.split('\n').at(-1) || '';
+          const lastSeg = bodyRaw.replace(/\r\n/g, '\n').split('\n').at(-1) || '';
           const lastW = displayWidth(lastSeg);
           expectWrapSpace = !suffix && cols > 0 && lastW > 0 && lastW % cols === 0;
           editorOutput.write(prefix + styled + suffix);
@@ -1997,7 +2012,7 @@ export function createChatInput(input, output, {
         }
         if (expectRefreshBody) {
           expectRefreshBody = false;
-          const segs = str.split('\n');
+          const segs = str.replace(/\r\n/g, '\n').split('\n');
           const styled = formatStyledInputBody(str, cols, resolvedInputBg);
           const lastW = displayWidth(segs[segs.length - 1]);
           expectWrapSpace = cols > 0 && lastW > 0 && lastW % cols === 0;
@@ -2008,13 +2023,22 @@ export function createChatInput(input, output, {
         // Direct initial prompt write (without a preceding erase sequence) still fills full window width.
         expectWrapSpace = false;
         if (!rl?.line && str === rl?.getPrompt?.()) {
+          observedMultilinePrefix = '';
           editorOutput.write(formatStyledInputBody(str, cols, resolvedInputBg));
           done();
           return;
         }
-        // Fast-path character echo at end of line (row already padded full-width by _refreshLine).
+        // Multiline continuation writes (e.g. Bun / Node 26+ emitting "\n| <line>" per continuation
+        // line after writing "<prompt><line0>") start on an already-styled row: never pad an empty
+        // leading segment before "\n", and only full-width pad segments that begin after a newline.
         if (str.includes('\n')) {
-          editorOutput.write(formatStyledInputBody(str, cols, resolvedInputBg));
+          if (str.startsWith('\n| ') || str.startsWith('\r\n| ')) {
+            observedMultilinePrefix = '| ';
+          }
+          const segs = str.replace(/\r\n/g, '\n').split('\n');
+          const lastW = displayWidth(segs[segs.length - 1]);
+          expectWrapSpace = cols > 0 && lastW > 0 && lastW % cols === 0;
+          editorOutput.write(formatStyledInputContinuation(str, cols, resolvedInputBg));
         } else {
           editorOutput.write(`${resolvedInputBg}${preserveInputBackground(str, resolvedInputBg)}${RESET_INPUT_BG}`);
         }
@@ -2032,6 +2056,13 @@ export function createChatInput(input, output, {
   editorInput.setRawMode = mode => input.setRawMode?.(mode);
   rl = createInterface({ input: editorInput, output: rlOutput, terminal: true, history, historySize });
   rl.inputBackground = resolvedInputBg;
+  const isMultilineSym = Object.getOwnPropertySymbols(rl).find(s => s.description === '_isMultiline');
+  const currentMultilinePrefix = () => (
+    observedMultilinePrefix || (isMultilineSym && rl[isMultilineSym] ? '| ' : '')
+  );
+  let lastSubmittedMultilinePrefix = '';
+  rl.getMultilinePrefix = currentMultilinePrefix;
+  rl.getSubmittedMultilinePrefix = () => lastSubmittedMultilinePrefix;
   const decodedInput = new PassThrough();
   const normalizer = createExtendedKeyNormalizer({
     timeoutMs: Math.min(50, escapeCodeTimeout),
@@ -2119,6 +2150,10 @@ export function createChatInput(input, output, {
     }
     if ((key?.name === 'up' || key?.name === 'down') && !key.ctrl && !key.meta && !key.shift) {
       if (moveMultilineVertical(key.name)) return;
+    }
+    if (key?.name === 'return' || key?.name === 'enter') {
+      lastSubmittedMultilinePrefix = currentMultilinePrefix();
+      observedMultilinePrefix = '';
     }
     rl.write(text, key);
   }
@@ -2219,11 +2254,16 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     return kept;
   }
 
+  function promptDisplayLines(promptStr, rawLine, contPrefix = '') {
+    const segs = String(rawLine || '').replace(/\r\n/g, '\n').split('\n');
+    return segs.map((seg, i) => (i === 0 ? promptStr + seg : contPrefix + seg));
+  }
+
   function measurePromptTotalRows(columns) {
     if (!canRedraw || !promptVisible) return 0;
     const promptStr = typeof rl.getPrompt === 'function' ? rl.getPrompt() : '';
-    const text = promptStr + (rl.line || '');
-    const rows = countPromptScreenRows([text], columns);
+    const contPrefix = typeof rl.getMultilinePrefix === 'function' ? rl.getMultilinePrefix() : '';
+    const rows = countPromptScreenRows(promptDisplayLines(promptStr, rl.line || '', contPrefix), columns);
     return Math.max((rl.prevRows || 0) + 1, rows);
   }
 
@@ -2568,7 +2608,13 @@ export function createLiveTerminal({ stdout = process.stdout, stderr = process.s
     const submitted = String(submittedText ?? '');
     const submittedLines = submitted.replace(/\r\n/g, '\n').split('\n');
     const submittedWithPrompt = submittedLines.map((seg, i) => (i === 0 ? promptStr + seg : seg));
-    const submittedScreenRows = countPromptScreenRows(submittedWithPrompt, cols);
+    const submittedContPrefix = (canRedraw && typeof rl.getSubmittedMultilinePrefix === 'function')
+      ? rl.getSubmittedMultilinePrefix()
+      : '';
+    const renderedSubmittedLines = submittedContPrefix
+      ? submittedLines.map((seg, i) => (i === 0 ? promptStr + seg : submittedContPrefix + seg))
+      : submittedWithPrompt;
+    const submittedScreenRows = countPromptScreenRows(renderedSubmittedLines, cols);
     const echoedRows = Math.max(1, countRows(submittedWithPrompt, cols));
     const maxScrollRows = Math.max(1, (stderr.rows || 24) - (footer?.reservedRows || 0));
 
@@ -5303,12 +5349,17 @@ export function createActivityPanel({
   animate = null,
   tickMs = null,
   updateThrottleMs = null,
+  maxRecentSteps = 0,
+  now = () => performance.now(),
 } = {}) {
   const canAnimate = animate !== null ? Boolean(animate) : Boolean(live?.canLiveRender);
   const resolvedTickMs = Math.max(40, Number(tickMs) || 120);
   const resolvedThrottleMs = Math.max(0, updateThrottleMs !== null ? Number(updateThrottleMs) : 80);
+  const resolvedMaxRecentSteps = Math.max(0, Math.min(5, Math.floor(Number(maxRecentSteps) || 0)));
+  const getNow = typeof now === 'function' ? now : () => performance.now();
   const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
-  const startedAt = performance.now();
+  const startedAt = getNow();
+  let roundStartedAt = startedAt;
   let frame = 0;
   let timer = null;
   let throttleTimer = null;
@@ -5404,9 +5455,82 @@ export function createActivityPanel({
     }
     if (step.tool === 'background_job') {
       const target = [step.action || 'list', step.jobId || ''].filter(Boolean).join(' ');
-      return `[bg: ${target}]${dur}`;
+      const cmdPart = step.command ? `  ${fitPlain(summarizeBackgroundCommand(step.command), 60)}` : '';
+      return `[bg: ${target}]${cmdPart}${dur}`;
     }
     return `[${step.tool || 'tool'}: ${step.status}]  ${step.error || step.detail || ''}`;
+  }
+
+  const cleanLiveText = text => stripVTControlCharacters(String(text ?? ''))
+    .replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  function formatCompactStepTrail(step) {
+    const dur = (typeof step.durationMs === 'number' && Number.isFinite(step.durationMs) && step.durationMs >= 1)
+      ? ` · ${step.durationMs < 1000 ? `${Math.round(step.durationMs)}ms` : formatDurationShort(step.durationMs)}`
+      : '';
+    const isWarn = step.status === 'error' || (step.tool === 'shell' && step.status === 'ok' && step.exitCode !== undefined && step.exitCode !== null && step.exitCode !== 0);
+    const isMutedStatus = step.status === 'declined' || step.status === 'cancelled';
+    const icon = isMutedStatus ? style.muted('–') : isWarn ? style.attention('!') : style.success('✓');
+    let body = '';
+    if (step.tool === 'read_file') {
+      const range = step.partial && step.startLine !== null && step.startLine !== undefined ? `:${step.startLine}-${step.endLine}` : '';
+      body = `Read ${cleanLiveText(step.path || '')}${range}`;
+    } else if (step.tool === 'search_files') {
+      body = `Search ${JSON.stringify(cleanLiveText(step.query || ''))} (${step.totalMatches ?? 0})`;
+    } else if (step.tool === 'find_files') {
+      body = `Find ${cleanLiveText(step.pattern || '*')} (${step.totalMatches ?? 0})`;
+    } else if (step.tool === 'list_directory') {
+      body = `List ${cleanLiveText(step.path || '.')} (${step.total ?? 0})`;
+    } else if (step.tool === 'edit_file' || step.tool === 'multi_edit') {
+      body = isMutedStatus || isWarn
+        ? `Edit ${cleanLiveText(step.path || '')} (${step.status})`
+        : `Edit ${cleanLiveText(step.path || '')} (+${step.additions ?? 0}/-${step.deletions ?? 0})`;
+    } else if (step.tool === 'write_file') {
+      const detail = isMutedStatus || isWarn
+        ? step.status
+        : step.change === 'added'
+          ? `new · ${step.lines ?? 0}L`
+          : step.change === 'unchanged'
+            ? 'unchanged'
+            : `+${step.additions ?? 0}/-${step.deletions ?? 0}`;
+      body = `Write ${cleanLiveText(step.path || '')} (${detail})`;
+    } else if (step.tool === 'delete_file') {
+      body = `Delete ${cleanLiveText(step.path || '')}${isMutedStatus || isWarn ? ` (${step.status})` : ''}`;
+    } else if (step.tool === 'move_file') {
+      body = `Move ${cleanLiveText(step.fromPath || '')} → ${cleanLiveText(step.toPath || step.path || '')}`;
+    } else if (step.tool === 'shell') {
+      const rawCmd = cleanLiveText(step.command || '');
+      const cmdPreview = fitPlain(summarizeBackgroundCommand(rawCmd), 36) || rawCmd;
+      const badge = isMutedStatus
+        ? ` · ${step.status}`
+        : isWarn
+          ? ` · ${step.signal || `exit ${step.exitCode ?? '?'}`}`
+          : step.filesChanged
+            ? ` · ${step.filesChanged} ${step.filesChanged === 1 ? 'file' : 'files'}`
+            : '';
+      body = `Shell ${cmdPreview}${badge}`;
+    } else if (step.tool === 'background_job') {
+      const target = [cleanLiveText(step.action || 'list'), cleanLiveText(step.jobId || '')].filter(Boolean).join(' ');
+      const rawCmd = cleanLiveText(step.command || '');
+      const cmdPreview = rawCmd ? ` · ${fitPlain(summarizeBackgroundCommand(rawCmd), 28)}` : '';
+      body = `Bg ${target}${cmdPreview}`;
+    } else if (step.tool === 'delegate_explore') {
+      body = `Explore ${cleanLiveText(step.question || '')}`;
+    } else if (step.tool === 'web_fetch') {
+      body = `Fetch ${cleanLiveText(step.url || '')}${step.httpStatus !== undefined ? ` · ${step.httpStatus}` : ''}`;
+    } else if (step.tool === 'ask_user') {
+      body = `Ask ${cleanLiveText(step.question || '')}`;
+    } else if (step.tool === 'update_plan') {
+      const count = Array.isArray(step.steps)
+        ? ` (${step.steps.filter(s => s.status === 'done').length}/${step.steps.length})`
+        : '';
+      body = `Plan${count}`;
+    } else {
+      body = `${cleanLiveText(step.tool || 'tool')}${step.error ? ` · ${cleanLiveText(step.error)}` : ''}`;
+    }
+    return { icon, text: `${body}${dur}` };
   }
 
   function aggregateStats() {
@@ -5450,15 +5574,25 @@ export function createActivityPanel({
 
   function renderLiveLines() {
     const cols = Math.max(24, Number(output?.columns) || 80);
+    const rows = Number(output?.rows) || 0;
     const maxLineWidth = Math.max(20, cols - 4);
     const spin = frames[frame % frames.length];
-    const elapsed = formatDurationShort(performance.now() - startedAt);
+    const nowMs = getNow();
+    const totalElapsedMs = Math.max(0, nowMs - startedAt);
+    const roundElapsedMs = Math.max(0, nowMs - roundStartedAt);
+    const totalElapsed = formatDurationShort(totalElapsedMs);
+    const showSplitTiming = round > 1 && (totalElapsedMs - roundElapsedMs) >= 1000;
+    const elapsedText = showSplitTiming
+      ? (cols >= 70
+          ? `${formatDurationShort(roundElapsedMs)} (total ${totalElapsed})`
+          : `${formatDurationShort(roundElapsedMs)}/${totalElapsed}`)
+      : totalElapsed;
     const headerParts = [
       taskId !== null ? `#${taskId}` : '',
       source === 'telegram' ? '➤ tg' : '',
       phase,
       round > 1 && !/round/i.test(phase) ? `r${round}` : '',
-      elapsed,
+      elapsedText,
     ].filter(Boolean);
     const titleBase = headerParts.join(' · ');
 
@@ -5496,14 +5630,32 @@ export function createActivityPanel({
       : '';
     const out = [`  ${style.accent(headerPlain)}${statsSuffix}`];
 
+    // Compact rolling recent completed-step trail (strictly bounded to terminal width and compact height)
+    let effectiveRecentLimit = resolvedMaxRecentSteps;
+    if (rows > 0) {
+      if (rows < 10) effectiveRecentLimit = 0;
+      else if (rows < 14) effectiveRecentLimit = Math.min(effectiveRecentLimit, 1);
+      else if (rows < 18) effectiveRecentLimit = Math.min(effectiveRecentLimit, 2);
+    }
+    if (effectiveRecentLimit > 0 && steps.length > 0) {
+      const recentSteps = steps.slice(-effectiveRecentLimit);
+      const trailAvail = Math.max(8, cols - 6);
+      for (const step of recentSteps) {
+        const formatted = formatCompactStepTrail(step);
+        out.push(`    ${formatted.icon} ${style.muted(fitPlain(formatted.text, trailAvail))}`);
+      }
+    }
+
     // Active in-flight tools (only shown when 1+ tools are actively running)
     const activeList = [...activeTools.values()];
     if (activeList.length === 1) {
       const item = activeList[0];
-      const toolElapsedMs = item.startedAt ? (performance.now() - item.startedAt) : 0;
+      const toolElapsedMs = item.startedAt !== undefined ? Math.max(0, nowMs - item.startedAt) : 0;
       const toolDur = toolElapsedMs >= 2000 ? ` · ${formatDurationShort(toolElapsedMs)}` : '';
       const bgLabel = () => {
-        const base = ['Bg', [item.action || 'list', item.jobId || ''].filter(Boolean).join(' ')].join(' · ');
+        const actionTarget = [item.action || 'list', item.jobId || ''].filter(Boolean).join(' ');
+        const cmdSummary = item.command ? ` · ${fitPlain(summarizeBackgroundCommand(item.command), 36)}` : '';
+        const base = `Bg · ${actionTarget}${cmdSummary}`;
         return item.matchRegex ? `${base} (/${item.matchRegex}/)` : base;
       };
       const activeLabel = item.tool === 'shell'
@@ -5533,10 +5685,17 @@ export function createActivityPanel({
             : item.tool === 'start_plan'
               ? `Plan · ${item.title || ''}`
               : `${item.tool}${toolDur}`;
-      out.push(`    ${style.accent('▸')} ${fitPlain(activeLabel, Math.max(12, maxLineWidth - 4))}`);
+      out.push(`    ${style.accent('▸')} ${fitPlain(cleanLiveText(activeLabel), Math.max(10, cols - 6))}`);
+      if (item.tool === 'background_job' && item.outputLine) {
+        const cleanTail = cleanLiveText(item.outputLine);
+        if (cleanTail) {
+          const tailAvail = Math.max(8, cols - 8);
+          out.push(`      ${style.muted(`↳ ${fitPlain(cleanTail, tailAvail)}`)}`);
+        }
+      }
     } else if (activeList.length > 1) {
       const names = activeList.map(i => i.path || i.query || i.command || i.jobId || i.tool);
-      out.push(`    ${style.accent('▸')} ${fitPlain(`Running ${activeList.length} tools (${summarizeNames(names, 3)})`, Math.max(12, maxLineWidth - 4))}`);
+      out.push(`    ${style.accent('▸')} ${fitPlain(`Running ${activeList.length} tools (${summarizeNames(names, 3)})`, Math.max(10, cols - 6))}`);
     }
 
     // Compact 1-line plan progress (current active step + done/total), strictly bounded to terminal width
@@ -5628,7 +5787,10 @@ export function createActivityPanel({
   function setPhase(nextPhase, { round: nextRound } = {}) {
     if (!active || collapsed) return;
     if (nextPhase) phase = nextPhase;
-    if (typeof nextRound === 'number') round = nextRound;
+    if (typeof nextRound === 'number' && nextRound !== round) {
+      round = nextRound;
+      roundStartedAt = getNow();
+    }
     ensureTimer();
     render();
   }
@@ -5636,7 +5798,7 @@ export function createActivityPanel({
   function startTool(info) {
     if (!active || collapsed) return null;
     const key = ++nextToolKey;
-    activeTools.set(key, { ...info, startedAt: performance.now() });
+    activeTools.set(key, { ...info, startedAt: getNow() });
     ensureTimer();
     render();
     return key;
@@ -5719,7 +5881,7 @@ export function createActivityPanel({
       parts.push(`${stats.shells.length} shell${shellMeta.length ? ` (${shellMeta.join(', ')})` : ''}`);
     }
     if (stats.errors.length) parts.push(`${stats.errors.length} ${stats.errors.length === 1 ? 'error' : 'errors'}`);
-    parts.push(formatDurationShort(performance.now() - startedAt));
+    parts.push(formatDurationShort(Math.max(0, getNow() - startedAt)));
 
     const hint = expandId !== null ? ` · /expand ${expandId}` : '';
     const width = getWidth();
@@ -5759,7 +5921,7 @@ export function createActivityPanel({
       if (hasThoughtInfo) {
         const duration = typeof thinkingMs === 'number' && thinkingMs > 0
           ? thinkingMs
-          : (performance.now() - startedAt);
+          : Math.max(0, getNow() - startedAt);
         const summaryLines = [formatThoughtSummary({ durationMs: duration, thoughtTokens, style })];
         if (live) live.commitLiveBlock(summaryLines);
         return { expandId: null, lines: summaryLines, steps: 0 };

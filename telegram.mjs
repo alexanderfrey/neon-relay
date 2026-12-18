@@ -1491,6 +1491,7 @@ export function createTelegramRelay({
     return [
       `<b>✓ Resumed session</b> <code>${escapeHtml(shortId)}</code>`,
       `${escapeHtml(turnLabel)} · ~${ctx.tokens.toLocaleString('en-US')} tokens`,
+      ...(loaded.workspaceMismatch && loaded.workspace ? [`<i>Workspace:</i> <code>${escapeHtml(display(loaded.workspace))}</code> (differs from current workspace)`] : []),
       ...(loaded.lastPrompt ? [`<i>Last prompt:</i> ${escapeHtml(truncateLabel(display(loaded.lastPrompt), 120))}`] : []),
       ...(tailBlock ? [tailBlock] : []),
       ...(loaded.plan?.length ? [`<i>Checklist:</i> ${loaded.plan.length} ${loaded.plan.length === 1 ? 'step' : 'steps'} restored`] : []),

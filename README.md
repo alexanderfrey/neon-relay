@@ -236,8 +236,9 @@ neon --reviewer codex --review-mode changes -C ~/Projects/my-project
 ```
 Use `/review [focus]`, `/review apply`, `/review auto [on|off|issues|all]`, or `/review rounds <n>` live in-session.
 
-### 📈 Background Jobs & ML Training Sparklines (`/bg`, `Ctrl+O`)
+### 📈 Background Jobs, Live Progress & ML Training Sparklines (`/bg`, `Ctrl+O`)
 Start servers, test suites, or GPU training runs in the background while you keep chatting:
+- Live activity panels show a compact **rolling 3-line completed-step trail**, split **per-round vs total turn elapsed time**, and a **live tail + job command label** while waiting on background jobs.
 - Press **`Ctrl+O`** (or `/bg watch [id]`) for a fullscreen live log viewer with scroll & job switching.
 - Run **`/bg pin [id]`** to keep a live output tail pinned above your prompt.
 - Training runs logging loss/metrics automatically display a **live sparkline** right in the bottom tray.
@@ -264,10 +265,10 @@ neon --export-audit ~/.neon/audit \
   --gold-only --context-mode exact --min-version 0.1.23 \
   --export-out sft-gold.jsonl
 
-# 2. DPO / critic preference pairs (reviewer loops, mid-turn steers, /undo, declined approvals)
+# 2. DPO / critic preference pairs (reviewer loops, /undo, action-linked declined approvals, and tagged mid-turn steers)
 neon --export-audit ~/.neon/audit \
   --export-format preference \
-  --min-version 0.1.21 \
+  --min-version 0.1.31 \
   --export-out dpo-pairs.jsonl
 
 # 3. Per-command Linux/shell steps
@@ -277,6 +278,8 @@ neon --export-audit ~/.neon/audit --export-format shell --export-out shell-steps
 neon --export-audit ~/.neon/audit --export-format edit-steps --export-out edit-steps.jsonl
 ```
 
+> **Scope & fidelity bounds:** Audit logs record bounded text observations, bounded unified diffs (up to 64 KiB/file, 128 KiB/turn net patch), and Git/host metadata — not full container images or raw binary media bytes. Strict filters (`--gold-only`, `--verified-only`, `--only-completed`) automatically exclude no-op edits, truncated shell outputs or diffs, loop-guard hits, failed/unverified background jobs, cancelled/incomplete turns, sequence anomalies, and omitted multimodal payloads. In `preference` exports, mid-turn `human_steer` pairs are tagged as `conditioning: "steer_conditioned"` (`dpoEligible: false`, with `chosenContextMessages` preserved) rather than same-context DPO pairs, and `declined_approval` pairs require shell/edit action lineage. `--resume` ranks sessions by last activity (`updatedAt` → `mtimeMs`), isolates automatic `latest` resume strictly to the current workspace, restores bounded tool observations, and reconciles interrupted turns without fabricating a final reply.
+
 <details>
 <summary><strong>Captured event schema & example exported JSONL records</strong></summary>
 
@@ -284,11 +287,11 @@ neon --export-audit ~/.neon/audit --export-format edit-steps --export-out edit-s
 | --- | --- |
 | `session.start` / `session.end` | `appVersion`, provider, model, base URL, context limit, effort, OS/arch/Node version, workspace, Git state, system prompt, tool schemas, cumulative usage/cost |
 | `turn.start` / `turn.end` | Input source (`interactive`, `voice`, `telegram`, `telegram_voice`, `telegram_photo`, `telegram_document`, `cli`, `stdin`), prompt parts, multimodal flags, round/tool counts, duration, status |
-| `model.request` / `model.response` / `model.error` / `model.auxiliary` | Context size, ordered `parts`, `thoughts` / `reasoningDetails`, `finishReason`, partial interrupted stream outputs, malformed `rawArgs` (up to 64 KiB), token usage & auxiliary compaction/review usage |
-| `tool.call` / `tool.approval` / `tool.result` | Deterministic `callIndex`, tool args, approval decision & latency, `read_file` line ranges, `web_fetch` content (up to 64 KiB), shell `exitCode`/`stdout`/`stderr`, steer-skipped results |
-| `file.changes` / `turn.patch` / `workspace.baseline` | Exact per-step & net-turn unified diffs, SHA-256 hashes, Git transitions (protected files & external symlinks never read) |
-| `context.pruned` / `context.compressed` / `session.resumed` / `turn.undo` | Exact `prunedItems`, `keptMessages`, `restoredContents`, and undo notes for faithful `--context-mode exact` replay |
-| `subagent.trace` | Full `delegate_explore` child tool declarations, messages, status, and usage |
+| `model.request` / `model.response` / `model.error` / `model.auxiliary` | Context size, request flags (`includeThoughts`, `declaredTools`, `promptCaching`, `reasoningParam`), ordered `parts`, `thoughts` / `reasoningDetails`, `finishReason`, partial interrupted stream outputs, malformed `rawArgs` (up to 64 KiB), token usage & auxiliary compaction/review usage |
+| `tool.call` / `tool.approval` / `tool.result` / `tool.responses` | Deterministic internal `callId` + `providerCallId`, `callIndex`, tool args, sanitized model-facing `tool.responses` envelopes, approval decision & latency, `read_file` line ranges, `web_fetch` content (up to 64 KiB), bounded shell `exitCode`/`stdout`/`stderr`, `snapshotStatus`, cancelled & steer-skipped results |
+| `file.changes` / `turn.patch` / `workspace.baseline` | Bounded per-step & net-turn unified diffs (up to 64 KiB/file, 128 KiB/turn), SHA-256 hashes, Git transitions (protected files & external symlinks never read) |
+| `context.pruned` / `context.compressed` / `session.resumed` / `turn.undo` | Exact `prunedItems`, `keptMessages`, `restoredContents`, and undo notes for bounded `--context-mode exact` reconstruction of retained post-compaction context |
+| `subagent.trace` | `delegate_explore` child tool declarations, messages, raw events, parent linkage, status, and usage (with declared-tool validation) |
 | `review.request` / `review.result` / `review.error` & `turn.annotation` | Reviewer verdicts (`lgtm`/`suggestions`/`issues`), critiques, and human 👍/👎 or `/audit tag` labels |
 
 **`trajectories` record (`neon.training.trajectory.v1`):**
@@ -420,7 +423,7 @@ Slash commands execute immediately — even while a task is running:
 | `plan.mjs` | `.neon/plan.md` blueprint parser, formatter, and autonomous milestone runner |
 | `reviewer.mjs` | Persistent read-only Codex CLI & API code reviewer with verdict parsing and auto-apply loop |
 | `queue.mjs` · `stats.mjs` · `update.mjs` | FIFO turn queue, usage contribution heatmaps, SHA-256-verified self-updater |
-| `*.test.mjs` | Native `node:test` test suite (227 tests covering every module) |
+| `*.test.mjs` | Native `node:test` test suite (260 tests covering every module) |
 
 </details>
 
@@ -429,7 +432,7 @@ Slash commands execute immediately — even while a task is running:
 ## Development & Testing
 
 ```sh
-npm test        # Run all 227 unit & integration tests (node --test)
+npm test        # Run all 260 unit & integration tests (node --test)
 npm run check   # Syntax-check all ES modules
 ```
 

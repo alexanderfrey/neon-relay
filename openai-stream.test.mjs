@@ -573,3 +573,80 @@ test('readOpenAiStream captures reasoning_details summaries, merges indexless re
   assert.equal(bigBadOut.parts[0].functionCall.rawTruncated, true);
   assert.ok(Buffer.byteLength(bigBadOut.parts[0].functionCall.rawArgs, 'utf8') <= 65536);
 });
+
+test('readOpenAiStream preserves interleaved reasoning/text order, captures unnamed tool calls, and toOpenAiMessages honors _auditCallId', async () => {
+  // 1. Interleaved reasoning -> text -> reasoning -> text preserves exact part order
+  const interleavedRes = makeOpenAiSse([
+    { choices: [{ delta: { reasoning: 'Think A ' } }] },
+    { choices: [{ delta: { reasoning: 'more.' } }] },
+    { choices: [{ delta: { content: 'Say 1.' } }] },
+    { choices: [{ delta: { reasoning: 'Think B.' } }] },
+    { choices: [{ delta: { content: 'Say 2.' }, finish_reason: 'stop' }] },
+    '[DONE]',
+  ]);
+  const interleaved = await readOpenAiStream(interleavedRes, () => {}, () => {});
+  assert.deepEqual(interleaved.parts, [
+    { thought: true, text: 'Think A more.' },
+    { text: 'Say 1.' },
+    { thought: true, text: 'Think B.' },
+    { text: 'Say 2.' },
+  ]);
+
+  // 2. Unnamed tool call in SSE stream is preserved as malformed functionCall instead of dropped
+  const unnamedSseRes = makeOpenAiSse([
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_empty', function: { name: '', arguments: '{"path":"a.txt"}' } }] }, finish_reason: 'tool_calls' }] },
+    '[DONE]',
+  ]);
+  const unnamedSse = await readOpenAiStream(unnamedSseRes, () => {}, () => {});
+  assert.equal(unnamedSse.parts.length, 1);
+  assert.equal(unnamedSse.parts[0].functionCall.id, 'call_empty');
+  assert.equal(unnamedSse.parts[0].functionCall.name, '');
+  assert.match(unnamedSse.parts[0].functionCall.invalidArgsError, /without a function name/i);
+  assert.equal(unnamedSse.parts[0].functionCall.rawArgs, '{"path":"a.txt"}');
+
+  // 3. Unnamed tool call in non-streaming JSON response is also preserved
+  const unnamedJsonRes = new Response(JSON.stringify({
+    choices: [{
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'call_json_empty', type: 'function', function: { name: '   ', arguments: '{"x":1}' } }],
+      },
+      finish_reason: 'tool_calls',
+    }],
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+  const unnamedJson = await readOpenAiStream(unnamedJsonRes, () => {}, () => {});
+  assert.equal(unnamedJson.parts[0].functionCall.name, '');
+  assert.match(unnamedJson.parts[0].functionCall.invalidArgsError, /without a function name/i);
+
+  // 4. toOpenAiMessages aligns wire IDs with non-enumerable _auditCallId when provider omitted id
+  const fc = { name: 'read_file', args: { path: 'a.txt' } };
+  Object.defineProperty(fc, '_auditCallId', { value: 'call_1_1_0', enumerable: false });
+  const fr = { name: 'read_file', response: { text: 'ok' } };
+  Object.defineProperty(fr, '_auditCallId', { value: 'call_1_1_0', enumerable: false });
+  const messages = toOpenAiMessages([
+    { role: 'user', parts: [{ text: 'Read a.txt' }] },
+    { role: 'model', parts: [{ functionCall: fc }] },
+    { role: 'user', parts: [{ functionResponse: fr }] },
+  ], 'Sys');
+  assert.equal(messages[2].tool_calls[0].id, 'call_1_1_0');
+  assert.equal(messages[3].tool_call_id, 'call_1_1_0');
+
+  // 5. Duplicate provider call IDs in one round are deduplicated on the OpenAI wire via _auditCallId
+  const dupFc1 = { id: 'dup', name: 'read_file', args: { path: 'a.txt' } };
+  Object.defineProperty(dupFc1, '_auditCallId', { value: 'dup', enumerable: false });
+  const dupFc2 = { id: 'dup', name: 'read_file', args: { path: 'b.txt' } };
+  Object.defineProperty(dupFc2, '_auditCallId', { value: 'call_1_1_1', enumerable: false });
+  const dupFr1 = { id: 'dup', name: 'read_file', response: { text: 'A' } };
+  Object.defineProperty(dupFr1, '_auditCallId', { value: 'dup', enumerable: false });
+  const dupFr2 = { id: 'dup', name: 'read_file', response: { text: 'B' } };
+  Object.defineProperty(dupFr2, '_auditCallId', { value: 'call_1_1_1', enumerable: false });
+  const dupMsgs = toOpenAiMessages([
+    { role: 'user', parts: [{ text: 'Read both' }] },
+    { role: 'model', parts: [{ functionCall: dupFc1 }, { functionCall: dupFc2 }] },
+    { role: 'user', parts: [{ functionResponse: dupFr1 }, { functionResponse: dupFr2 }] },
+  ], 'Sys');
+  assert.deepEqual(dupMsgs[2].tool_calls.map(tc => tc.id), ['dup', 'call_1_1_1']);
+  assert.equal(dupMsgs[3].tool_call_id, 'dup');
+  assert.equal(dupMsgs[4].tool_call_id, 'call_1_1_1');
+});

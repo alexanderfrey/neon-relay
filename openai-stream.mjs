@@ -124,6 +124,7 @@ export function toOpenAiMessages(contents = [], systemInstruction = '', { cacheC
 
   let fallbackCallCounter = 0;
   const lastModelCallIds = [];
+  const lastModelDeduplicatedIds = new Set();
 
   for (const entry of contents) {
     if (!entry || !Array.isArray(entry.parts)) continue;
@@ -131,7 +132,9 @@ export function toOpenAiMessages(contents = [], systemInstruction = '', { cacheC
     if (entry.role === 'model' || entry.role === 'assistant') {
       let visibleText = '';
       const toolCalls = [];
+      const seenMsgCallIds = new Set();
       lastModelCallIds.length = 0;
+      lastModelDeduplicatedIds.clear();
 
       for (const part of entry.parts) {
         if (!part || part.thought) continue;
@@ -139,7 +142,15 @@ export function toOpenAiMessages(contents = [], systemInstruction = '', { cacheC
           visibleText += part.text;
         } else if (part.functionCall) {
           const fc = part.functionCall;
-          const id = fc.id || `call_${++fallbackCallCounter}`;
+          const origId = fc._auditCallId || fc.id || null;
+          let id = origId || `call_${++fallbackCallCounter}`;
+          if (seenMsgCallIds.has(id)) {
+            if (origId) lastModelDeduplicatedIds.add(origId);
+            while (seenMsgCallIds.has(id)) {
+              id = `call_${++fallbackCallCounter}`;
+            }
+          }
+          seenMsgCallIds.add(id);
           lastModelCallIds.push({ name: fc.name, id });
           toolCalls.push({
             id,
@@ -165,10 +176,25 @@ export function toOpenAiMessages(contents = [], systemInstruction = '', { cacheC
     const toolResponses = entry.parts.filter(p => p?.functionResponse);
     if (toolResponses.length) {
       let matchIdx = 0;
+      const seenRespIds = new Set();
+      const modelCallIdSet = new Set(lastModelCallIds.map(m => m.id));
       for (const part of toolResponses) {
         const fr = part.functionResponse;
         const matched = lastModelCallIds[matchIdx++];
-        const toolCallId = fr.id || matched?.id || `call_${++fallbackCallCounter}`;
+        let toolCallId = null;
+        if (fr._auditCallId && !seenRespIds.has(fr._auditCallId)) {
+          toolCallId = fr._auditCallId;
+        } else if (fr.id && !seenRespIds.has(fr.id) && !lastModelDeduplicatedIds.has(fr.id) && modelCallIdSet.has(fr.id)) {
+          toolCallId = fr.id;
+        } else if (matched?.id && !seenRespIds.has(matched.id)) {
+          toolCallId = matched.id;
+        } else {
+          toolCallId = fr.id || `call_${++fallbackCallCounter}`;
+        }
+        while (seenRespIds.has(toolCallId)) {
+          toolCallId = `call_${++fallbackCallCounter}`;
+        }
+        seenRespIds.add(toolCallId);
         messages.push({
           role: 'tool',
           tool_call_id: toolCallId,
@@ -402,8 +428,21 @@ export async function readOpenAiStream(response, onText, onUsage) {
       parts.push({ text: msg.content });
     }
     for (const tc of msg.tool_calls || []) {
-      const name = tc?.function?.name;
-      if (!name) continue;
+      const name = typeof tc?.function?.name === 'string' ? tc.function.name.trim() : '';
+      if (!name) {
+        const sliced = sliceUtf8Bytes(String(tc?.function?.arguments ?? ''), 65536);
+        parts.push({
+          functionCall: {
+            ...(tc?.id ? { id: tc.id } : {}),
+            name: '',
+            args: {},
+            invalidArgsError: 'Model returned a tool call without a function name.',
+            ...(sliced.text ? { rawArgs: sliced.text } : {}),
+            ...(sliced.truncated ? { rawTruncated: true } : {}),
+          },
+        });
+        continue;
+      }
       const parsedArgs = parseToolArguments(tc.function.arguments, name);
       parts.push({
         functionCall: {
@@ -430,8 +469,16 @@ export async function readOpenAiStream(response, onText, onUsage) {
 
   if (!response.body) throw Error('Backend returned an empty stream.');
 
-  let visibleText = '';
-  let thoughtText = '';
+  const streamedParts = [];
+  const appendStreamPart = (isThought, chunk) => {
+    if (!chunk) return;
+    const last = streamedParts.at(-1);
+    if (last && Boolean(last.thought) === Boolean(isThought) && typeof last.text === 'string') {
+      last.text += chunk;
+    } else {
+      streamedParts.push(isThought ? { thought: true, text: chunk } : { text: chunk });
+    }
+  };
   let finishReason = null;
   const sseMeta = { sawDone: false };
   const toolCallsByIndex = new Map();
@@ -440,18 +487,31 @@ export async function readOpenAiStream(response, onText, onUsage) {
   let nextAutoIndex = 0;
 
   const buildParts = () => {
-    const parts = [];
-    if (thoughtText) parts.push({ thought: true, text: thoughtText });
-    if (visibleText) parts.push({ text: visibleText });
+    const parts = streamedParts.map(p => ({ ...p }));
     const sortedIndices = [...toolCallsByIndex.keys()].sort((a, b) => a - b);
     for (const idx of sortedIndices) {
       const entry = toolCallsByIndex.get(idx);
-      if (!entry.name) continue;
-      const parsedArgs = parseToolArguments(entry.arguments, entry.name);
+      const name = String(entry.name || '').trim();
+      if (!name) {
+        if (!entry.id && !entry.arguments) continue;
+        const sliced = sliceUtf8Bytes(String(entry.arguments ?? ''), 65536);
+        parts.push({
+          functionCall: {
+            ...(entry.id ? { id: entry.id } : {}),
+            name: '',
+            args: {},
+            invalidArgsError: 'Model returned a tool call without a function name.',
+            ...(sliced.text ? { rawArgs: sliced.text } : {}),
+            ...(sliced.truncated ? { rawTruncated: true } : {}),
+          },
+        });
+        continue;
+      }
+      const parsedArgs = parseToolArguments(entry.arguments, name);
       parts.push({
         functionCall: {
           ...(entry.id ? { id: entry.id } : {}),
-          name: entry.name,
+          name,
           args: parsedArgs.args,
           ...(!parsedArgs.ok ? {
             invalidArgsError: parsedArgs.error,
@@ -492,11 +552,11 @@ export async function readOpenAiStream(response, onText, onUsage) {
       const delta = choice.delta;
       if (delta) {
         const thoughtChunk = extractReasoningText(delta);
-        if (thoughtChunk) thoughtText += thoughtChunk;
+        if (thoughtChunk) appendStreamPart(true, thoughtChunk);
         collectReasoningDetails(reasoningDetails, delta.reasoning_details);
 
         if (typeof delta.content === 'string' && delta.content) {
-          visibleText += delta.content;
+          appendStreamPart(false, delta.content);
           onText?.(delta.content);
         }
 

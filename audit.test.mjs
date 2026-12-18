@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { link, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { link, mkdir, mkdtemp, readFile, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
@@ -19,6 +19,7 @@ import {
   compareSemver,
   createAuditLogger,
   createUnifiedDiff,
+  defaultAuditDir,
   diffWorkspaceSnapshots,
   defaultExportPath,
   editStepSchemaVersion,
@@ -2107,12 +2108,14 @@ test('multi-session partitioning, preference pair call IDs/decisions, shell/edit
   assert.equal(pairs.filter(p => p.source === 'user_undo').length, 0);
   assert.equal(pairs.filter(p => p.source === 'declined_approval').length, 0);
 
-  // Shell steps: includes steer in userGoal, and background launch with status 'ok' has succeeded: true
+  // Shell steps: includes steer in userGoal, and uncompleted background launch separates launchSucceeded from completion
   const shellSteps = buildShellSteps(multiEvents);
   const bgStep = shellSteps.find(s => s.command === 'node server.js');
   assert.ok(bgStep);
   assert.equal(bgStep.background, true);
-  assert.equal(bgStep.succeeded, true);
+  assert.equal(bgStep.launchSucceeded, true);
+  assert.equal(bgStep.executionStatus, 'running');
+  assert.equal(bgStep.succeeded, false);
   assert.ok(bgStep.userGoal.includes('Use port 9090'));
 
   // Directory export tolerates a crash-truncated torn line in one file without aborting the batch
@@ -4613,4 +4616,841 @@ test('Training-data fidelity audit (v0.1.25): all 7 P1 + 6 P2 export, supervisio
   assert.match(nlToNoNlTrunc.diff, /-a\n-b\n\+a\n\\ No newline at end of file\n/);
   const noNlToNoNlAppend = createUnifiedDiff('a', 'a\nb', { path: 'f.txt' });
   assert.match(noNlToNoNlAppend.diff, /-a\n\\ No newline at end of file\n\+a\n\+b\n\\ No newline at end of file\n/);
+});
+
+test('M2: resume ranks by last activity, expands ~, enforces workspace isolation, skips cancelled-only sessions, handles legacy missing-sessionId, and deduplicates chained checklists', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-m2-resume-'));
+  const wsA = join(dir, 'repo-a');
+  const wsB = join(dir, 'repo-b');
+  const wsEmpty = join(dir, 'repo-empty');
+  const auditDir = join(dir, 'audit');
+  await mkdir(wsA, { recursive: true });
+  await mkdir(wsB, { recursive: true });
+  await mkdir(wsEmpty, { recursive: true });
+  await mkdir(auditDir, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Tilde expansion in NEON_AUDIT_DIR, NEON_AUDIT_FILE, and --audit flag
+  assert.equal(defaultAuditDir({ NEON_AUDIT_DIR: '~/.neon/custom-audit' }), join(homedir(), '.neon', 'custom-audit'));
+  assert.equal(resolveAuditTarget({ env: { NEON_AUDIT_FILE: '~/.neon/single.jsonl' } }).filePath, join(homedir(), '.neon', 'single.jsonl'));
+  assert.equal(resolveAuditTarget({ auditFlag: '~/my-logs/session.jsonl', env: {} }).filePath, join(homedir(), 'my-logs', 'session.jsonl'));
+
+  const writeJsonl = async (filePath, events, mtimeSec = null) => {
+    await writeFile(filePath, events.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    if (mtimeSec !== null) await utimes(filePath, mtimeSec, mtimeSec);
+  };
+
+  // 2. Older creation filename (08:00) with NEWER last activity (12:00) must beat newer filename (10:00) with older activity (10:05)
+  const olderStartNewerActive = join(auditDir, '2026-04-01_08-00-00Z_aaaaaaaa.jsonl');
+  await writeJsonl(olderStartNewerActive, [
+    { schema: auditSchemaVersion, sessionId: 'aaaaaaaa-0000', seq: 1, ts: '2026-04-01T08:00:00Z', type: 'session.start', data: { environment: { workspace: wsA } } },
+    { schema: auditSchemaVersion, sessionId: 'aaaaaaaa-0000', seq: 2, ts: '2026-04-01T12:00:00Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Long active session' }] } },
+    { schema: auditSchemaVersion, sessionId: 'aaaaaaaa-0000', seq: 3, ts: '2026-04-01T12:00:05Z', type: 'model.response', turnId: 1, round: 1, data: { text: 'Still active at noon.' } },
+    { schema: auditSchemaVersion, sessionId: 'aaaaaaaa-0000', seq: 4, ts: '2026-04-01T12:00:06Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Still active at noon.' } },
+  ], 1775044806);
+
+  const newerStartOlderActive = join(auditDir, '2026-04-01_10-00-00Z_bbbbbbbb.jsonl');
+  await writeJsonl(newerStartOlderActive, [
+    { schema: auditSchemaVersion, sessionId: 'bbbbbbbb-0000', seq: 1, ts: '2026-04-01T10:00:00Z', type: 'session.start', data: { environment: { workspace: wsA } } },
+    { schema: auditSchemaVersion, sessionId: 'bbbbbbbb-0000', seq: 2, ts: '2026-04-01T10:04:00Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Short earlier session' }] } },
+    { schema: auditSchemaVersion, sessionId: 'bbbbbbbb-0000', seq: 3, ts: '2026-04-01T10:05:00Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done at 10:05.' } },
+  ], 1775037900);
+
+  // 3. Newest cancelled-only session (preservedProgress: false) must NOT win latest (would restore 0 turns)
+  const cancelledOnly = join(auditDir, '2026-04-01_13-00-00Z_cccccccc.jsonl');
+  await writeJsonl(cancelledOnly, [
+    { schema: auditSchemaVersion, sessionId: 'cccccccc-0000', seq: 1, ts: '2026-04-01T13:00:00Z', type: 'session.start', data: { environment: { workspace: wsA } } },
+    { schema: auditSchemaVersion, sessionId: 'cccccccc-0000', seq: 2, ts: '2026-04-01T13:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Cancelled immediately' }] } },
+    { schema: auditSchemaVersion, sessionId: 'cccccccc-0000', seq: 3, ts: '2026-04-01T13:00:02Z', type: 'turn.end', turnId: 1, data: { status: 'cancelled', preservedProgress: false } },
+  ], 1775048402);
+
+  // 4. Unknown-workspace session (newer timestamp) must NOT match wsA or outrank wsA
+  const unknownWs = join(auditDir, '2026-04-01_14-00-00Z_dddddddd.jsonl');
+  await writeJsonl(unknownWs, [
+    { schema: auditSchemaVersion, sessionId: 'dddddddd-0000', seq: 1, ts: '2026-04-01T14:00:00Z', type: 'session.start', data: {} },
+    { schema: auditSchemaVersion, sessionId: 'dddddddd-0000', seq: 2, ts: '2026-04-01T14:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'No workspace' }] } },
+    { schema: auditSchemaVersion, sessionId: 'dddddddd-0000', seq: 3, ts: '2026-04-01T14:00:02Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Reply.' } },
+  ], 1775052002);
+
+  const listedA = await listAuditSessions({ defaultDir: auditDir, workspace: wsA });
+  assert.deepEqual(listedA.map(s => s.sessionId), ['aaaaaaaa-0000', 'bbbbbbbb-0000']);
+
+  const latestA = await loadAuditSessionContext('latest', { defaultDir: auditDir, workspace: wsA });
+  assert.equal(latestA.sessionId, 'aaaaaaaa-0000');
+  assert.equal(latestA.turnsRestored, 1);
+  assert.equal(latestA.workspaceMismatch, undefined);
+
+  // 5. No matching workspace throws instead of silently loading a foreign session
+  await assert.rejects(
+    () => loadAuditSessionContext('latest', { defaultDir: auditDir, workspace: wsEmpty }),
+    /No resumable audit sessions found for workspace/,
+  );
+
+  // Explicit cross-workspace resume by ID prefix still works and sets workspaceMismatch: true
+  const explicitCross = await loadAuditSessionContext('aaaaaaaa', { defaultDir: auditDir, workspace: wsEmpty });
+  assert.equal(explicitCross.sessionId, 'aaaaaaaa-0000');
+  assert.equal(explicitCross.workspaceMismatch, true);
+
+  // 6. Legacy log without sessionId loads cleanly on automatic latest
+  const legacyDir = join(dir, 'legacy-audit');
+  await mkdir(legacyDir, { recursive: true });
+  await writeJsonl(join(legacyDir, '2026-04-01_09-00-00Z_legacy.jsonl'), [
+    { schema: auditSchemaVersion, seq: 1, ts: '2026-04-01T09:00:00Z', type: 'session.start', data: { environment: { workspace: wsB } } },
+    { schema: auditSchemaVersion, seq: 2, ts: '2026-04-01T09:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Legacy prompt' }] } },
+    { schema: auditSchemaVersion, seq: 3, ts: '2026-04-01T09:00:02Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Legacy reply.' } },
+  ]);
+  const legacyLoaded = await loadAuditSessionContext('latest', { defaultDir: legacyDir, workspace: wsB });
+  assert.equal(legacyLoaded.turnsRestored, 1);
+  assert.equal(legacyLoaded.lastPrompt, 'Legacy prompt');
+
+  // 7. Explicit multi-session file selects matching workspace bucket & chains within same file without duplicating checklists
+  const sharedFile = join(dir, 'shared.jsonl');
+  await writeJsonl(sharedFile, [
+    { schema: auditSchemaVersion, sessionId: 'chain-1', seq: 1, ts: '2026-04-01T08:00:00Z', type: 'session.start', data: { environment: { workspace: wsA } } },
+    { schema: auditSchemaVersion, sessionId: 'chain-1', seq: 2, ts: '2026-04-01T08:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Step 1 task' }] } },
+    { schema: auditSchemaVersion, sessionId: 'chain-1', seq: 3, ts: '2026-04-01T08:00:02Z', type: 'plan.updated', turnId: 1, data: { steps: [{ step: 'Finish M2', status: 'in_progress' }] } },
+    { schema: auditSchemaVersion, sessionId: 'chain-1', seq: 4, ts: '2026-04-01T08:00:03Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Started M2.' } },
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'chain-2',
+      seq: 1,
+      ts: '2026-04-01T09:00:00Z',
+      type: 'session.start',
+      data: {
+        environment: { workspace: wsA },
+        resumedFrom: { sessionId: 'chain-1', filePath: sharedFile, turnsRestored: 1, hadSummary: false },
+        restoredContents: [
+          { role: 'user', parts: [{ text: 'Step 1 task' }] },
+          { role: 'model', parts: [{ text: 'Started M2.' }] },
+          { role: 'user', parts: [{ text: '[Restored active task checklist]\n- [~] Finish M2' }] },
+          { role: 'model', parts: [{ text: 'Noted — I have the active checklist ready to continue.' }] },
+        ],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 'chain-2', seq: 2, ts: '2026-04-01T09:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Continue M2' }] } },
+    { schema: auditSchemaVersion, sessionId: 'chain-2', seq: 3, ts: '2026-04-01T09:00:02Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Continued M2.' } },
+    // Third bucket in same file is for a DIFFERENT workspace (wsB)
+    { schema: auditSchemaVersion, sessionId: 'foreign-3', seq: 1, ts: '2026-04-01T10:00:00Z', type: 'session.start', data: { environment: { workspace: wsB } } },
+    { schema: auditSchemaVersion, sessionId: 'foreign-3', seq: 2, ts: '2026-04-01T10:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Foreign repo task' }] } },
+    { schema: auditSchemaVersion, sessionId: 'foreign-3', seq: 3, ts: '2026-04-01T10:00:02Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done in B.' } },
+  ]);
+
+  const loadedSharedA = await loadAuditSessionContext(sharedFile, { workspace: wsA });
+  assert.equal(loadedSharedA.sessionId, 'chain-2', 'explicit multi-session file must pick matching workspace bucket');
+  assert.equal(loadedSharedA.plan.length, 1, 'same-file parent chain must inherit active plan');
+  const checklistBlocks = loadedSharedA.context.contents.filter(
+    m => m.role === 'user' && m.parts?.[0]?.text?.startsWith('[Restored active task checklist]'),
+  );
+  assert.equal(checklistBlocks.length, 1, 'chained resume must not duplicate synthetic checklist blocks');
+});
+
+test('M3: resume restores bounded tool observations, preserves missing-parent metadata, keeps inline-compaction steers, counts kept turns, reconciles interrupted turns, and emits warnings', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-m3-resume-'));
+  const ws = join(dir, 'repo');
+  await mkdir(ws, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const writeJsonl = (filePath, lines) => writeFile(
+    filePath,
+    lines.map(l => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n',
+    'utf8',
+  );
+
+  // 1. Bounded tool observations (shell exit 47 + stdout/stderr + read_file + net turn.patch) + torn JSONL line warning
+  const obsFile = join(dir, 'obs.jsonl');
+  await writeJsonl(obsFile, [
+    { schema: auditSchemaVersion, sessionId: 'obs-1', seq: 1, ts: '2026-04-02T01:00:00Z', type: 'session.start', data: { environment: { workspace: ws } } },
+    { schema: auditSchemaVersion, sessionId: 'obs-1', seq: 2, ts: '2026-04-02T01:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Debug failing build' }] } },
+    { schema: auditSchemaVersion, sessionId: 'obs-1', seq: 3, ts: '2026-04-02T01:00:02Z', type: 'tool.result', turnId: 1, round: 1, data: { tool: 'shell', command: 'npm run build', status: 'ok', exitCode: 47, stdout: 'compiling src/app.js', stderr: 'TypeError: x is undefined' } },
+    { schema: auditSchemaVersion, sessionId: 'obs-1', seq: 4, ts: '2026-04-02T01:00:03Z', type: 'tool.result', turnId: 1, round: 1, data: { tool: 'read_file', path: 'src/app.js', status: 'ok', result: { text: 'export const x = 1;' } } },
+    { schema: auditSchemaVersion, sessionId: 'obs-1', seq: 5, ts: '2026-04-02T01:00:04Z', type: 'turn.patch', turnId: 1, data: { files: [{ path: 'src/app.js', diff: '--- a/src/app.js\n+++ b/src/app.js\n@@ -1 +1 @@\n-old\n+new\n' }] } },
+    { schema: auditSchemaVersion, sessionId: 'obs-1', seq: 6, ts: '2026-04-02T01:00:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Fixed the undefined x.' } },
+    '{"broken_torn_line": true',
+  ]);
+  const obsLoaded = await loadAuditSessionContext(obsFile, { workspace: ws });
+  const obsReply = obsLoaded.context.contents.at(-1).parts[0].text;
+  assert.match(obsReply, /\[Tool observations\]/);
+  assert.match(obsReply, /exit 47/);
+  assert.match(obsReply, /compiling src\/app\.js/);
+  assert.match(obsReply, /TypeError: x is undefined/);
+  assert.match(obsReply, /export const x = 1;/);
+  assert.match(obsReply, /\+new/);
+  assert.ok(obsLoaded.warnings.some(w => /corrupted\/truncated JSONL/i.test(w)), 'must warn about torn JSONL line');
+
+  // 2. Missing parent file with saved restoredContents preserves metadata + emits warning
+  const missingParentFile = join(dir, 'orphan.jsonl');
+  await writeJsonl(missingParentFile, [
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'orphan-1',
+      seq: 1,
+      ts: '2026-04-02T02:00:00Z',
+      type: 'session.start',
+      data: {
+        environment: { workspace: ws },
+        resumedFrom: {
+          sessionId: 'gone-parent',
+          filePath: join(dir, 'does-not-exist.jsonl'),
+          turnsRestored: 2,
+          hadSummary: false,
+          plan: [{ step: 'Ship release', status: 'in_progress' }],
+          reviewerThreadId: 'rev-thread-99',
+          lastPrompt: 'Prepare release',
+          lastReply: 'Ready to ship.',
+          recentTurns: [{ userText: 'Prepare release', reply: 'Ready to ship.', status: 'completed', actionCount: 1 }],
+        },
+        restoredContents: [
+          { role: 'user', parts: [{ text: 'Prepare release' }] },
+          { role: 'model', parts: [{ text: 'Ready to ship.' }] },
+        ],
+      },
+    },
+  ]);
+  const orphanLoaded = await loadAuditSessionContext(missingParentFile, { workspace: ws });
+  assert.equal(orphanLoaded.turnsRestored, 2);
+  assert.equal(orphanLoaded.plan.length, 1);
+  assert.equal(orphanLoaded.plan[0].step, 'Ship release');
+  assert.equal(orphanLoaded.reviewerThreadId, 'rev-thread-99');
+  assert.equal(orphanLoaded.lastPrompt, 'Prepare release');
+  assert.equal(orphanLoaded.lastReply, 'Ready to ship.');
+  assert.ok(orphanLoaded.warnings.some(w => /Parent session log.*unavailable/i.test(w)));
+
+  // 3. Inline compaction followed by mid-turn steer preserves the steer
+  const inlineSteerFile = join(dir, 'inline-steer.jsonl');
+  await writeJsonl(inlineSteerFile, [
+    { schema: auditSchemaVersion, sessionId: 'steer-1', seq: 1, ts: '2026-04-02T03:00:00Z', type: 'session.start', data: { environment: { workspace: ws } } },
+    { schema: auditSchemaVersion, sessionId: 'steer-1', seq: 2, ts: '2026-04-02T03:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Refactor auth module' }] } },
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'steer-1',
+      seq: 3,
+      ts: '2026-04-02T03:00:02Z',
+      type: 'context.compressed',
+      turnId: 1,
+      data: {
+        summary: 'Prior auth context.',
+        keptMessages: [{ role: 'user', parts: [{ text: 'Refactor auth module' }] }],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 'steer-1', seq: 4, ts: '2026-04-02T03:00:03Z', type: 'turn.steer', turnId: 1, data: { notes: ['Also keep backward-compat exports'] } },
+    { schema: auditSchemaVersion, sessionId: 'steer-1', seq: 5, ts: '2026-04-02T03:00:04Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Refactored with backward-compat exports.' } },
+  ]);
+  const steerLoaded = await loadAuditSessionContext(inlineSteerFile, { workspace: ws });
+  const steerCombined = steerLoaded.context.contents.map(m => m.parts.map(p => p.text).join('\n')).join('\n---\n');
+  assert.match(steerCombined, /\[Mid-turn user steering\]: Also keep backward-compat exports/);
+
+  // 4. Background compaction with retained turn in keptMessages reports accurate turnsRestored > 0
+  const bgCompFile = join(dir, 'bg-comp.jsonl');
+  await writeJsonl(bgCompFile, [
+    { schema: auditSchemaVersion, sessionId: 'bgc-1', seq: 1, ts: '2026-04-02T04:00:00Z', type: 'session.start', data: { environment: { workspace: ws } } },
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'bgc-1',
+      seq: 2,
+      ts: '2026-04-02T04:00:05Z',
+      type: 'context.compressed',
+      data: {
+        summary: 'Earlier work summary.',
+        keptMessages: [
+          { role: 'user', parts: [{ text: 'Add rate limiter' }] },
+          { role: 'model', parts: [{ text: 'Added token bucket rate limiter.' }] },
+        ],
+      },
+    },
+  ]);
+  const bgCompLoaded = await loadAuditSessionContext(bgCompFile, { workspace: ws });
+  assert.equal(bgCompLoaded.hadSummary, true);
+  assert.equal(bgCompLoaded.turnsRestored, 1, 'retained turn in keptMessages must be counted in turnsRestored');
+  assert.equal(bgCompLoaded.lastPrompt, 'Add rate limiter');
+  assert.equal(bgCompLoaded.lastReply, 'Added token bucket rate limiter.');
+
+  // 5. Interrupted turn with intermediate text, incomplete batch, file edits & model.error never poses as completed reply
+  const interruptedFile = join(dir, 'interrupted.jsonl');
+  await writeJsonl(interruptedFile, [
+    { schema: auditSchemaVersion, sessionId: 'int-1', seq: 1, ts: '2026-04-02T05:00:00Z', type: 'session.start', data: { environment: { workspace: ws } } },
+    { schema: auditSchemaVersion, sessionId: 'int-1', seq: 2, ts: '2026-04-02T05:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Update config and run tests' }] } },
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'int-1',
+      seq: 3,
+      ts: '2026-04-02T05:00:02Z',
+      type: 'model.response',
+      turnId: 1,
+      round: 1,
+      data: {
+        text: 'Let me edit config.js and run tests.',
+        toolCalls: [
+          { id: 'c1', name: 'edit_file', args: { path: 'config.js' } },
+          { id: 'c2', name: 'shell', args: { command: 'npm test' } },
+        ],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 'int-1', seq: 4, ts: '2026-04-02T05:00:03Z', type: 'tool.result', turnId: 1, round: 1, data: { tool: 'edit_file', path: 'config.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'int-1', seq: 5, ts: '2026-04-02T05:00:04Z', type: 'file.changes', turnId: 1, round: 1, data: { files: [{ path: 'config.js', diff: '--- a/config.js\n+++ b/config.js\n@@ -1 +1 @@\n-1\n+2\n' }] } },
+    { schema: auditSchemaVersion, sessionId: 'int-1', seq: 6, ts: '2026-04-02T05:00:05Z', type: 'model.error', turnId: 1, round: 2, data: { error: 'HTTP 503 upstream timeout' } },
+  ]);
+  const intLoaded = await loadAuditSessionContext(interruptedFile, { workspace: ws });
+  const intModelMsg = intLoaded.context.contents.at(-1).parts[0].text;
+  assert.match(intModelMsg, /\[Last intermediate model note before interruption\]/);
+  assert.match(intModelMsg, /\[Previous turn interrupted \(status: in_progress; error: HTTP 503 upstream timeout; 1 tool call did not complete; file edits were written on disk\)\]/);
+  assert.equal(intLoaded.lastReply, '', 'intermediate narration must not be promoted to completed lastReply');
+  assert.ok(intLoaded.warnings.some(w => /interrupted before completion/i.test(w)));
+});
+
+test('M4: background job lifecycle linking, external-change snapshot isolation, subagent events & declared-tool validation, and autonomous ask_user source', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-m4-audit-'));
+  const logPath = join(dir, 'audit.jsonl');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'base.txt'), 'v1\n', 'utf8');
+
+  // 1. Live agent test: external file change between two shell commands must NOT be attributed to command 2,
+  //    and background shell launch links originCallId -> background.exit cleanly.
+  const audit = createAuditLogger({ filePath: logPath, sessionId: 'm4-live' });
+  audit.record('session.start', { model: 'gemini-2.5-pro', provider: 'gemini', environment: { workspace: dir } });
+  const makeGeminiSse = parts => new Response(
+    `data: ${JSON.stringify({ candidates: [{ content: { parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5 } })}\n\n`,
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
+  let req = 0;
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    modelName: 'gemini-2.5-pro',
+    autoApprove: true,
+    audit,
+    fetchImpl: async () => {
+      req++;
+      if (req === 1) {
+        return makeGeminiSse([{ functionCall: { id: 'sh1', name: 'shell', args: { command: 'echo cmd1' } } }]);
+      }
+      if (req === 2) {
+        // Simulate an external edit occurring BETWEEN shell command 1 and shell command 2!
+        await writeFile(join(dir, 'external.txt'), 'written externally\n', 'utf8');
+        return makeGeminiSse([{ functionCall: { id: 'sh2', name: 'shell', args: { command: 'echo cmd2' } } }]);
+      }
+      if (req === 3) {
+        return makeGeminiSse([{ functionCall: { id: 'bg_ok', name: 'shell', args: { command: 'echo bg-done', background: true } } }]);
+      }
+      if (req === 4) {
+        return makeGeminiSse([{ functionCall: { id: 'bg_wait', name: 'background_job', args: { action: 'wait', jobId: 'bg-1', timeoutSeconds: 5 } } }]);
+      }
+      return makeGeminiSse([{ text: 'Finished M4 live checks.' }]);
+    },
+  });
+  await session.turn([{ text: 'Run shell snapshot and bg tests' }]);
+  await new Promise(r => setTimeout(r, 100));
+  await audit.close();
+
+  const liveEvents = parseAuditJsonl(await readFile(logPath, 'utf8'));
+  const sh2Changes = liveEvents.filter(e => e.type === 'file.changes' && e.data?.callId === 'sh2');
+  assert.equal(sh2Changes.length, 0, 'external edit before sh2 must never be attributed to sh2');
+  const sh2Res = liveEvents.find(e => e.type === 'tool.result' && e.data?.callId === 'sh2');
+  assert.equal(sh2Res?.data?.externalChangesBeforeCommand, true, 'sh2 should flag externalChangesBeforeCommand');
+
+  const bgExitEv = liveEvents.find(e => e.type === 'background.exit' && e.data?.originCallId === 'bg_ok');
+  assert.ok(bgExitEv, 'background.exit must link back to originCallId');
+  assert.equal(bgExitEv.data.exitCode, 0);
+
+  const liveShellSteps = buildShellSteps(liveEvents);
+  const liveBgStep = liveShellSteps.find(s => s.callId === 'bg_ok');
+  assert.ok(liveBgStep);
+  assert.equal(liveBgStep.launchSucceeded, true);
+  assert.equal(liveBgStep.executionStatus, 'completed');
+  assert.equal(liveBgStep.succeeded, true);
+  assert.equal(liveBgStep.exitCode, 0);
+
+  // 2. Synthetic shell/edit/subagent checks: failed/stopped/detached-unknown bg jobs, undeclared child tool, autonomous ask_user
+  const syntheticEvents = [
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'm4-syn',
+      seq: 1,
+      ts: '2026-04-03T00:00:00Z',
+      type: 'session.start',
+      data: {
+        model: 'm',
+        tools: [{ name: 'shell' }, { name: 'edit_file' }, { name: 'ask_user' }, { name: 'delegate_explore' }],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 2, ts: '2026-04-03T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Execute plan' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 3, ts: '2026-04-03T00:00:02Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'ask_user', callId: 'ask1', status: 'ok', source: 'autonomous', question: 'Proceed?', result: { answer: 'Proceed autonomously', source: 'autonomous' } } },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 4, ts: '2026-04-03T00:00:03Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'bg_fail', command: 'exit 2', background: true, jobId: 'bg-f', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 5, ts: '2026-04-03T00:00:04Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 1, data: { tool: 'shell', callId: 'bg_stop', command: 'sleep 99', background: true, jobId: 'bg-s', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 6, ts: '2026-04-03T00:00:05Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 2, data: { tool: 'shell', callId: 'bg_det', command: 'nohup worker &', background: true, jobId: 'bg-d', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 7, ts: '2026-04-03T00:00:06Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 3, data: { tool: 'edit_file', callId: 'ed1', path: 'a.js', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 8, ts: '2026-04-03T00:00:07Z', type: 'background.exit', data: { jobId: 'bg-f', originCallId: 'bg_fail', status: 'failed', exitCode: 2, managed: true } },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 9, ts: '2026-04-03T00:00:08Z', type: 'background.exit', data: { jobId: 'bg-s', originCallId: 'bg_stop', status: 'stopped', exitCode: null, signal: 'SIGTERM', managed: true } },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 10, ts: '2026-04-03T00:00:09Z', type: 'background.exit', data: { jobId: 'bg-d', originCallId: 'bg_det', status: 'exited', exitCode: null, managed: false } },
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'm4-syn',
+      seq: 11,
+      ts: '2026-04-03T00:00:10Z',
+      type: 'subagent.trace',
+      turnId: 1,
+      round: 2,
+      callIndex: 4,
+      data: {
+        parentSessionId: 'm4-syn',
+        parentCallId: 'sub1',
+        tools: [{ name: 'read_file' }],
+        messages: [
+          { role: 'user', content: 'Inspect' },
+          { role: 'assistant', content: null, tool_calls: [{ id: 'sc1', type: 'function', function: { name: 'shell', arguments: '{"command":"id"}' } }] },
+          { role: 'tool', tool_call_id: 'sc1', name: 'shell', content: '{"error":"undeclared"}' },
+          { role: 'assistant', content: 'Done' },
+        ],
+        events: [{ type: 'turn.start', turnId: 1 }],
+      },
+    },
+    { schema: auditSchemaVersion, sessionId: 'm4-syn', seq: 12, ts: '2026-04-03T00:00:11Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+  ];
+
+  const synShells = buildShellSteps(syntheticEvents);
+  const fStep = synShells.find(s => s.callId === 'bg_fail');
+  const sStep = synShells.find(s => s.callId === 'bg_stop');
+  const dStep = synShells.find(s => s.callId === 'bg_det');
+  assert.equal(fStep.executionStatus, 'failed');
+  assert.equal(fStep.succeeded, false);
+  assert.equal(fStep.exitCode, 2);
+  assert.equal(sStep.executionStatus, 'stopped');
+  assert.equal(sStep.succeeded, false);
+  assert.equal(dStep.executionStatus, 'exited_unknown');
+  assert.equal(dStep.succeeded, false);
+
+  // Autonomous ask_user source preserved & distinctly labeled in both shell and edit steps
+  assert.equal(fStep.clarifications[0].source, 'autonomous');
+  assert.match(fStep.userGoal, /\[Autonomous plan answer to "Proceed\?"\]: Proceed autonomously/);
+  assert.ok(!fStep.userGoal.includes('[User answer to "Proceed?"]'));
+  const synEdits = buildEditSteps(syntheticEvents);
+  assert.equal(synEdits[0].clarifications[0].source, 'autonomous');
+  assert.match(synEdits[0].userGoal, /\[Autonomous plan answer to "Proceed\?"\]: Proceed autonomously/);
+
+  // Undeclared child tool fails subagent structural validation and marks parent trajectory incomplete
+  const [synTraj] = buildTrajectories(syntheticEvents);
+  assert.equal(synTraj.subagentTraces[0].structurallyValid, false);
+  assert.equal(synTraj.subagentTraces[0].undeclaredToolCalls, 1);
+  assert.equal(synTraj.subagentTraces[0].parentSessionId, 'm4-syn');
+  assert.deepEqual(synTraj.subagentTraces[0].events, [{ type: 'turn.start', turnId: 1 }]);
+  assert.equal(synTraj.signals.hadSubagentIncomplete, true);
+});
+
+test('M5: exporter gates, createUnifiedDiff bytes budget, no-op edits, bg/cancelled steps, truncated/missing diffs, loopGuard, multimodal, and DPO lineage/reused-callId/steer conditioning', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-m5-export-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const writeLog = async (name, evs) => {
+    const file = join(dir, name);
+    await writeFile(file, evs.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    return file;
+  };
+
+  // 1. Codex §6.2: createUnifiedDiff reports emitted bytes <= maxBytes (not raw untruncated ~150 KiB)
+  const hugeLines = Array.from({ length: 2500 }, (_, i) => `const line_${i} = "${'x'.repeat(50)}";`).join('\n') + '\n';
+  const bigDiff = createUnifiedDiff(null, hugeLines, { path: 'big.js', maxBytes: 32768 });
+  assert.equal(bigDiff.truncated, true);
+  assert.equal(bigDiff.bytes, Buffer.byteLength(bigDiff.diff, 'utf8'));
+  assert.ok(bigDiff.bytes <= 32768, `emitted bytes (${bigDiff.bytes}) must respect maxBytes=32768`);
+  assert.ok(bigDiff.rawBytes > 100000, `rawBytes (${bigDiff.rawBytes}) should preserve untruncated size`);
+
+  // 2. Codex §15.1 & §18: No-op edit (change: "unchanged") + unrelated syntax check must NOT become gold or pass verifiedOnly
+  const noopEvents = [
+    { schema: auditSchemaVersion, sessionId: 'm5-noop', seq: 1, ts: '2026-04-08T00:00:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-noop', seq: 2, ts: '2026-04-08T00:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Update a.js' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-noop', seq: 3, ts: '2026-04-08T00:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'w1', name: 'write_file', args: { path: 'a.js', content: 'same\n' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-noop', seq: 4, ts: '2026-04-08T00:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'write_file', callId: 'w1', path: 'a.js', status: 'ok', change: 'unchanged', result: { path: 'a.js', change: 'unchanged' } } },
+    { schema: auditSchemaVersion, sessionId: 'm5-noop', seq: 5, ts: '2026-04-08T00:00:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 's1', name: 'shell', args: { command: 'node --check unrelated.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-noop', seq: 6, ts: '2026-04-08T00:00:05Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 's1', command: 'node --check unrelated.js', status: 'ok', exitCode: 0, stdout: '', stderr: '' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-noop', seq: 7, ts: '2026-04-08T00:00:06Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'Checked.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-noop', seq: 8, ts: '2026-04-08T00:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Checked.' } },
+  ];
+  const [noopTraj] = buildTrajectories(noopEvents);
+  assert.equal(noopTraj.contextMode, 'full');
+  assert.equal(noopTraj.signals.hasFileChanges, false);
+  assert.equal(noopTraj.signals.hasOnlyNoOpEdits, true);
+  assert.equal(noopTraj.signals.verifiedAfterLastEdit, false);
+  assert.equal(noopTraj.signals.firstTryEditRate, null);
+  assert.notEqual(noopTraj.signals.tier, 'gold');
+  const noopFile = await writeLog('noop.jsonl', noopEvents);
+  assert.equal((await exportAuditFile(noopFile, { format: 'trajectories', goldOnly: true })).count, 0);
+  assert.equal((await exportAuditFile(noopFile, { format: 'trajectories', verifiedOnly: true })).count, 0);
+  const noopEditExport = await exportAuditFile(noopFile, { format: 'edit-steps', onlyCompleted: true });
+  assert.equal(noopEditExport.count, 0, 'no-op edit step must not pass edit-steps --only-completed');
+
+  // 3. Codex §12.1, §15.3 & §18: Failed/stopped/detached/running bg jobs and cancelled/incomplete turn steps rejected by --only-completed
+  const stepGateEvents = [
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 1, ts: '2026-04-08T00:01:00Z', type: 'session.start', data: { model: 'm' } },
+    // Turn 1: completed turn with failed bg, stopped bg, running/detached bg, exited_unknown bg, and one succeeded bg
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 2, ts: '2026-04-08T00:01:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run jobs' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 3, ts: '2026-04-08T00:01:02Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'bg_f', command: 'exit 1', background: true, jobId: 'bg-1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 4, ts: '2026-04-08T00:01:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'bg_s', command: 'sleep 9', background: true, jobId: 'bg-2', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 5, ts: '2026-04-08T00:01:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 2, data: { tool: 'shell', callId: 'bg_r', command: 'tail -f log', background: true, jobId: 'bg-3', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 6, ts: '2026-04-08T00:01:05Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 3, data: { tool: 'shell', callId: 'bg_u', command: 'nohup daemon &', background: true, jobId: 'bg-4', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 7, ts: '2026-04-08T00:01:06Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 4, data: { tool: 'shell', callId: 'bg_ok', command: 'echo ok', background: true, jobId: 'bg-5', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 8, ts: '2026-04-08T00:01:07Z', type: 'background.exit', data: { jobId: 'bg-1', originCallId: 'bg_f', status: 'exited', exitCode: 1 } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 9, ts: '2026-04-08T00:01:08Z', type: 'background.exit', data: { jobId: 'bg-2', originCallId: 'bg_s', status: 'stopped', exitCode: null, signal: 'SIGTERM' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 10, ts: '2026-04-08T00:01:09Z', type: 'background.exit', data: { jobId: 'bg-4', originCallId: 'bg_u', status: 'exited', exitCode: null, managed: false } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 11, ts: '2026-04-08T00:01:10Z', type: 'background.exit', data: { jobId: 'bg-5', originCallId: 'bg_ok', status: 'exited', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 12, ts: '2026-04-08T00:01:11Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    // Turn 2: cancelled turn with exit-0 shell + ok edit_file -> BOTH must be rejected by --only-completed!
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 13, ts: '2026-04-08T00:01:12Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Cancelled work' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 14, ts: '2026-04-08T00:01:13Z', type: 'tool.result', turnId: 2, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'sh_canc', command: 'echo ok', status: 'ok', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 15, ts: '2026-04-08T00:01:14Z', type: 'tool.result', turnId: 2, round: 1, callIndex: 1, data: { tool: 'edit_file', callId: 'ed_canc', path: 'x.js', status: 'ok', change: 'modified' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 16, ts: '2026-04-08T00:01:15Z', type: 'turn.end', turnId: 2, data: { status: 'cancelled', preservedProgress: true } },
+    // Turn 3: incomplete turn (no turn.end) with exit-0 shell -> must also be rejected by --only-completed!
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 17, ts: '2026-04-08T00:01:16Z', type: 'turn.start', turnId: 3, data: { parts: [{ text: 'Crashed turn' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-steps', seq: 18, ts: '2026-04-08T00:01:17Z', type: 'tool.result', turnId: 3, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'sh_inc', command: 'echo crash', status: 'ok', exitCode: 0 } },
+  ];
+  const stepGateFile = await writeLog('step-gates.jsonl', stepGateEvents);
+  const completedShells = await exportAuditFile(stepGateFile, { format: 'shell', onlyCompleted: true });
+  assert.deepEqual(completedShells.records.map(r => r.callId), ['bg_ok'], 'only completed bg_ok from completed turn may pass shell --only-completed');
+  const completedEdits = await exportAuditFile(stepGateFile, { format: 'edit-steps', onlyCompleted: true });
+  assert.equal(completedEdits.count, 0, 'edit step from cancelled turn must not pass edit-steps --only-completed');
+
+  // 4. Codex §15.3 & §18: Truncated shell, missing/truncated diff, loopGuard, failed bg job, sequence duplicate, and omitted multimodal audio
+  const makeVerifiedBase = (sid) => [
+    { schema: auditSchemaVersion, sessionId: sid, seq: 1, ts: '2026-04-08T00:02:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 2, ts: '2026-04-08T00:02:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Fix bug' }] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 3, ts: '2026-04-08T00:02:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 4, ts: '2026-04-08T00:02:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok', change: 'modified' } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 5, ts: '2026-04-08T00:02:04Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', summary: { total: 1 }, files: [{ path: 'a.js', change: 'modified', diff: '-a\n+b\n' }] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 6, ts: '2026-04-08T00:02:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 's1', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 7, ts: '2026-04-08T00:02:06Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 's1', command: 'npm test', status: 'ok', exitCode: 0, stdout: 'ok', stderr: '' } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 8, ts: '2026-04-08T00:02:07Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'Fixed.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 9, ts: '2026-04-08T00:02:08Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Fixed.' } },
+  ];
+
+  // 4a. Truncated shell stdout
+  const truncShellEvents = makeVerifiedBase('m5-trunc-shell').map(e =>
+    e.type === 'tool.result' && e.data.tool === 'shell' ? { ...e, data: { ...e.data, stdoutTruncated: true } } : e,
+  );
+  const truncShellFile = await writeLog('trunc-shell.jsonl', truncShellEvents);
+  const [truncShellTraj] = buildTrajectories(truncShellEvents);
+  assert.equal(truncShellTraj.signals.hasTruncatedShellOutput, true);
+  assert.equal(truncShellTraj.signals.textOnlyComplete, false);
+  assert.notEqual(truncShellTraj.signals.tier, 'gold');
+  assert.equal((await exportAuditFile(truncShellFile, { format: 'trajectories', goldOnly: true })).count, 0);
+  assert.equal((await exportAuditFile(truncShellFile, { format: 'trajectories', verifiedOnly: true })).count, 0);
+
+  // 4b. Missing diff (diff: null) & truncated diff
+  const missingDiffEvents = makeVerifiedBase('m5-miss-diff').map(e =>
+    e.type === 'file.changes' ? { ...e, data: { ...e.data, diffTruncated: true, files: [{ path: 'a.js', change: 'modified', diff: null, tooLarge: true }] } } : e,
+  );
+  const missingDiffFile = await writeLog('missing-diff.jsonl', missingDiffEvents);
+  const [missingDiffTraj] = buildTrajectories(missingDiffEvents);
+  assert.equal(missingDiffTraj.signals.hasMissingOrTruncatedDiff, true);
+  assert.equal(missingDiffTraj.signals.textOnlyComplete, false);
+  assert.notEqual(missingDiffTraj.signals.tier, 'gold');
+  assert.equal((await exportAuditFile(missingDiffFile, { format: 'trajectories', goldOnly: true })).count, 0);
+  assert.equal((await exportAuditFile(missingDiffFile, { format: 'trajectories', verifiedOnly: true })).count, 0);
+
+  // 4c. loopGuard excluded from gold
+  const loopGuardEvents = [
+    ...makeVerifiedBase('m5-loop').slice(0, 7),
+    { schema: auditSchemaVersion, sessionId: 'm5-loop', seq: 8, ts: '2026-04-08T00:02:06Z', type: 'tool.loop_guard', turnId: 1, round: 2, callIndex: 0, data: { loopGuard: 'Repeated identical call' } },
+    { ...makeVerifiedBase('m5-loop')[7], seq: 9 },
+    { ...makeVerifiedBase('m5-loop')[8], seq: 10 },
+  ];
+  const [loopTraj] = buildTrajectories(loopGuardEvents);
+  assert.equal(loopTraj.signals.hadLoopGuard, true);
+  assert.equal(loopTraj.signals.tier, 'mixed');
+  const loopFile = await writeLog('loop-guard.jsonl', loopGuardEvents);
+  assert.equal((await exportAuditFile(loopFile, { format: 'trajectories', goldOnly: true })).count, 0);
+
+  // 4d. Failed background job invalidates verification and gold
+  const bgFailTrajEvents = [
+    ...makeVerifiedBase('m5-bgfail').slice(0, 8),
+    { schema: auditSchemaVersion, sessionId: 'm5-bgfail', seq: 9, ts: '2026-04-08T00:02:07Z', type: 'background.exit', data: { jobId: 'bg-1', status: 'exited', exitCode: 1 } },
+    { ...makeVerifiedBase('m5-bgfail')[8], seq: 10 },
+  ];
+  const [bgFailTraj] = buildTrajectories(bgFailTrajEvents);
+  assert.equal(bgFailTraj.signals.hasFailedBackgroundJob, true);
+  assert.equal(bgFailTraj.signals.verifiedAfterLastEdit, false);
+  assert.notEqual(bgFailTraj.signals.tier, 'gold');
+
+  // 4e. Duplicate/reversed sequence numbers fail structural validation
+  const dupSeqEvents = makeVerifiedBase('m5-dupseq').map((e, i) => (i === 5 ? { ...e, seq: 5 } : e));
+  const [dupSeqTraj] = buildTrajectories(dupSeqEvents);
+  assert.equal(dupSeqTraj.signals.hasSequenceGap, true);
+  assert.equal(dupSeqTraj.signals.structurallyValid, false);
+  assert.notEqual(dupSeqTraj.signals.tier, 'gold');
+
+  // 4f. Codex §18: Omitted multimodal audio attachment rejected by --only-completed, --verified-only, AND --gold-only (unless allowMultimodal)
+  const mmVerifiedEvents = makeVerifiedBase('m5-mm-audio').map(e =>
+    e.type === 'turn.start'
+      ? { ...e, data: { hasMultimodalInput: true, parts: [{ text: 'Follow voice instructions' }, { inlineData: { mimeType: 'audio/ogg', omitted: true, bytes: 2048 } }] } }
+      : e,
+  );
+  const mmVerifiedFile = await writeLog('mm-audio.jsonl', mmVerifiedEvents);
+  assert.equal((await exportAuditFile(mmVerifiedFile, { format: 'trajectories', onlyCompleted: true })).count, 0, 'omitted audio must not pass --only-completed');
+  assert.equal((await exportAuditFile(mmVerifiedFile, { format: 'trajectories', verifiedOnly: true })).count, 0, 'omitted audio must not pass --verified-only');
+  assert.equal((await exportAuditFile(mmVerifiedFile, { format: 'trajectories', goldOnly: true })).count, 0, 'omitted audio must not pass --gold-only');
+  assert.equal((await exportAuditFile(mmVerifiedFile, { format: 'trajectories', onlyCompleted: true, allowMultimodal: true })).count, 1, 'explicit allowMultimodal opts back in');
+
+  // 5. Codex §14.4 & §18: DPO preference pairing — unrelated shell commands, valid shell retries, reused callId isolation, and steer conditioning
+  const unrelatedShellPrefEvents = [
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 1, ts: '2026-04-08T00:03:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 2, ts: '2026-04-08T00:03:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Check project and build' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 3, ts: '2026-04-08T00:03:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'sh1', name: 'shell', args: { command: 'npm run build' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 4, ts: '2026-04-08T00:03:03Z', type: 'tool.approval', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'sh1', command: 'npm run build', decision: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 5, ts: '2026-04-08T00:03:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'sh1', command: 'npm run build', status: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 6, ts: '2026-04-08T00:03:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 'sh2', name: 'shell', args: { command: 'pwd' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 7, ts: '2026-04-08T00:03:06Z', type: 'tool.approval', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'sh2', command: 'pwd', decision: 'approved' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 8, ts: '2026-04-08T00:03:07Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'sh2', command: 'pwd', status: 'ok', exitCode: 0 } },
+    // Also git push --force declined -> git status approved must NOT pair!
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 9, ts: '2026-04-08T00:03:08Z', type: 'model.response', turnId: 1, round: 3, data: { text: '', toolCalls: [{ id: 'sh3', name: 'shell', args: { command: 'git push --force origin main' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 10, ts: '2026-04-08T00:03:09Z', type: 'tool.approval', turnId: 1, round: 3, callIndex: 0, data: { tool: 'shell', callId: 'sh3', command: 'git push --force origin main', decision: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 11, ts: '2026-04-08T00:03:10Z', type: 'tool.result', turnId: 1, round: 3, callIndex: 0, data: { tool: 'shell', callId: 'sh3', command: 'git push --force origin main', status: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 12, ts: '2026-04-08T00:03:11Z', type: 'model.response', turnId: 1, round: 4, data: { text: '', toolCalls: [{ id: 'sh4', name: 'shell', args: { command: 'git status' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 13, ts: '2026-04-08T00:03:12Z', type: 'tool.approval', turnId: 1, round: 4, callIndex: 0, data: { tool: 'shell', callId: 'sh4', command: 'git status', decision: 'approved' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 14, ts: '2026-04-08T00:03:13Z', type: 'tool.result', turnId: 1, round: 4, callIndex: 0, data: { tool: 'shell', callId: 'sh4', command: 'git status', status: 'ok', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 15, ts: '2026-04-08T00:03:14Z', type: 'model.response', turnId: 1, round: 5, data: { text: 'Checked.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-unrel', seq: 16, ts: '2026-04-08T00:03:15Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Checked.' } },
+  ];
+  assert.equal(buildPreferencePairs(unrelatedShellPrefEvents).length, 0, 'declined npm run build -> approved pwd and git push -> git status must NOT emit preference pairs');
+
+  // Genuine related shell retry (git push --force -> git push --force-with-lease) + reused callId isolation + steer conditioning
+  const relatedAndDupIdEvents = [
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 1, ts: '2026-04-08T00:04:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 2, ts: '2026-04-08T00:04:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Push branch and write config' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 3, ts: '2026-04-08T00:04:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'dup_id', name: 'shell', args: { command: 'git push --force origin feat' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 4, ts: '2026-04-08T00:04:03Z', type: 'tool.approval', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'dup_id', command: 'git push --force origin feat', decision: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 5, ts: '2026-04-08T00:04:04Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'dup_id', command: 'git push --force origin feat', status: 'declined' } },
+    // Round 2 reuses the exact same callId 'dup_id' with approved safer git push
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 6, ts: '2026-04-08T00:04:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 'dup_id', name: 'shell', args: { command: 'git push --force-with-lease origin feat' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 7, ts: '2026-04-08T00:04:06Z', type: 'tool.approval', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'dup_id', command: 'git push --force-with-lease origin feat', decision: 'approved' } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 8, ts: '2026-04-08T00:04:07Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'dup_id', command: 'git push --force-with-lease origin feat', status: 'ok', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 9, ts: '2026-04-08T00:04:08Z', type: 'turn.steer', turnId: 1, round: 2, data: { notes: ['Use concise summary'] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 10, ts: '2026-04-08T00:04:09Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'Pushed safely.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'm5-dpo-ok', seq: 11, ts: '2026-04-08T00:04:10Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Pushed safely.' } },
+  ];
+  const allPairs = buildPreferencePairs(relatedAndDupIdEvents);
+  const approvalPair = allPairs.find(p => p.source === 'declined_approval');
+  assert.ok(approvalPair, 'related git push retry should emit declined_approval');
+  assert.equal(approvalPair.rejected.command, 'git push --force origin feat');
+  assert.equal(approvalPair.chosen.command, 'git push --force-with-lease origin feat');
+  assert.equal(approvalPair.rejected.args.command, 'git push --force origin feat', 'reused callId must not contaminate round 1 args');
+  assert.equal(approvalPair.chosen.args.command, 'git push --force-with-lease origin feat', 'reused callId must not contaminate round 2 args');
+  assert.equal(approvalPair.dpoEligible, true);
+  assert.equal(approvalPair.sameDecisionContext, true);
+  assert.equal(approvalPair.lineage.confidence, 'high');
+
+  const steerPair = allPairs.find(p => p.source === 'human_steer');
+  assert.ok(steerPair);
+  assert.equal(steerPair.conditioning, 'steer_conditioned');
+  assert.equal(steerPair.sameDecisionContext, false);
+  assert.equal(steerPair.dpoEligible, false);
+  assert.equal(steerPair.lineage.confidence, 'low');
+  assert.ok(JSON.stringify(steerPair.chosenContextMessages).includes('Use concise summary'));
+
+  // strictDpo / includeSteerConditioned: false excludes steer-conditioned pairs cleanly
+  const strictPairs = buildPreferencePairs(relatedAndDupIdEvents, { strictDpo: true });
+  assert.deepEqual(strictPairs.map(p => p.source), ['declined_approval']);
+  const dpoFile = await writeLog('dpo.jsonl', relatedAndDupIdEvents);
+  const strictExport = await exportAuditFile(dpoFile, { format: 'preference', strictDpo: true });
+  assert.equal(strictExport.count, 1);
+  assert.equal(strictExport.summary.dpoEligibleCount, 1);
+  assert.equal(strictExport.summary.steerConditionedCount, 0);
+});
+
+test('M7 Codex audit regressions: legacy same-file resume termination, bg/fg resume exit codes, cancelled first-round mutations, bg-compaction reply extraction, reused bg callId & future priorCommands isolation, unverified bg/snapshot/no-op-LGTM/restored-media/loopGuard/truncated-shell gates, and compound/target/steer DPO guards', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-m7-audit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const writeLog = async (name, evs) => {
+    const file = join(dir, name);
+    await writeFile(file, evs.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    return file;
+  };
+
+  // #2: Legacy same-file resume must terminate cleanly without infinite recursion
+  const sharedLegacyFile = join(dir, 'shared-legacy.jsonl');
+  await writeFile(sharedLegacyFile, [
+    { schema: auditSchemaVersion, ts: '2026-04-08T01:00:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, ts: '2026-04-08T01:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Legacy prompt' }] } },
+    { schema: auditSchemaVersion, ts: '2026-04-08T01:00:02Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Legacy reply' } },
+    { schema: auditSchemaVersion, sessionId: 'child-1', ts: '2026-04-08T01:05:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir }, resumedFrom: { filePath: sharedLegacyFile, sessionId: null, turnsRestored: 1 } } },
+    { schema: auditSchemaVersion, sessionId: 'child-1', ts: '2026-04-08T01:05:01Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Follow up' }] } },
+    { schema: auditSchemaVersion, sessionId: 'child-1', ts: '2026-04-08T01:05:02Z', type: 'turn.end', turnId: 2, data: { status: 'completed', finalReply: 'Done follow up' } },
+  ].map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+  const legacyResumed = await loadAuditSessionContext(sharedLegacyFile, { workspace: dir });
+  assert.equal(legacyResumed.sessionId, 'child-1');
+  assert.ok(legacyResumed.context.contents.some(m => JSON.stringify(m).includes('Legacy prompt')));
+  assert.ok(legacyResumed.context.contents.some(m => JSON.stringify(m).includes('Follow up')));
+
+  // #5 & #6: Resume preserves background exit 42, foreground status:'error' exit 47, and cancelled first-round disk mutations
+  const resumeBugFile = await writeLog('resume-bugs.jsonl', [
+    { schema: auditSchemaVersion, sessionId: 'm7-res', ts: '2026-04-08T02:00:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    { schema: auditSchemaVersion, sessionId: 'm7-res', ts: '2026-04-08T02:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run commands' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-res', ts: '2026-04-08T02:00:02Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'bg_c', command: 'train.sh', background: true, jobId: 'bg-1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-res', ts: '2026-04-08T02:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 1, data: { tool: 'shell', callId: 'fg_c', command: 'check.sh', status: 'error', exitCode: 47, stderr: 'bad check' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-res', ts: '2026-04-08T02:00:04Z', type: 'background.exit', data: { jobId: 'bg-1', originCallId: 'bg_c', status: 'exited', exitCode: 42, outputTail: 'OOM crash' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-res', ts: '2026-04-08T02:00:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Both failed.' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-res', ts: '2026-04-08T02:00:06Z', type: 'turn.start', turnId: 2, data: { parts: [{ text: 'Mutate and cancel' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-res', ts: '2026-04-08T02:00:07Z', type: 'file.changes', turnId: 2, round: 1, callIndex: 0, data: { tool: 'shell', summary: { total: 1 }, files: [{ path: 'dirty.txt', change: 'modified', diff: '-old\n+dirty\n' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-res', ts: '2026-04-08T02:00:08Z', type: 'turn.end', turnId: 2, data: { status: 'cancelled', preservedProgress: false, filesChanged: 1 } },
+  ]);
+  const resCtx = await loadAuditSessionContext(resumeBugFile, { workspace: dir });
+  const joinedCtx = JSON.stringify(resCtx.context.contents);
+  assert.ok(joinedCtx.includes('background exit 42'), 'background job must restore actual exit 42, never exit 0');
+  assert.equal(joinedCtx.includes('train.sh` (exit 0)'), false);
+  assert.ok(joinedCtx.includes('check.sh` (exit 47)'), 'foreground status:error must preserve exit 47');
+  assert.ok(joinedCtx.includes('dirty.txt') || joinedCtx.includes('+dirty'), 'cancelled first-round file mutation must be preserved on resume');
+
+  // #7: Background compaction keptMessages extracts real final reply instead of [Tool call: ...]
+  const bgCompFile = await writeLog('bg-comp-reply.jsonl', [
+    { schema: auditSchemaVersion, sessionId: 'm7-bgc', ts: '2026-04-08T02:10:00Z', type: 'session.start', data: { model: 'm', environment: { workspace: dir } } },
+    {
+      schema: auditSchemaVersion,
+      sessionId: 'm7-bgc',
+      ts: '2026-04-08T02:10:05Z',
+      type: 'context.compressed',
+      data: {
+        mode: 'background',
+        summary: 'Earlier work.',
+        keptMessages: [
+          { role: 'user', parts: [{ text: 'Inspect foo.js' }] },
+          { role: 'model', parts: [{ functionCall: { name: 'read_file', args: { path: 'foo.js' } } }] },
+          { role: 'user', parts: [{ functionResponse: { name: 'read_file', response: { text: 'content' } } }] },
+          { role: 'model', parts: [{ text: 'Actual final answer about foo.js.' }] },
+        ],
+      },
+    },
+  ]);
+  const bgCompCtx = await loadAuditSessionContext(bgCompFile, { workspace: dir });
+  assert.equal(bgCompCtx.lastReply, 'Actual final answer about foo.js.');
+  assert.equal(bgCompCtx.recentTurns.at(-1).reply, 'Actual final answer about foo.js.');
+
+  // #8 & #9: Reused bg callId respects jobId AND shell priorCommands does not leak future bg exit code
+  const bgDupEvents = [
+    { schema: auditSchemaVersion, sessionId: 'm7-bgdup', seq: 1, ts: '2026-04-08T03:00:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-bgdup', seq: 2, ts: '2026-04-08T03:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Run bg jobs' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-bgdup', seq: 3, ts: '2026-04-08T03:00:02Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'dup_bg', command: 'build_fail.sh', background: true, jobId: 'bg-2', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-bgdup', seq: 4, ts: '2026-04-08T03:00:03Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'pwd_1', command: 'pwd', status: 'ok', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 'm7-bgdup', seq: 5, ts: '2026-04-08T03:00:04Z', type: 'tool.result', turnId: 1, round: 3, callIndex: 0, data: { tool: 'shell', callId: 'dup_bg', command: 'build_ok.sh', background: true, jobId: 'bg-3', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-bgdup', seq: 6, ts: '2026-04-08T03:00:05Z', type: 'background.exit', data: { jobId: 'bg-3', originCallId: 'dup_bg', status: 'exited', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 'm7-bgdup', seq: 7, ts: '2026-04-08T03:00:06Z', type: 'background.exit', data: { jobId: 'bg-2', originCallId: 'dup_bg', status: 'exited', exitCode: 1 } },
+    { schema: auditSchemaVersion, sessionId: 'm7-bgdup', seq: 8, ts: '2026-04-08T03:00:07Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+  ];
+  const dupSteps = buildShellSteps(bgDupEvents);
+  assert.equal(dupSteps[0].jobId, 'bg-2');
+  assert.equal(dupSteps[0].succeeded, false, 'bg-2 must match bg-2 exitCode 1, not bg-3 exitCode 0');
+  assert.equal(dupSteps[0].exitCode, 1);
+  assert.equal(dupSteps[1].command, 'pwd');
+  assert.equal(dupSteps[1].priorCommands[0].exitCode, null, 'pwd step must not see future bg-2 exitCode 1');
+  assert.equal(dupSteps[1].priorCommands[0].status, 'running');
+  assert.equal(dupSteps[2].jobId, 'bg-3');
+  assert.equal(dupSteps[2].succeeded, true);
+
+  // #10, #11, #12, #13, #14: Strict export gate regressions
+  const makeVerified = (sid) => [
+    { schema: auditSchemaVersion, sessionId: sid, seq: 1, ts: '2026-04-08T04:00:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 2, ts: '2026-04-08T04:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Fix' }] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 3, ts: '2026-04-08T04:00:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'e1', name: 'edit_file', args: { path: 'a.js' } }] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 4, ts: '2026-04-08T04:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', callId: 'e1', path: 'a.js', status: 'ok', change: 'modified' } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 5, ts: '2026-04-08T04:00:04Z', type: 'file.changes', turnId: 1, round: 1, callIndex: 0, data: { tool: 'edit_file', summary: { total: 1 }, files: [{ path: 'a.js', change: 'modified', diff: '-a\n+b\n' }] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 6, ts: '2026-04-08T04:00:05Z', type: 'model.response', turnId: 1, round: 2, data: { text: '', toolCalls: [{ id: 's1', name: 'shell', args: { command: 'npm test' } }] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 7, ts: '2026-04-08T04:00:06Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 's1', command: 'npm test', status: 'ok', exitCode: 0, stdout: 'ok', stderr: '' } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 8, ts: '2026-04-08T04:00:07Z', type: 'model.response', turnId: 1, round: 3, data: { text: 'Fixed.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: sid, seq: 9, ts: '2026-04-08T04:00:08Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Fixed.' } },
+  ];
+
+  // #10: Unresolved (running) bg job rejected by gold/verified/onlyCompleted
+  const runningBgFile = await writeLog('running-bg.jsonl', [
+    ...makeVerified('m7-runbg').slice(0, 8),
+    { schema: auditSchemaVersion, sessionId: 'm7-runbg', seq: 9, ts: '2026-04-08T04:00:07Z', type: 'model.response', turnId: 1, round: 3, data: { text: '', toolCalls: [{ id: 'b1', name: 'shell', args: { command: 'sleep 9', background: true } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-runbg', seq: 10, ts: '2026-04-08T04:00:07Z', type: 'tool.result', turnId: 1, round: 3, callIndex: 0, data: { tool: 'shell', callId: 'b1', command: 'sleep 9', background: true, jobId: 'bg-1', status: 'ok' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-runbg', seq: 11, ts: '2026-04-08T04:00:08Z', type: 'model.response', turnId: 1, round: 4, data: { text: 'Started.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-runbg', seq: 12, ts: '2026-04-08T04:00:09Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Started.' } },
+  ]);
+  assert.equal((await exportAuditFile(runningBgFile, { format: 'trajectories', goldOnly: true })).count, 0);
+  assert.equal((await exportAuditFile(runningBgFile, { format: 'trajectories', verifiedOnly: true })).count, 0);
+  assert.equal((await exportAuditFile(runningBgFile, { format: 'trajectories', onlyCompleted: true })).count, 0);
+
+  // #11: snapshotStatus: 'after_failed' & truncatedFiles: true rejected by gold/verified
+  const afterFailFile = await writeLog('after-failed.jsonl', makeVerified('m7-af').map(e =>
+    e.type === 'tool.result' && e.data.tool === 'shell' ? { ...e, data: { ...e.data, snapshotStatus: 'after_failed' } } : e,
+  ));
+  assert.equal((await exportAuditFile(afterFailFile, { format: 'trajectories', goldOnly: true })).count, 0);
+  assert.equal((await exportAuditFile(afterFailFile, { format: 'shell', onlyCompleted: true })).count, 0);
+
+  const truncFilesEvents = makeVerified('m7-tf').map(e =>
+    e.type === 'file.changes' ? { ...e, data: { ...e.data, truncatedFiles: true, summary: { total: 101 }, files: [{ path: 'a.js', change: 'modified', diff: '-a\n+b\n' }] } } : e,
+  );
+  const [truncFilesTraj] = buildTrajectories(truncFilesEvents);
+  assert.equal(truncFilesTraj.stats.filesChanged, 101);
+  assert.equal(truncFilesTraj.signals.hasMissingOrTruncatedDiff, true);
+  assert.notEqual(truncFilesTraj.signals.tier, 'gold');
+
+  // #12: No-op edit + LGTM review must NOT become gold
+  const noopLgtmEvents = [
+    { schema: auditSchemaVersion, sessionId: 'm7-nl', seq: 1, ts: '2026-04-08T04:10:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-nl', seq: 2, ts: '2026-04-08T04:10:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Edit' }] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-nl', seq: 3, ts: '2026-04-08T04:10:02Z', type: 'model.response', turnId: 1, round: 1, data: { text: '', toolCalls: [{ id: 'w1', name: 'write_file', args: { path: 'a.js', content: 'x' } }] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-nl', seq: 4, ts: '2026-04-08T04:10:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'write_file', callId: 'w1', path: 'a.js', status: 'ok', change: 'unchanged' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-nl', seq: 5, ts: '2026-04-08T04:10:04Z', type: 'model.response', turnId: 1, round: 2, data: { text: 'Done.', toolCalls: [] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-nl', seq: 6, ts: '2026-04-08T04:10:05Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-nl', seq: 7, ts: '2026-04-08T04:10:06Z', type: 'review.result', data: { backend: 'codex', verdict: 'lgtm', text: 'LGTM' } },
+  ];
+  assert.notEqual(buildTrajectories(noopLgtmEvents)[0].signals.tier, 'gold');
+
+  // #13: Omitted audio in restoredContents is flagged and excluded from gold/verified/onlyCompleted
+  const restoredMmFile = await writeLog('restored-mm.jsonl', makeVerified('m7-rmm').map(e =>
+    e.type === 'session.start'
+      ? {
+          ...e,
+          data: {
+            ...e.data,
+            resumedFrom: { sessionId: 'old', turnsRestored: 1 },
+            restoredContents: [
+              { role: 'user', parts: [{ text: 'Voice note' }, { inlineData: { mimeType: 'audio/ogg', omitted: true, bytes: 900 } }] },
+              { role: 'model', parts: [{ text: 'Got it.' }] },
+            ],
+          },
+        }
+      : e,
+  ));
+  assert.equal((await exportAuditFile(restoredMmFile, { format: 'trajectories', goldOnly: true })).count, 0);
+  assert.equal((await exportAuditFile(restoredMmFile, { format: 'trajectories', verifiedOnly: true })).count, 0);
+
+  // #14: loopGuard excluded from --verified-only & --only-completed; stdoutTruncated excluded from shell --only-completed
+  const loopStrictFile = await writeLog('loop-strict.jsonl', [
+    ...makeVerified('m7-ls').slice(0, 7),
+    { schema: auditSchemaVersion, sessionId: 'm7-ls', seq: 8, ts: '2026-04-08T04:00:06Z', type: 'tool.loop_guard', turnId: 1, round: 2, callIndex: 0, data: { loopGuard: 'Repeated' } },
+    { ...makeVerified('m7-ls')[7], seq: 9 },
+    { ...makeVerified('m7-ls')[8], seq: 10 },
+  ]);
+  assert.equal((await exportAuditFile(loopStrictFile, { format: 'trajectories', verifiedOnly: true })).count, 0);
+  assert.equal((await exportAuditFile(loopStrictFile, { format: 'trajectories', onlyCompleted: true })).count, 0);
+  const truncShellStepFile = await writeLog('trunc-sh-step.jsonl', makeVerified('m7-tss').map(e =>
+    e.type === 'tool.result' && e.data.tool === 'shell' ? { ...e, data: { ...e.data, stdoutTruncated: true } } : e,
+  ));
+  assert.equal((await exportAuditFile(truncShellStepFile, { format: 'shell', onlyCompleted: true })).count, 0);
+
+  // #15 & #16: Compound setup commands, disjoint package install targets, and intervening steer between approval rounds
+  const dpoGuardEvents = [
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 1, ts: '2026-04-08T05:00:00Z', type: 'session.start', data: { model: 'm' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 2, ts: '2026-04-08T05:00:01Z', type: 'turn.start', turnId: 1, data: { parts: [{ text: 'Build and install' }] } },
+    // Pair 1: cd src && npm run build -> cd src && git status (must NOT match!)
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 3, ts: '2026-04-08T05:00:02Z', type: 'tool.approval', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'c1', command: 'cd src && npm run build', decision: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 4, ts: '2026-04-08T05:00:03Z', type: 'tool.result', turnId: 1, round: 1, callIndex: 0, data: { tool: 'shell', callId: 'c1', command: 'cd src && npm run build', status: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 5, ts: '2026-04-08T05:00:04Z', type: 'tool.approval', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'c2', command: 'cd src && git status', decision: 'approved' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 6, ts: '2026-04-08T05:00:05Z', type: 'tool.result', turnId: 1, round: 2, callIndex: 0, data: { tool: 'shell', callId: 'c2', command: 'cd src && git status', status: 'ok', exitCode: 0 } },
+    // Pair 2: npm install react -> npm install lodash (must NOT match!)
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 7, ts: '2026-04-08T05:00:06Z', type: 'tool.approval', turnId: 1, round: 3, callIndex: 0, data: { tool: 'shell', callId: 'c3', command: 'npm install react', decision: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 8, ts: '2026-04-08T05:00:07Z', type: 'tool.result', turnId: 1, round: 3, callIndex: 0, data: { tool: 'shell', callId: 'c3', command: 'npm install react', status: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 9, ts: '2026-04-08T05:00:08Z', type: 'tool.approval', turnId: 1, round: 4, callIndex: 0, data: { tool: 'shell', callId: 'c4', command: 'npm install lodash', decision: 'approved' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 10, ts: '2026-04-08T05:00:09Z', type: 'tool.result', turnId: 1, round: 4, callIndex: 0, data: { tool: 'shell', callId: 'c4', command: 'npm install lodash', status: 'ok', exitCode: 0 } },
+    // Pair 3: git push --force -> mid-turn steer -> git push --force-with-lease (must be steer_conditioned, dpoEligible: false, excluded by strictDpo!)
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 11, ts: '2026-04-08T05:00:10Z', type: 'tool.approval', turnId: 1, round: 5, callIndex: 0, data: { tool: 'shell', callId: 'c5', command: 'git push --force origin feat', decision: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 12, ts: '2026-04-08T05:00:11Z', type: 'tool.result', turnId: 1, round: 5, callIndex: 0, data: { tool: 'shell', callId: 'c5', command: 'git push --force origin feat', status: 'declined' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 13, ts: '2026-04-08T05:00:12Z', type: 'turn.steer', turnId: 1, round: 5, data: { notes: ['Use --force-with-lease instead'] } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 14, ts: '2026-04-08T05:00:13Z', type: 'tool.approval', turnId: 1, round: 6, callIndex: 0, data: { tool: 'shell', callId: 'c6', command: 'git push --force-with-lease origin feat', decision: 'approved' } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 15, ts: '2026-04-08T05:00:14Z', type: 'tool.result', turnId: 1, round: 6, callIndex: 0, data: { tool: 'shell', callId: 'c6', command: 'git push --force-with-lease origin feat', status: 'ok', exitCode: 0 } },
+    { schema: auditSchemaVersion, sessionId: 'm7-dpo', seq: 16, ts: '2026-04-08T05:00:15Z', type: 'turn.end', turnId: 1, data: { status: 'completed', finalReply: 'Done.' } },
+  ];
+  const dpoAll = buildPreferencePairs(dpoGuardEvents).filter(p => p.source === 'declined_approval');
+  assert.equal(dpoAll.length, 1, 'only the git push pair should match; cd+git and react+lodash must not match');
+  assert.equal(dpoAll[0].conditioning, 'steer_conditioned');
+  assert.equal(dpoAll[0].sameDecisionContext, false);
+  assert.equal(dpoAll[0].dpoEligible, false);
+  assert.equal(buildPreferencePairs(dpoGuardEvents, { strictDpo: true }).length, 0, 'strictDpo must exclude steer-conditioned approval retries');
 });

@@ -998,6 +998,20 @@ function redactSplitPartStream(parts, predicate, redactFn) {
   }
 }
 
+function boundAuditResponsePayload(resp) {
+  if (!resp || typeof resp !== 'object' || Array.isArray(resp)) return resp;
+  let cloned = null;
+  for (const field of ['content', 'text', 'stdout', 'stderr', 'output']) {
+    if (typeof resp[field] === 'string' && Buffer.byteLength(resp[field], 'utf8') > 65536) {
+      const bounded = truncateAuditStream(resp[field], 65536);
+      if (!cloned) cloned = { ...resp };
+      cloned[field] = bounded.text;
+      if (bounded.truncated) cloned.auditContentTruncated = true;
+    }
+  }
+  return cloned || resp;
+}
+
 function coalescePartsForAudit(parts, redactFn) {
   if (!Array.isArray(parts)) return [];
   const redactText = text => sanitizeValue(redactFn ? redactFn(text) : text, redactFn);
@@ -1029,7 +1043,25 @@ function coalescePartsForAudit(parts, redactFn) {
         }
       }
     } else {
-      out.push({ ...part });
+      const cloned = { ...part };
+      if (cloned.functionCall && typeof cloned.functionCall === 'object') {
+        const fc = cloned.functionCall;
+        const normalizedId = fc._auditCallId || fc.id;
+        cloned.functionCall = {
+          ...fc,
+          ...(normalizedId ? { id: normalizedId } : {}),
+        };
+      }
+      if (cloned.functionResponse && typeof cloned.functionResponse === 'object') {
+        const fr = cloned.functionResponse;
+        const normalizedId = fr._auditCallId || fr.id;
+        cloned.functionResponse = {
+          ...fr,
+          ...(normalizedId ? { id: normalizedId } : {}),
+          response: boundAuditResponsePayload(fr.response),
+        };
+      }
+      out.push(cloned);
       rawGroups.push(typeof part.text === 'string' ? [part.text] : null);
     }
   }
@@ -2021,6 +2053,9 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       exitCode: job.exitCode,
       signal: job.signal,
       managed: job.managed,
+      ...(job.originCallId ? { originCallId: job.originCallId } : {}),
+      ...(job.originTurnId != null ? { originTurnId: job.originTurnId } : {}),
+      ...(job.originRound != null ? { originRound: job.originRound } : {}),
       durationMs: Math.max(0, (job.endedAt || Date.now()) - job.startedAt),
       outputTail: tailLines ? tailLines.slice(-4000) : null,
     });
@@ -2135,7 +2170,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
     return null;
   }
 
-  function start(command, { cwd, secrets = [] } = {}) {
+  function start(command, { cwd, secrets = [], originCallId = null, originTurnId = null, originRound = null } = {}) {
     const id = `bg-${++nextId}`;
     const env = buildShellEnv(process.env, secrets);
     const child = spawn('/bin/sh', ['-c', command], {
@@ -2156,6 +2191,9 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       exitCode: null,
       signal: null,
       managed: true,
+      originCallId,
+      originTurnId,
+      originRound,
       logFile: detectRedirectedLogFile(command, cwd),
       logFileSize: -1,
       logFileMtimeMs: -1,
@@ -2205,7 +2243,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
     return snapshotJob(job);
   }
 
-  function trackExternal({ pid, pgid = null, command, cwd, startedAt = Date.now() }) {
+  function trackExternal({ pid, pgid = null, command, cwd, startedAt = Date.now(), originCallId = null, originTurnId = null, originRound = null }) {
     if (!Number.isSafeInteger(pid) || pid <= 0) return null;
     for (const existing of jobs.values()) {
       if (existing.pid === pid && existing.status === 'running') return snapshotJob(existing);
@@ -2223,6 +2261,9 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       exitCode: null,
       signal: null,
       managed: false,
+      originCallId,
+      originTurnId,
+      originRound,
       logFile: detectRedirectedLogFile(command, cwd),
       logFileSize: -1,
       logFileMtimeMs: -1,
@@ -2246,7 +2287,7 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
     return snapshotJob(job);
   }
 
-  async function detectSurvivingPgid(pgid, { command, cwd, startedAt = Date.now() } = {}) {
+  async function detectSurvivingPgid(pgid, { command, cwd, startedAt = Date.now(), originCallId = null, originTurnId = null, originRound = null } = {}) {
     if (!Number.isSafeInteger(pgid) || pgid <= 0) return [];
     if (!/(?:^|[;&|]\s*)(?:nohup|setsid)\b|(?:^|[^&])&\s*(?:$|echo\b|disown\b|wait\b|;|\n)/.test(String(command || ''))) {
       return [];
@@ -2277,6 +2318,9 @@ export function createBackgroundProcessManager({ onChange = null, onExit = null,
       command: String(command || primary.cmdLine).trim(),
       cwd,
       startedAt,
+      originCallId,
+      originTurnId,
+      originRound,
     });
     return tracked ? [tracked] : [];
   }
@@ -2601,30 +2645,71 @@ export async function executeAuditedShellCommand(command, workspace, signal, {
 } = {}) {
   const trackFiles = Boolean(trackFileChanges || (audit?.enabled && !isAuditPaused(audit)));
   let beforeSnap = null;
+  let snapshotStatus = trackFiles ? 'ok' : 'skipped';
+  let snapshotError = null;
+  let externalChangesBeforeCommand = false;
   if (trackFiles) {
-    if (snapshotCache?.snapshot) {
-      beforeSnap = snapshotCache.snapshot;
-    } else {
+    // Always capture a fresh pre-command snapshot (using previousSnapshot as mtime/size stat cache)
+    // so external edits between commands are never misattributed to this shell command.
+    try {
       beforeSnap = await captureWorkspaceSnapshot(workspace, {
         previousSnapshot: snapshotCache?.previous ?? null,
-      }).catch(() => null);
+      });
+      if (!beforeSnap) {
+        snapshotStatus = 'before_unavailable';
+      } else if (snapshotCache?.snapshot) {
+        const preDelta = await diffWorkspaceSnapshots(snapshotCache.snapshot, beforeSnap).catch(() => null);
+        if (preDelta?.hasChanges) externalChangesBeforeCommand = true;
+      }
+    } catch (err) {
+      beforeSnap = null;
+      snapshotStatus = 'before_failed';
+      snapshotError = err?.message || String(err);
     }
   }
   const result = await executeShellCommand(command, workspace, signal, { timeoutSeconds, cwd, secrets, onOutput });
   let fileChanges = null;
   if (beforeSnap && trackFiles) {
-    const afterSnap = await captureWorkspaceSnapshot(workspace, {
-      previousSnapshot: beforeSnap,
-    }).catch(() => null);
+    let afterSnap = null;
+    try {
+      afterSnap = await captureWorkspaceSnapshot(workspace, {
+        previousSnapshot: beforeSnap,
+      });
+      if (!afterSnap && snapshotStatus === 'ok') {
+        snapshotStatus = 'after_unavailable';
+      }
+    } catch (err) {
+      snapshotStatus = 'after_failed';
+      snapshotError = err?.message || String(err);
+    }
     if (snapshotCache) {
       snapshotCache.snapshot = afterSnap;
-      snapshotCache.previous = afterSnap;
+      snapshotCache.previous = afterSnap || beforeSnap;
     }
-    fileChanges = await diffWorkspaceSnapshots(beforeSnap, afterSnap).catch(() => null);
+    if (afterSnap) {
+      try {
+        fileChanges = await diffWorkspaceSnapshots(beforeSnap, afterSnap);
+        if (!fileChanges) {
+          snapshotStatus = 'mode_mismatch';
+        } else if (fileChanges.summary?.truncatedFiles || beforeSnap?.truncated || afterSnap?.truncated) {
+          snapshotStatus = 'truncated';
+        }
+      } catch (err) {
+        fileChanges = null;
+        snapshotStatus = 'diff_failed';
+        snapshotError = err?.message || String(err);
+      }
+    }
   } else if (snapshotCache) {
     snapshotCache.snapshot = null;
   }
-  return { ...result, fileChanges };
+  return {
+    ...result,
+    fileChanges,
+    snapshotStatus,
+    ...(snapshotError ? { snapshotError } : {}),
+    ...(externalChangesBeforeCommand ? { externalChangesBeforeCommand: true } : {}),
+  };
 }
 
 export function buildFileToolChanges(plan, { durationMs = 0 } = {}) {
@@ -2865,6 +2950,7 @@ export function createAgentSession({
   );
   const openAiChatEndpoint = `${openAiBase}/chat/completions`;
   const activeDeclarations = Array.isArray(tools) && tools.length ? tools : declarations;
+  const allowedToolNames = new Set(activeDeclarations.map(d => d?.name).filter(Boolean));
   const settings = {
     tools: [{ functionDeclarations: activeDeclarations }],
     systemInstruction: { parts: [{ text: systemInstruction }] },
@@ -2885,10 +2971,24 @@ export function createAgentSession({
   const readFileStates = new Map(); // relPath -> { mtimeMs, sha256, bytes }
   const turnCheckpoints = []; // stack of up to 10 turn restore points for /undo
   const pendingSteers = [];
+  const pausedBgJobIds = new Set();
   const bgManager = createBackgroundProcessManager({
     onChange: () => onStateChange?.(),
     onExit: info => {
-      audit?.record('background.exit', info);
+      const launchedPaused = Boolean(info?.jobId && pausedBgJobIds.has(info.jobId));
+      if (launchedPaused || isAuditPaused(audit)) {
+        audit?.record('background.exit', {
+          jobId: info?.jobId || null,
+          status: info?.status || null,
+          exitCode: info?.exitCode ?? null,
+          signal: info?.signal ?? null,
+          durationMs: info?.durationMs ?? null,
+          managed: Boolean(info?.managed),
+          pausedContentOmitted: true,
+        });
+      } else {
+        audit?.record('background.exit', info);
+      }
       onBackgroundExit?.(info);
     },
   });
@@ -3237,16 +3337,29 @@ export function createAgentSession({
   }, { threshold: effectiveThreshold });
 
   const liveAudit = audit;
-  async function defaultRunTool(call, { auditMeta, step, emit, signal, hooks, reportFileChanges, recordCheckpoint, recordUndoOp, planAutonomous = false, onAutoPlanStarted = null, originPaused = false }) {
+  async function defaultRunTool(call, { auditMeta, step, emit, signal, hooks, reportFileChanges, recordCheckpoint, recordUndoOp, planAutonomous = false, onAutoPlanStarted = null, originPaused = false, onToolResultRecorded = null }) {
     const { name, args, id } = call;
-    const callId = id || null;
+    const callId = call._auditCallId || id || null;
+    const providerCallId = call._providerCallId !== undefined ? call._providerCallId : (id || null);
     const callMeta = auditMeta ? { turnId: auditMeta.turnId, round: auditMeta.round, callIndex: auditMeta.callIndex } : {};
     const eventMeta = { step, emit, callId, callIndex: auditMeta?.callIndex ?? 0 };
     const callOriginPaused = Boolean(originPaused || isAuditPaused(liveAudit));
-    const audit = callOriginPaused ? null : liveAudit;
+    const baseAudit = callOriginPaused ? null : liveAudit;
+    const audit = baseAudit
+      ? {
+          get enabled() { return baseAudit.enabled; },
+          get paused() { return baseAudit.paused; },
+          get pauseCount() { return baseAudit.pauseCount; },
+          record(type, data, meta) {
+            if (type === 'tool.result') onToolResultRecorded?.(auditMeta?.callIndex);
+            return baseAudit.record(type, data, meta);
+          },
+        }
+      : null;
     audit?.record('tool.call', {
-      tool: name,
+      tool: name || '',
       callId,
+      ...(providerCallId !== callId ? { providerCallId } : {}),
       args: args ?? {},
       ...(call.rawArgs !== undefined ? { rawArgs: call.rawArgs } : {}),
       ...(call.rawTruncated ? { rawTruncated: true } : {}),
@@ -3255,17 +3368,41 @@ export function createAgentSession({
       totalCalls: auditMeta?.totalCalls ?? 1,
     }, callMeta);
 
+    if (!name || !allowedToolNames.has(name)) {
+      const msg = !name
+        ? (call.invalidArgsError || 'Model returned a tool call without a function name.')
+        : `Tool "${name}" is not declared or permitted in this session.`;
+      const errPayload = { error: msg };
+      audit?.record('tool.result', {
+        tool: name || '',
+        callId,
+        ...(providerCallId !== callId ? { providerCallId } : {}),
+        status: 'error',
+        args: args ?? {},
+        ...(call.invalidArgsError ? { invalidArgsError: call.invalidArgsError } : {}),
+        ...(call.rawArgs !== undefined ? { rawArgs: call.rawArgs } : {}),
+        ...(call.rawTruncated ? { rawTruncated: true } : {}),
+        ...(name ? { undeclaredTool: true } : {}),
+        error: msg,
+        modelResult: errPayload,
+      }, callMeta);
+      hooks?.onToolEvent?.({ phase: 'error', tool: name || '(unnamed)', error: msg, ...eventMeta });
+      return errPayload;
+    }
+
     if (call.invalidArgsError) {
       const msg = `${call.invalidArgsError} Retry with valid JSON arguments.`;
       const errPayload = { error: msg };
       audit?.record('tool.result', {
         tool: name,
         callId,
+        ...(providerCallId !== callId ? { providerCallId } : {}),
         status: 'error',
         args: args ?? {},
         ...(name === 'shell' && typeof args?.command === 'string' ? { command: args.command } : {}),
         invalidArgsError: call.invalidArgsError,
         ...(call.rawArgs !== undefined ? { rawArgs: call.rawArgs } : {}),
+        ...(call.rawTruncated ? { rawTruncated: true } : {}),
         error: msg,
         modelResult: errPayload,
       }, callMeta);
@@ -3384,7 +3521,17 @@ export function createAgentSession({
       }
 
       if (args?.background === true) {
-        const bgJob = bgManager.start(command, { cwd: execCwd, secrets: shellSecrets });
+        const bgLaunchPaused = callOriginPaused || isAuditPaused(liveAudit);
+        const bgJob = bgManager.start(command, {
+          cwd: execCwd,
+          secrets: shellSecrets,
+          originCallId: callId,
+          originTurnId: callMeta.turnId ?? null,
+          originRound: callMeta.round ?? null,
+        });
+        if (bgLaunchPaused && bgJob?.id) {
+          pausedBgJobIds.add(bgJob.id);
+        }
         const payload = {
           jobId: bgJob.id,
           pid: bgJob.pid,
@@ -3402,6 +3549,8 @@ export function createAgentSession({
           jobId: bgJob.id,
           pid: bgJob.pid,
           status: 'ok',
+          launchStatus: 'started',
+          executionStatus: 'running',
           durationMs: 0,
           result: payload,
         }, callMeta);
@@ -3423,7 +3572,16 @@ export function createAgentSession({
       const shellStartPauseCount = getAuditPauseCount(liveAudit);
       const pausedBeforeShell = callOriginPaused || isAuditPaused(liveAudit);
       const shellStartedAt = Date.now();
-      const { pid: shellPid, modelResult, auditDetail, durationMs, fileChanges } = await executeAuditedShellCommand(command, workspace, signal, {
+      const {
+        pid: shellPid,
+        modelResult,
+        auditDetail,
+        durationMs,
+        fileChanges,
+        snapshotStatus,
+        snapshotError,
+        externalChangesBeforeCommand,
+      } = await executeAuditedShellCommand(command, workspace, signal, {
         audit,
         timeoutSeconds,
         cwd: execCwd,
@@ -3444,8 +3602,20 @@ export function createAgentSession({
         });
       }
       if (!signal?.aborted && !auditDetail.timedOut && shellPid) {
-        const trackedBg = await bgManager.detectSurvivingPgid(shellPid, { command, cwd: execCwd, startedAt: shellStartedAt }).catch(() => []);
+        const trackedBg = await bgManager.detectSurvivingPgid(shellPid, {
+          command,
+          cwd: execCwd,
+          startedAt: shellStartedAt,
+          originCallId: callId,
+          originTurnId: callMeta.turnId ?? null,
+          originRound: callMeta.round ?? null,
+        }).catch(() => []);
         if (trackedBg.length) {
+          if (shellHadPause || isAuditPaused(liveAudit)) {
+            for (const j of trackedBg) {
+              if (j?.id) pausedBgJobIds.add(j.id);
+            }
+          }
           modelResult.backgroundJobs = trackedBg.map(j => ({ jobId: j.id, pid: j.pid, status: j.status }));
         }
       }
@@ -3494,6 +3664,9 @@ export function createAgentSession({
           status: modelResult.exitCode === 0 ? 'ok' : 'error',
           durationMs,
           ...(changedCount ? { filesChanged: changedCount } : {}),
+          ...(snapshotStatus && snapshotStatus !== 'ok' ? { snapshotStatus } : {}),
+          ...(snapshotError ? { snapshotError } : {}),
+          ...(externalChangesBeforeCommand ? { externalChangesBeforeCommand: true } : {}),
           ...(Array.isArray(modelResult.backgroundJobs) && modelResult.backgroundJobs.length ? { backgroundJobs: modelResult.backgroundJobs } : {}),
           ...(modelResult.stdout !== auditDetail.stdout ? { modelStdout: modelResult.stdout } : {}),
           ...(modelResult.stderr !== auditDetail.stderr ? { modelStderr: modelResult.stderr } : {}),
@@ -4186,7 +4359,30 @@ export function createAgentSession({
         throw Error('Invalid background_job action. Use "list", "logs", "wait", or "stop".');
       }
       const durationMs = Math.round(performance.now() - toolStart);
-      audit?.record('tool.result', { tool: name, callId, status: 'ok', durationMs, action, result: payload }, callMeta);
+      const argJobId = args?.jobId ? String(args.jobId) : '';
+      const resolvedBgJob = argJobId
+        ? (bgManager.list({ includeFinished: true }).find(j => j.id === argJobId || String(j.pid) === argJobId) || null)
+        : null;
+      const touchesPausedBgJob = Boolean(
+        (action === 'list' && pausedBgJobIds.size > 0) ||
+        (payload?.jobId && pausedBgJobIds.has(payload.jobId)) ||
+        (resolvedBgJob?.id && pausedBgJobIds.has(resolvedBgJob.id)) ||
+        (argJobId && pausedBgJobIds.has(argJobId)),
+      );
+      if (touchesPausedBgJob) {
+        markAuditPaused(payload, true);
+        Object.defineProperty(payload, '_auditPaused', { value: true, enumerable: false, configurable: true });
+        audit?.record('tool.result', {
+          tool: name,
+          callId,
+          status: 'ok',
+          durationMs,
+          action,
+          pausedContentOmitted: true,
+        }, callMeta);
+      } else {
+        audit?.record('tool.result', { tool: name, callId, status: 'ok', durationMs, action, result: payload }, callMeta);
+      }
       hooks?.onToolEvent?.({ phase: 'done', tool: name, action, jobId: args?.jobId || null, durationMs, ...eventMeta });
       return payload;
     }
@@ -4511,6 +4707,9 @@ export function createAgentSession({
           const pausedAtFlush = isAuditPaused(liveAudit);
           if (!pausedAtFlush) {
             liveAudit?.record('subagent.trace', {
+              parentSessionId: liveAudit?.sessionId || null,
+              parentTurnId: callMeta.turnId ?? null,
+              parentRound: callMeta.round ?? null,
               parentCallId: callId,
               tool: name,
               model: resolvedCompactModel,
@@ -4527,6 +4726,7 @@ export function createAgentSession({
               usage: subUsage,
               tools: readOnlyDeclarations,
               messages: subHadPausedEvents ? [] : subMessages,
+              events: subHadPausedEvents ? [] : subEvents,
             }, callMeta);
           }
         }
@@ -4546,6 +4746,7 @@ export function createAgentSession({
       const auditedPayload = subHadPausedEvents
         ? { ...payload, answer: '[omitted: audit paused during subagent]', pausedContentOmitted: true }
         : payload;
+      onToolResultRecorded?.(auditMeta?.callIndex);
       liveAudit?.record('tool.result', {
         tool: name,
         callId,
@@ -4695,7 +4896,10 @@ export function createAgentSession({
       hasSummary: context.hasSummary,
     }, baseTurnMeta);
 
-    let pending = appendMessage(context, markAuditPaused({ role: 'user', parts }, audit));
+    const turnStartedPaused = isAuditPaused(audit);
+    const turnStartPauseCount = getAuditPauseCount(audit);
+    const turnSawPause = () => turnStartedPaused || isAuditPaused(audit) || getAuditPauseCount(audit) !== turnStartPauseCount;
+    let pending = appendMessage(context, markAuditPaused({ role: 'user', parts }, turnStartedPaused));
     let lastCompletedToolRoundContext = null;
     let repliedAny = false;
     let rounds = 0;
@@ -4715,7 +4919,7 @@ export function createAgentSession({
     const failureCounts = new Map();
     const reportFileChanges = entry => {
       if (!entry) return;
-      const pausedNow = Boolean(entry._auditPaused || isAuditPaused(audit));
+      const pausedNow = Boolean(entry._auditPaused || turnSawPause());
       if (entry._pausedUnmonitoredShell || (pausedNow && entry.command && !entry.hasChanges)) {
         hadPausedUnmonitoredShell = true;
       }
@@ -5061,6 +5265,12 @@ export function createAgentSession({
           contextTokens: pending.tokens,
           contextEstimated: pending.estimated,
           hasSummary: pending.hasSummary,
+          includeThoughts: isGemini ? Boolean(geminiIncludeThoughts && audit?.enabled && !audit.paused) : null,
+          promptCaching: isGemini ? null : Boolean(openAiCacheControl),
+          declaredTools: activeDeclarations.map(d => d?.name).filter(Boolean),
+          ...(!isGemini && effort !== 'default'
+            ? { reasoningParam: provider === 'openrouter' ? { reasoning: { effort } } : { reasoning_effort: effort === 'minimal' ? 'low' : effort } }
+            : {}),
         }, roundMeta);
 
         const roundStartPauseCount = getAuditPauseCount(audit);
@@ -5258,7 +5468,25 @@ export function createAgentSession({
 
         const roundHadPause = roundStartedPaused || isAuditPaused(audit) || getAuditPauseCount(audit) !== roundStartPauseCount;
         const rawVisibleText = content.parts.filter(p => !p.thought && typeof p.text === 'string').map(p => p.text).join('');
-        const calls = content.parts.map(p => p.functionCall).filter(Boolean);
+        const rawCalls = content.parts.map(p => p.functionCall).filter(Boolean);
+        const seenRoundCallIds = new Set();
+        const calls = rawCalls.map((c, idx) => {
+          const providerCallId = typeof c.id === 'string' && c.id.trim() ? c.id.trim() : null;
+          let internalId = providerCallId;
+          if (!internalId || seenRoundCallIds.has(internalId)) {
+            let suffix = 0;
+            do {
+              internalId = suffix === 0
+                ? `call_${turnId}_${rounds}_${idx}`
+                : `call_${turnId}_${rounds}_${idx}_${suffix}`;
+              suffix++;
+            } while (seenRoundCallIds.has(internalId));
+          }
+          seenRoundCallIds.add(internalId);
+          Object.defineProperty(c, '_auditCallId', { value: internalId, enumerable: false, configurable: true });
+          Object.defineProperty(c, '_providerCallId', { value: providerCallId, enumerable: false, configurable: true });
+          return c;
+        });
         if (rawVisibleText) {
           if (roundHadPause) turnHadPausedReply = true;
           finalReply = redact(rawVisibleText);
@@ -5284,14 +5512,19 @@ export function createAgentSession({
             ...(safeReasoningDetails && safeReasoningDetails.length ? { reasoningDetails: safeReasoningDetails } : {}),
             ...(content.finishReason ? { finishReason: content.finishReason } : {}),
             ...(content.truncated ? { truncated: true } : {}),
-            toolCalls: calls.map(c => ({
-              id: c.id || null,
-              name: c.name,
-              args: c.args ?? {},
-              ...(c.invalidArgsError ? { invalidArgsError: c.invalidArgsError } : {}),
-              ...(c.rawArgs !== undefined ? { rawArgs: c.rawArgs } : {}),
-              ...(c.rawTruncated ? { rawTruncated: true } : {}),
-            })),
+            toolCalls: calls.map((c, idx) => {
+              const cid = c._auditCallId || c.id || `call_${turnId}_${rounds}_${idx}`;
+              const rawPid = c._providerCallId !== undefined ? c._providerCallId : (c.id || null);
+              return {
+                id: cid,
+                ...(rawPid !== cid ? { providerCallId: rawPid } : {}),
+                name: c.name,
+                args: c.args ?? {},
+                ...(c.invalidArgsError ? { invalidArgsError: c.invalidArgsError } : {}),
+                ...(c.rawArgs !== undefined ? { rawArgs: c.rawArgs } : {}),
+                ...(c.rawTruncated ? { rawTruncated: true } : {}),
+              };
+            }),
             partCount: coalescedParts.length,
           }, roundMeta);
         }
@@ -5397,14 +5630,45 @@ export function createAgentSession({
 
         toolCallsCount += calls.length;
         shellCommandsCount += calls.filter(c => c.name === 'shell').length;
+        const recordedResultIndices = new Set();
+        const toolsStartPauseCount = getAuditPauseCount(audit);
         const toolResults = await executeToolCalls(
           calls,
-          (call, index, { emit, parallel }) => {
+          async (call, index, { emit, parallel }) => {
             const step = (index + 1) + '/' + calls.length;
             const auditMeta = { turnId, round: rounds, callIndex: index, totalCalls: calls.length, parallel };
             const customRunTool = hooks?.runTool || runToolImpl;
             if (customRunTool) {
-              return customRunTool(call, {
+              if (!call?.name || !allowedToolNames.has(call.name)) {
+                const callId = call?._auditCallId || call?.id || null;
+                const providerCallId = call?._providerCallId !== undefined ? call._providerCallId : (call?.id || null);
+                const msg = !call?.name
+                  ? (call?.invalidArgsError || 'Model returned a tool call without a function name.')
+                  : `Tool "${call.name}" is not declared or permitted in this session.`;
+                const errPayload = { error: msg };
+                if (!roundHadPause && !isAuditPaused(audit)) {
+                  recordedResultIndices.add(index);
+                  audit?.record('tool.result', {
+                    tool: call?.name || '',
+                    callId,
+                    ...(providerCallId !== callId ? { providerCallId } : {}),
+                    status: 'error',
+                    args: call?.args ?? {},
+                    ...(call?.invalidArgsError ? { invalidArgsError: call.invalidArgsError } : {}),
+                    ...(call?.rawArgs !== undefined ? { rawArgs: call.rawArgs } : {}),
+                    ...(call?.rawTruncated ? { rawTruncated: true } : {}),
+                    ...(call?.name ? { undeclaredTool: true } : {}),
+                    error: msg,
+                    modelResult: errPayload,
+                  }, { turnId, round: rounds, callIndex: index });
+                }
+                hooks?.onToolEvent?.({ phase: 'error', tool: call?.name || '(unnamed)', error: msg, step, emit, callId, callIndex: index });
+                return errPayload;
+              }
+              const callId = call?._auditCallId || call?.id || null;
+              const providerCallId = call?._providerCallId !== undefined ? call._providerCallId : (call?.id || null);
+              const callStartPauseCount = getAuditPauseCount(audit);
+              const customResult = await customRunTool(call, {
                 index,
                 step,
                 emit,
@@ -5423,6 +5687,20 @@ export function createAgentSession({
                   }
                 },
               });
+              const callPaused = roundHadPause || isAuditPaused(audit) || getAuditPauseCount(audit) !== callStartPauseCount;
+              if (!recordedResultIndices.has(index)) {
+                recordedResultIndices.add(index);
+                audit?.record('tool.result', {
+                  tool: call.name,
+                  callId: callPaused ? `call_${turnId}_${rounds}_${index}` : callId,
+                  ...(!callPaused && providerCallId !== callId ? { providerCallId } : {}),
+                  status: customResult && typeof customResult === 'object' && customResult.error ? 'error' : 'ok',
+                  ...(callPaused
+                    ? { pausedContentOmitted: true }
+                    : { modelResult: boundAuditResponsePayload(customResult) }),
+                }, { turnId, round: rounds, callIndex: index });
+              }
+              return customResult;
             }
             return defaultRunTool(call, {
               auditMeta,
@@ -5431,6 +5709,7 @@ export function createAgentSession({
               signal,
               hooks,
               originPaused: roundHadPause,
+              onToolResultRecorded: idx => { if (idx !== undefined) recordedResultIndices.add(idx); },
               reportFileChanges: entry => reportFileChanges(roundHadPause && entry ? { ...entry, _auditPaused: true } : entry),
               recordCheckpoint: (relPath, state) => {
                 if (roundHadPause && relPath) pausedCheckpointPaths.add(relPath);
@@ -5451,6 +5730,7 @@ export function createAgentSession({
               hooks?.onBatchStart?.(batch, total, pending);
             },
             onSkipped(call, index, skippedResult) {
+              recordedResultIndices.add(index);
               if (roundHadPause || isAuditPaused(audit)) {
                 if (skippedResult && typeof skippedResult === 'object') {
                   Object.defineProperty(skippedResult, '_auditPaused', { value: true, enumerable: false, configurable: true });
@@ -5459,9 +5739,10 @@ export function createAgentSession({
               }
               const skippedMeta = { ...roundMeta, callIndex: index };
               const skippedArgs = call.args ?? {};
+              const cid = call._auditCallId || call.id || null;
               audit?.record('tool.call', {
                 tool: call.name,
-                callId: call.id || null,
+                callId: cid,
                 args: skippedArgs,
                 ...(call.rawArgs !== undefined ? { rawArgs: call.rawArgs } : {}),
                 ...(call.rawTruncated ? { rawTruncated: true } : {}),
@@ -5472,7 +5753,7 @@ export function createAgentSession({
               }, skippedMeta);
               audit?.record('tool.result', {
                 tool: call.name,
-                callId: call.id || null,
+                callId: cid,
                 ...(call.name === 'shell' && typeof skippedArgs.command === 'string' ? { command: skippedArgs.command } : {}),
                 ...(typeof skippedArgs.path === 'string' ? { path: skippedArgs.path } : {}),
                 ...(typeof skippedArgs.to === 'string' ? { path: skippedArgs.to } : {}),
@@ -5481,13 +5762,41 @@ export function createAgentSession({
                 result: skippedResult,
               }, skippedMeta);
             },
+            onCancelled(error, call, index) {
+              if (recordedResultIndices.has(index)) return;
+              recordedResultIndices.add(index);
+              const cid = call._auditCallId || call.id || null;
+              const cancelPaused = Boolean(roundHadPause || turnSawPause() || error?._auditPaused || isAuditPaused(audit));
+              if (cancelPaused) {
+                audit?.record('tool.result', {
+                  tool: call.name || '',
+                  callId: `call_${turnId}_${rounds}_${index}`,
+                  status: 'cancelled',
+                  error: '[omitted: audit paused]',
+                  pausedContentOmitted: true,
+                }, { ...roundMeta, callIndex: index });
+                return;
+              }
+              const callArgs = call.args ?? {};
+              audit?.record('tool.result', {
+                tool: call.name || '',
+                callId: cid,
+                status: 'cancelled',
+                args: callArgs,
+                ...(call.name === 'shell' && typeof callArgs.command === 'string' ? { command: callArgs.command } : {}),
+                ...(typeof callArgs.path === 'string' ? { path: callArgs.path } : {}),
+                error: error?.message || 'Cancelled.',
+              }, { ...roundMeta, callIndex: index });
+            },
             onError(error, call, index, emit) {
+              recordedResultIndices.add(index);
               hooks?.onToolError?.(error, call, index, calls.length, emit);
-              const errPaused = Boolean(roundHadPause || error?._auditPaused || isAuditPaused(audit));
+              const cid = call._auditCallId || call.id || null;
+              const errPaused = Boolean(roundHadPause || turnSawPause() || error?._auditPaused || isAuditPaused(audit));
               if (errPaused) {
                 audit?.record('tool.result', {
                   tool: call.name,
-                  callId: call.id || null,
+                  callId: `call_${turnId}_${rounds}_${index}`,
                   status: 'error',
                   error: '[omitted: audit paused]',
                   pausedContentOmitted: true,
@@ -5500,7 +5809,7 @@ export function createAgentSession({
               const callArgs = call.args ?? {};
               audit?.record('tool.result', {
                 tool: call.name,
-                callId: call.id || null,
+                callId: cid,
                 status: 'error',
                 args: callArgs,
                 ...(call.name === 'shell' && typeof callArgs.command === 'string' ? { command: callArgs.command } : {}),
@@ -5527,7 +5836,7 @@ export function createAgentSession({
               res.loopGuard = `You have already tried this exact ${c.name} call ${count} times with the same failure. Stop repeating it—re-read the relevant file or change strategy.`;
               audit?.record('tool.loop_guard', {
                 tool: c.name,
-                callId: c.id || null,
+                callId: c._auditCallId || c.id || null,
                 count,
                 loopGuard: res.loopGuard,
               }, { ...roundMeta, callIndex: i });
@@ -5608,13 +5917,17 @@ export function createAgentSession({
           }
           return value;
         };
-        const resultParts = calls.map((call, index) => ({
-          functionResponse: {
+        const resultParts = calls.map((call, index) => {
+          const fr = {
             name: call.name,
             ...(call.id && { id: call.id }),
             response: redactToolValue(toolResults[index] ?? {}),
-          },
-        }));
+          };
+          if (call._auditCallId) {
+            Object.defineProperty(fr, '_auditCallId', { value: call._auditCallId, enumerable: false, configurable: true });
+          }
+          return { functionResponse: fr };
+        });
         for (let i = 0; i < calls.length; i++) {
           const attachments = toolResults[i]?.[toolAttachmentsSymbol];
           if (!Array.isArray(attachments) || !attachments.length) continue;
@@ -5653,8 +5966,28 @@ export function createAgentSession({
           hooks?.onSteerApplied?.(notes, { turnId, round: rounds });
           resultParts.push({ text: steerText });
         }
-        const anyToolPaused = roundHadPause || toolResults.some(r => Boolean(r?._auditPaused));
-        pending = appendMessage(pending, markAuditPaused({ role: 'user', parts: resultParts }, isAuditPaused(audit) || anySteerPaused || anyToolPaused));
+        const toolExecHadPause = isAuditPaused(audit) || getAuditPauseCount(audit) !== toolsStartPauseCount;
+        const anyToolPaused = roundHadPause || toolExecHadPause || toolResults.some(r => Boolean(
+          r?._auditPaused ||
+          r?.[auditPausedSymbol] ||
+          r?.response?._auditPaused ||
+          r?.response?.[auditPausedSymbol],
+        ));
+        const envelopePaused = Boolean(isAuditPaused(audit) || anySteerPaused || anyToolPaused);
+        if (audit?.enabled && !isAuditPaused(audit)) {
+          if (envelopePaused) {
+            audit.record('tool.responses', {
+              parts: [],
+              pausedContentOmitted: true,
+            }, roundMeta);
+          } else {
+            const safeEnvelopeParts = coalescePartsForAudit(resultParts, redact);
+            audit.record('tool.responses', {
+              parts: safeEnvelopeParts,
+            }, roundMeta);
+          }
+        }
+        pending = appendMessage(pending, markAuditPaused({ role: 'user', parts: resultParts }, envelopePaused));
         lastCompletedToolRoundContext = pending;
       }
     } catch (error) {
@@ -5681,16 +6014,41 @@ export function createAgentSession({
         }
       }
       await finalizeTurnCheckpointAndPatch().catch(() => {});
-      // Preserve completed tool rounds so files already modified on disk aren't forgotten by the agent.
-      const endErrorPaused = Boolean(turnHadPausedError || error?._auditPaused || isAuditPaused(audit));
+      // Preserve completed tool rounds (or first-round file side effects) so files already modified on disk aren't forgotten.
+      const endErrorPaused = Boolean(turnHadPausedError || turnSawPause() || error?._auditPaused || isAuditPaused(audit));
+      const anyPausedMutation = Boolean(
+        turnSawPause() ||
+        endErrorPaused ||
+        pausedCheckpointPaths.size > 0 ||
+        turnFileChanges.some(fc => Boolean(fc?._auditPaused)),
+      );
+      const filesChangedCount = turnFileChanges.reduce((sum, item) => sum + (Number(item?.summary?.total) || 0), 0);
       let rollbackNote = null;
+      let auditRollbackNote = null;
       if (lastCompletedToolRoundContext) {
         rollbackNote = cancelled
           ? '[Previous turn was cancelled after completing the tool steps above.]'
           : endErrorPaused
             ? '[Previous turn stopped after an error following the tool steps above.]'
             : `[Previous turn stopped after an error (${truncateLabel(redact(error.message), 120)}) following the tool steps above.]`;
+        auditRollbackNote = rollbackNote;
         context = appendMessage(lastCompletedToolRoundContext, markAuditPaused({ role: 'model', parts: [{ text: rollbackNote }] }, endErrorPaused || isAuditPaused(audit)));
+        onStateChange?.();
+      } else if (filesChangedCount > 0) {
+        const allChangedPaths = [...new Set(turnFileChanges.flatMap(fc => (fc?.files || []).map(f => f?.path).filter(Boolean)))].slice(0, 8);
+        const safeChangedPaths = [...new Set(turnFileChanges
+          .filter(fc => !fc?._auditPaused)
+          .flatMap(fc => (fc?.files || []).map(f => f?.path).filter(p => p && !pausedCheckpointPaths.has(p))))].slice(0, 8);
+        const livePathHint = allChangedPaths.length ? ` (${allChangedPaths.join(', ')})` : '';
+        const auditPathHint = !anyPausedMutation && safeChangedPaths.length ? ` (${safeChangedPaths.join(', ')})` : '';
+        rollbackNote = cancelled
+          ? `[Previous turn was cancelled after modifying ${filesChangedCount} ${filesChangedCount === 1 ? 'file' : 'files'} on disk${livePathHint}.]`
+          : `[Previous turn stopped after modifying ${filesChangedCount} ${filesChangedCount === 1 ? 'file' : 'files'} on disk${livePathHint}.]`;
+        auditRollbackNote = cancelled
+          ? `[Previous turn was cancelled after modifying ${filesChangedCount} ${filesChangedCount === 1 ? 'file' : 'files'} on disk${auditPathHint}.]`
+          : `[Previous turn stopped after modifying ${filesChangedCount} ${filesChangedCount === 1 ? 'file' : 'files'} on disk${auditPathHint}.]`;
+        const preservedWithPrompt = appendMessage(context, markAuditPaused({ role: 'user', parts }, turnStartedPaused || isAuditPaused(audit)));
+        context = appendMessage(preservedWithPrompt, markAuditPaused({ role: 'model', parts: [{ text: rollbackNote }] }, anyPausedMutation || isAuditPaused(audit)));
         onStateChange?.();
       }
       audit?.record('turn.end', {
@@ -5698,12 +6056,12 @@ export function createAgentSession({
         rounds,
         toolCalls: toolCallsCount,
         shellCommands: shellCommandsCount,
-        filesChanged: turnFileChanges.reduce((sum, item) => sum + (Number(item?.summary?.total) || 0), 0),
+        filesChanged: filesChangedCount,
         durationMs: Math.round(performance.now() - turnStart),
         error: endErrorPaused ? '[omitted: audit paused]' : error.message,
-        ...(endErrorPaused ? { pausedContentOmitted: true } : {}),
-        preservedProgress: Boolean(lastCompletedToolRoundContext),
-        ...(rollbackNote ? { rollbackNote } : {}),
+        ...(endErrorPaused || anyPausedMutation ? { pausedContentOmitted: true } : {}),
+        preservedProgress: Boolean(lastCompletedToolRoundContext || filesChangedCount > 0),
+        ...(auditRollbackNote ? { rollbackNote: auditRollbackNote } : {}),
         ...(unappliedSteers.length ? { unappliedSteers } : {}),
         hasMultimodalInput,
         hasMultimodalObservation,
@@ -5998,6 +6356,12 @@ export function createAgentSession({
           turnsRestored: resumed.turnsRestored ?? 0,
           hadSummary: Boolean(resumed.hadSummary),
           ...(resumed.pausedContentOmitted ? { pausedContentOmitted: true } : {}),
+          ...(resumed.plan?.length ? { plan: resumed.plan } : {}),
+          ...(resumed.reviewerThreadId ? { reviewerThreadId: resumed.reviewerThreadId } : {}),
+          ...(resumed.lastPrompt ? { lastPrompt: resumed.lastPrompt } : {}),
+          ...(resumed.lastReply ? { lastReply: String(resumed.lastReply).slice(0, 600) } : {}),
+          ...(resumed.recentTurns?.length ? { recentTurns: resumed.recentTurns.slice(-3) } : {}),
+          ...(resumed.summaryPreview ? { summaryPreview: String(resumed.summaryPreview).slice(0, 1200) } : {}),
         },
         tokensRestored: context.tokens,
         planCount: currentPlan.length,

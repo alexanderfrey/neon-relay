@@ -1926,7 +1926,7 @@ export function groupToolCalls(calls, { parallelizeWrites = false } = {}) {
   return batches.map(({ parallel, items }) => ({ parallel, items }));
 }
 
-export async function executeToolCalls(calls, runOne, { signal, onBatchStart, onError, onSkipped, isCancelled, shouldInterrupt = null, interruptReason = 'Skipped because the user sent mid-turn steering guidance — follow the new user guidance below.', log = console.error, parallelizeWrites = false } = {}) {
+export async function executeToolCalls(calls, runOne, { signal, onBatchStart, onError, onCancelled, onSkipped, isCancelled, shouldInterrupt = null, interruptReason = 'Skipped because the user sent mid-turn steering guidance — follow the new user guidance below.', log = console.error, parallelizeWrites = false } = {}) {
   const results = new Array(calls.length);
   const batches = groupToolCalls(calls, { parallelizeWrites });
   for (let b = 0; b < batches.length; b++) {
@@ -1951,7 +1951,10 @@ export async function executeToolCalls(calls, runOne, { signal, onBatchStart, on
         const result = await runOne(call, index, { emit, buffered, parallel: batch.parallel });
         return { index, result, logs, cancelled: null };
       } catch (error) {
-        if (isCancelled?.(error, signal)) return { index, result: null, logs, cancelled: error };
+        if (isCancelled?.(error, signal)) {
+          onCancelled?.(error, call, index, emit);
+          return { index, result: null, logs, cancelled: error };
+        }
         const fallback = onError ? onError(error, call, index, emit) : { error: error.message };
         return { index, result: fallback, logs, cancelled: null };
       }

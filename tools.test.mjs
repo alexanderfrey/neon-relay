@@ -878,4 +878,21 @@ test('fetchWebPage converts HTML to readable text, pretty-prints JSON, follows p
   await assert.rejects(() => fetchWebPage('https://example.com/archive.zip', { fetchImpl: mockFetch }), /Unsupported content-type/i);
 });
 
+test('executeToolCalls invokes onCancelled before rethrowing cancellation error', async () => {
+  const cancelledEvents = [];
+  const abortErr = Object.assign(new Error('Aborted by user'), { name: 'AbortError' });
+  await assert.rejects(
+    executeToolCalls(
+      [{ name: 'read_file', args: { path: 'a.txt' } }],
+      async () => { throw abortErr; },
+      {
+        isCancelled: err => err?.name === 'AbortError',
+        onCancelled: (err, call, index) => cancelledEvents.push({ message: err.message, name: call.name, index }),
+      },
+    ),
+    /Aborted by user/,
+  );
+  assert.deepEqual(cancelledEvents, [{ message: 'Aborted by user', name: 'read_file', index: 0 }]);
+});
+
 

@@ -345,10 +345,22 @@ async function main() {
   }
   const reviewerBanner = formatReviewerSummary(reviewerConfig);
 
+  const mergedAuditEnv = { ...localEnv, ...process.env };
+  const startupAuditTarget = resolveAuditTarget({
+    auditFlag: values.audit,
+    noAudit: Boolean(values['no-audit']),
+    env: mergedAuditEnv,
+  });
+  const startupAuditDirs = [...new Set([
+    startupAuditTarget.filePath ? dirname(startupAuditTarget.filePath) : null,
+    defaultAuditDir(mergedAuditEnv),
+  ].filter(Boolean))];
+
   let resumedSession = null;
   if (values.resume) {
     resumedSession = await loadAuditSessionContext(values.resume, {
-      defaultDir: defaultAuditDir({ ...localEnv, ...process.env }),
+      defaultDir: defaultAuditDir(mergedAuditEnv),
+      auditDirs: startupAuditDirs,
       workspace,
     });
   }
@@ -376,11 +388,7 @@ async function main() {
       ...(values['telegram-user'] || []),
       getConfigValue(['TELEGRAM_ALLOWED_USERS', 'TELEGRAM_ALLOWED_USER_ID'], process.env, localEnv),
     ]);
-    const auditTarget = resolveAuditTarget({
-      auditFlag: values.audit,
-      noAudit: Boolean(values['no-audit']),
-      env: { ...localEnv, ...process.env },
-    });
+    const auditTarget = startupAuditTarget;
     const audit = createAuditLogger({
       filePath: auditTarget.filePath,
       enabled: auditTarget.enabled,
@@ -411,6 +419,12 @@ async function main() {
           turnsRestored: resumedSession.turnsRestored,
           hadSummary: resumedSession.hadSummary,
           ...(resumedSession.pausedContentOmitted ? { pausedContentOmitted: true } : {}),
+          ...(resumedSession.plan?.length ? { plan: resumedSession.plan } : {}),
+          ...(resumedSession.reviewerThreadId ? { reviewerThreadId: resumedSession.reviewerThreadId } : {}),
+          ...(resumedSession.lastPrompt ? { lastPrompt: resumedSession.lastPrompt } : {}),
+          ...(resumedSession.lastReply ? { lastReply: String(resumedSession.lastReply).slice(0, 600) } : {}),
+          ...(resumedSession.recentTurns?.length ? { recentTurns: resumedSession.recentTurns.slice(-3) } : {}),
+          ...(resumedSession.summaryPreview ? { summaryPreview: String(resumedSession.summaryPreview).slice(0, 1200) } : {}),
         },
         restoredContents: sanitizeContentsForAudit(resumedSession.context?.contents ?? [], redact).messages,
       } : {}),
@@ -660,11 +674,7 @@ async function main() {
     }
   }
 
-  const auditTarget = resolveAuditTarget({
-    auditFlag: values.audit,
-    noAudit: Boolean(values['no-audit']),
-    env: { ...localEnv, ...process.env },
-  });
+  const auditTarget = startupAuditTarget;
   let log = line => console.error(line);
   const audit = createAuditLogger({
     filePath: auditTarget.filePath,
@@ -1131,6 +1141,12 @@ async function main() {
         turnsRestored: resumedSession.turnsRestored,
         hadSummary: resumedSession.hadSummary,
         ...(resumedSession.pausedContentOmitted ? { pausedContentOmitted: true } : {}),
+        ...(resumedSession.plan?.length ? { plan: resumedSession.plan } : {}),
+        ...(resumedSession.reviewerThreadId ? { reviewerThreadId: resumedSession.reviewerThreadId } : {}),
+        ...(resumedSession.lastPrompt ? { lastPrompt: resumedSession.lastPrompt } : {}),
+        ...(resumedSession.lastReply ? { lastReply: String(resumedSession.lastReply).slice(0, 600) } : {}),
+        ...(resumedSession.recentTurns?.length ? { recentTurns: resumedSession.recentTurns.slice(-3) } : {}),
+        ...(resumedSession.summaryPreview ? { summaryPreview: String(resumedSession.summaryPreview).slice(0, 1200) } : {}),
       },
       restoredContents: sanitizeContentsForAudit(resumedSession.context?.contents ?? [], redact).messages,
     } : {}),
@@ -1370,6 +1386,7 @@ async function main() {
           taskId: turnMeta.taskId ?? null,
           label: turnMeta.showPanelLabel ? (turnMeta.label || '') : '',
           plan: activePlan,
+          maxRecentSteps: 3,
         });
       }
       return panel;
@@ -1377,9 +1394,35 @@ async function main() {
 
     const activeToolKeys = new Map();
     const activeShellProgress = new Map();
+    const activeBgWaitUnsubs = new Map();
+    const activeBgJobCommands = new Map();
+    const latestBgOutputLine = jobRef => {
+      try {
+        const info = session.getBackgroundJobLogs?.(jobRef, { tailLines: 4 });
+        const raw = String(info?.output || '');
+        const lines = raw.split(/\r?\n/).map(l => display(redact(l)).trim()).filter(Boolean);
+        return lines.length ? lines.at(-1) : '';
+      } catch {
+        return '';
+      }
+    };
+    const lookupBgJobMeta = jobRef => {
+      if (!jobRef) return null;
+      try {
+        const list = session.getBackgroundJobs?.({ includeFinished: true }) || [];
+        return list.find(j => j.id === jobRef || String(j.pid) === String(jobRef)) || null;
+      } catch {
+        return null;
+      }
+    };
     const stopAllToolProgress = () => {
       for (const prog of activeShellProgress.values()) prog?.stop();
       activeShellProgress.clear();
+      for (const unsub of activeBgWaitUnsubs.values()) {
+        try { unsub?.(); } catch {}
+      }
+      activeBgWaitUnsubs.clear();
+      activeBgJobCommands.clear();
       activeToolKeys.clear();
     };
     const tgMirror = telegramRuntime?.relay?.startLocalTurn?.({
@@ -1549,17 +1592,21 @@ async function main() {
             const keyId = `${call.name}:${index}`;
             const pKey = activeToolKeys.get(keyId) ?? null;
             activeToolKeys.delete(keyId);
+            const bgUnsub = activeBgWaitUnsubs.get(keyId);
+            if (bgUnsub) { try { bgUnsub(); } catch {} activeBgWaitUnsubs.delete(keyId); }
+            const bgCmd = activeBgJobCommands.get(keyId) || '';
+            activeBgJobCommands.delete(keyId);
             const prog = activeShellProgress.get(keyId);
             if (prog) { prog.stop(); activeShellProgress.delete(keyId); }
             if (usePanel) {
               ensurePanel().finishTool(pKey, {
                 tool: call.name,
                 status: 'error',
-                path: call.args?.path || call.args?.to || '',
-                query: call.args?.query || '',
-                pattern: call.args?.pattern || '*',
-                command: call.args?.command || '',
-                error: error.message,
+                path: display(redact(String(call.args?.path || call.args?.to || ''))),
+                query: display(redact(String(call.args?.query || ''))),
+                pattern: display(redact(String(call.args?.pattern || '*'))),
+                command: display(redact(String(call.args?.command || bgCmd || ''))),
+                error: display(redact(String(error.message || ''))),
               });
             } else {
               emit('  ' + ui.muted((index + 1) + '/' + total + '  ') + ui.attention('Tool failed') + '  ' + display(call.name + ': ' + redact(error.message)));
@@ -1573,8 +1620,33 @@ async function main() {
 
             if (event.phase === 'start') {
               if (activePanel) {
-                const tKey = activePanel.startTool(event);
-                if (tKey !== null) activeToolKeys.set(keyId, tKey);
+                let startPayload = event;
+                if (event.tool === 'background_job' && event.jobId) {
+                  const bgJob = lookupBgJobMeta(event.jobId);
+                  const bgCmd = bgJob?.command ? display(redact(bgJob.command)) : (event.command ? display(redact(event.command)) : '');
+                  if (bgCmd) activeBgJobCommands.set(keyId, bgCmd);
+                  const initialTail = event.action === 'wait' ? latestBgOutputLine(bgJob?.id || event.jobId) : '';
+                  startPayload = {
+                    ...event,
+                    ...(bgCmd ? { command: bgCmd } : {}),
+                    ...(initialTail ? { outputLine: initialTail } : {}),
+                  };
+                }
+                const tKey = activePanel.startTool(startPayload);
+                if (tKey !== null) {
+                  activeToolKeys.set(keyId, tKey);
+                  if (event.tool === 'background_job' && event.action === 'wait' && event.jobId && session.subscribeBackgroundOutput) {
+                    const bgJob = lookupBgJobMeta(event.jobId);
+                    const targetRef = bgJob?.id || event.jobId;
+                    const prevUnsub = activeBgWaitUnsubs.get(keyId);
+                    if (prevUnsub) { try { prevUnsub(); } catch {} }
+                    const unsub = session.subscribeBackgroundOutput(targetRef, () => {
+                      const line = latestBgOutputLine(targetRef);
+                      if (line) activePanel.updateTool(tKey, { outputLine: line });
+                    });
+                    activeBgWaitUnsubs.set(keyId, unsub);
+                  }
+                }
               } else if (event.tool === 'shell') {
                 if (event.autoApproved) {
                   const maxLength = Math.min(96, Math.max(40, (process.stderr.columns || 80) - 4));
@@ -1602,6 +1674,10 @@ async function main() {
             if (event.phase === 'declined' || event.phase === 'cancelled' || event.phase === 'done' || event.phase === 'error') {
               const pKey = activeToolKeys.get(keyId) ?? null;
               activeToolKeys.delete(keyId);
+              const bgUnsub = activeBgWaitUnsubs.get(keyId);
+              if (bgUnsub) { try { bgUnsub(); } catch {} activeBgWaitUnsubs.delete(keyId); }
+              const bgCmd = activeBgJobCommands.get(keyId) || '';
+              activeBgJobCommands.delete(keyId);
               const prog = activeShellProgress.get(keyId);
               if (prog) { prog.stop(); activeShellProgress.delete(keyId); }
 
@@ -1609,7 +1685,11 @@ async function main() {
                 const status = event.phase === 'done'
                   ? (event.tool === 'shell' && event.exitCode !== 0 ? 'error' : 'ok')
                   : event.phase;
-                activePanel.finishTool(pKey, { ...event, status });
+                activePanel.finishTool(pKey, {
+                  ...event,
+                  ...(bgCmd && !event.command ? { command: bgCmd } : {}),
+                  status,
+                });
                 return;
               }
 
@@ -2141,6 +2221,7 @@ async function main() {
                 label: truncateLabel(display(item.label || ''), 60),
                 source: 'telegram',
                 plan: activePlan,
+                maxRecentSteps: 3,
               });
             }
           : null,
@@ -2292,6 +2373,12 @@ async function main() {
     if (instructionsBanner) log('  ' + ui.muted(`instructions · ${display(instructionsBanner)}`));
     if (resumedSession) {
       log('  ' + ui.muted(`resumed · ${resumedSession.turnsRestored} ${resumedSession.turnsRestored === 1 ? 'turn' : 'turns'}${resumedSession.hadSummary ? ' + summary' : ''} from ${display(resumedSession.filePath)}`));
+      if (resumedSession.workspaceMismatch && resumedSession.workspace) {
+        log('  ' + ui.attention(`workspace · resumed session from ${display(resumedSession.workspace)} (differs from current workspace)`));
+      }
+      for (const warn of resumedSession.warnings || []) {
+        log('  ' + ui.attention(`note · ${display(warn)}`));
+      }
       if (resumedSession.plan?.length) {
         log('  ' + ui.muted(`checklist · ${resumedSession.plan.length} ${resumedSession.plan.length === 1 ? 'step' : 'steps'} restored`));
       }
@@ -3013,6 +3100,12 @@ async function main() {
           const shortId = String(loaded.sessionId || '').slice(0, 8) || display(loaded.filePath);
           const turnLabel = `${loaded.turnsRestored} ${loaded.turnsRestored === 1 ? 'turn' : 'turns'}${loaded.hadSummary ? ' + summary' : ''}`;
           log(ui.success('✓') + ` Resumed session ${shortId} · ${turnLabel} · ~${statusContext.tokens.toLocaleString('en-US')} tokens`);
+          if (loaded.workspaceMismatch && loaded.workspace) {
+            log('  ' + ui.attention(`workspace · resumed session from ${display(loaded.workspace)} (differs from current workspace)`));
+          }
+          for (const warn of loaded.warnings || []) {
+            log('  ' + ui.attention(`note · ${display(warn)}`));
+          }
           if (loaded.plan?.length) {
             log('  ' + ui.muted(`checklist · ${loaded.plan.length} ${loaded.plan.length === 1 ? 'step' : 'steps'} restored`));
           }

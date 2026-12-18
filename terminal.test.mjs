@@ -2152,6 +2152,194 @@ test('createChatInput respects inputBackground: false opt-out', async t => {
   assert.ok(!out.includes('\x1b[48;'), 'disabled inputBackground must not emit background SGR codes');
 });
 
+test('createChatInput handles multi-chunk multiline refresh (Bun / Node 26+ "| " continuation lines) without duplicating rows on delete', async t => {
+  const { createChatInput, createLiveTerminal } = await import('./terminal.mjs');
+  const term = process.env.TERM;
+  process.env.TERM = 'xterm-256color';
+  t.after(() => { if (term === undefined) delete process.env.TERM; else process.env.TERM = term; });
+
+  const COLS = 20;
+  const ROWS = 14;
+  const BG = '48;2;42;48;60';
+  const BG_SEQ = `\x1b[${BG}m`;
+
+  const grid = Array.from({ length: ROWS }, () => Array.from({ length: COLS }, () => ({ ch: ' ', bg: '' })));
+  let row = 0;
+  let col = 0;
+  let saved = { row: 0, col: 0 };
+  let activeBg = '';
+  let pendingWrap = false;
+  let scrollTop = 0;
+  let scrollBot = ROWS - 1;
+  const scrollUp = () => {
+    for (let r = scrollTop; r < scrollBot; r++) grid[r] = grid[r + 1];
+    grid[scrollBot] = Array.from({ length: COLS }, () => ({ ch: ' ', bg: '' }));
+  };
+  const newline = () => {
+    if (row === scrollBot) scrollUp();
+    else row = Math.min(ROWS - 1, row + 1);
+    pendingWrap = false;
+  };
+  const feed = chunk => {
+    const s = String(chunk);
+    let i = 0;
+    while (i < s.length) {
+      if (s[i] === '\x1b') {
+        if (s[i + 1] === '7') { saved = { row, col }; i += 2; continue; }
+        if (s[i + 1] === '8') { row = saved.row; col = saved.col; pendingWrap = false; i += 2; continue; }
+        if (s[i + 1] === 'D') { newline(); i += 2; continue; }
+        if (s[i + 1] === '[') {
+          const m = s.slice(i + 2).match(/^([0-9;?]*)([A-Za-z])/);
+          if (m) {
+            const [, params, cmd] = m;
+            const nums = params ? params.split(';').map(Number) : [];
+            if (cmd === 'm') {
+              const parts = params ? params.split(';') : ['0'];
+              for (let j = 0; j < parts.length; j++) {
+                const p = parts[j] === '' ? 0 : Number(parts[j]);
+                if (p === 48 && parts[j + 1] === '2') { activeBg = parts.slice(j, j + 5).join(';'); j += 4; }
+                else if (p === 38 && parts[j + 1] === '2') { j += 4; }
+                else if (p === 0 || p === 49) activeBg = '';
+              }
+            } else if (cmd === 'r') {
+              scrollTop = params ? (nums[0] || 1) - 1 : 0;
+              scrollBot = params ? (nums[1] || ROWS) - 1 : ROWS - 1;
+              row = 0; col = 0; pendingWrap = false;
+            } else if (cmd === 'H') {
+              row = Math.max(0, Math.min(ROWS - 1, (nums[0] || 1) - 1));
+              col = Math.max(0, Math.min(COLS - 1, (nums[1] || 1) - 1));
+              pendingWrap = false;
+            } else if (cmd === 'G') {
+              col = Math.max(0, Math.min(COLS - 1, (nums[0] || 1) - 1));
+              pendingWrap = false;
+            } else if (cmd === 'A') {
+              row = Math.max(scrollTop, row - (nums[0] || 1));
+              pendingWrap = false;
+            } else if (cmd === 'B') {
+              row = Math.min(scrollBot, row + (nums[0] || 1));
+              pendingWrap = false;
+            } else if (cmd === 'K') {
+              const start = (nums[0] || 0) === 2 ? 0 : col;
+              for (let c = start; c < COLS; c++) grid[row][c] = { ch: ' ', bg: '' };
+              pendingWrap = false;
+            } else if (cmd === 'J' && (nums[0] || 0) === 0) {
+              for (let c = col; c < COLS; c++) grid[row][c] = { ch: ' ', bg: '' };
+              for (let r = row + 1; r < ROWS; r++) {
+                for (let c = 0; c < COLS; c++) grid[r][c] = { ch: ' ', bg: '' };
+              }
+              pendingWrap = false;
+            }
+            i += 2 + m[0].length;
+            continue;
+          }
+        }
+        i++;
+        continue;
+      }
+      if (s[i] === '\r') { col = 0; pendingWrap = false; i++; continue; }
+      if (s[i] === '\n') { newline(); i++; continue; }
+      if (pendingWrap) { col = 0; newline(); }
+      grid[row][col] = { ch: s[i], bg: activeBg };
+      if (col === COLS - 1) pendingWrap = true;
+      else col++;
+      i++;
+    }
+  };
+  const rowText = r => grid[r].map(cell => cell.ch).join('').trimEnd();
+  const rowAllBg = (r, expected) => grid[r].every(cell => cell.bg === expected);
+
+  const input = Object.assign(new PassThrough(), { isTTY: true, setRawMode() {} });
+  const tty = Object.assign(new Writable({
+    decodeStrings: false,
+    write(chunk, _enc, done) { feed(chunk); done(); },
+  }), { isTTY: true, rows: ROWS, columns: COLS });
+
+  const footer = createStatusBar(tty, { tokens: 100 }, { model: 'neon', handleSigint: false });
+  const rl = createChatInput(input, tty, {
+    editorOutput: footer.editorOutput,
+    inputBackground: BG_SEQ,
+    escapeCodeTimeout: 20,
+  });
+  const live = createLiveTerminal({ stdout: tty, stderr: tty, footer, rl });
+  t.after(() => { live.close(); rl.close(); footer.close(); });
+
+  const prompt = '▎ › ';
+  let prevRows = 0;
+  // Simulate Bun / Node 26+ readline [kRefreshLine]() for multiline input:
+  // writes "<prompt><line0>" then "\n| <line_i>" per continuation line, plus " " when lineCols === 0.
+  const bunRefresh = (line, cursorRowOverride = null, cursorColOverride = null) => {
+    const lines = line.split('\n');
+    let lineRows = Math.ceil((prompt.length + lines[0].length) / COLS) || 1;
+    for (let i = 1; i < lines.length; i++) {
+      const w = 2 + lines[i].length;
+      if (i < lines.length - 1) lineRows += Math.ceil(w / COLS) || 1;
+      else lineRows += Math.floor(w / COLS);
+    }
+    const lastW = 2 + lines[lines.length - 1].length;
+    const lineCols = lastW % COLS;
+    const targetRow = cursorRowOverride ?? lineRows;
+    const targetCol = cursorColOverride ?? lineCols;
+
+    if (prevRows > 0) rl.output.write(`\x1b[${prevRows}A`);
+    rl.output.write('\x1b[1G');
+    rl.output.write('\x1b[0J');
+    rl.output.write(prompt + lines[0]);
+    for (let i = 1; i < lines.length; i++) {
+      rl.output.write(`\n| ${lines[i]}`);
+    }
+    if (lineCols === 0) rl.output.write(' ');
+    rl.output.write(`\x1b[${targetCol + 1}G`);
+    const diff = lineRows - targetRow;
+    if (diff > 0) rl.output.write(`\x1b[${diff}A`);
+    prevRows = targetRow;
+    rl.prevRows = targetRow;
+  };
+
+  const p1 = 'first paragraph wrapping across two full rows!!';
+  let p3 = 'second para crossing 20col boundary!';
+  bunRefresh(`${p1}\n\n${p3}`);
+  assert.equal(rl.getMultilinePrefix(), '| ');
+
+  // Repeatedly delete characters (crossing exact 20-col boundary as p3 shrinks)
+  for (let k = 0; k < 20; k++) {
+    p3 = p3.slice(0, -1);
+    bunRefresh(`${p1}\n\n${p3}`);
+  }
+
+  assert.equal(activeBg, '', 'background SGR must reset after every multiline refresh');
+  assert.equal(rowText(0), '▎ › first paragraph');
+  assert.equal(rowText(1), 'wrapping across two');
+  assert.equal(rowText(2), 'full rows!!');
+  assert.equal(rowText(3), '|');
+  assert.equal(rowText(4), `| ${p3}`);
+  assert.equal(rowText(5), '', 'no stale or duplicated prompt lines below last row');
+  for (let r = 0; r <= 4; r++) {
+    assert.equal(rowAllBg(r, BG), true, `row ${r} should be tinted full-width`);
+  }
+  assert.equal(rowAllBg(5, ''), true, 'row below prompt must keep default background');
+  assert.equal(row, 4);
+
+  // Exact-column-width last continuation line triggers wrap-space padding cleanly
+  const exactP3 = '123456789012345678'; // "| " (2) + 18 = 20 exact!
+  bunRefresh(`${p1}\n\n${exactP3}`);
+  assert.equal(rowText(4), `| ${exactP3}`);
+  assert.equal(rowAllBg(4, BG), true);
+  assert.equal(rowAllBg(5, BG), true, 'exact-width continuation wrap row must be tinted full-width');
+  assert.equal(rowAllBg(6, ''), true);
+  assert.equal(row, 5);
+  assert.equal(col, 0);
+
+  // Live terminal clearPrompt accounts for "| " continuation width when wiping rows
+  rl.setPrompt(prompt);
+  rl.line = `${p1}\n\n${exactP3}`;
+  live.setPromptVisible(true);
+  live.clearPrompt();
+  for (let r = 0; r <= 5; r++) {
+    assert.equal(rowText(r), '', `cleared row ${r} must be empty`);
+    assert.equal(rowAllBg(r, ''), true, `cleared row ${r} must have default background`);
+  }
+});
+
 test('createActivityPanel shows Telegram source badge and in-flight background_job wait status', async () => {
   const plain = terminal(new PassThrough());
   const snapshots = [];
@@ -3142,5 +3330,150 @@ test('background tray overflow label distinguishes mixed running/failed jobs and
     assert.ok(displayWidth(line) <= 24, `Completed 24-col plan overflowed (${displayWidth(line)}): ${line}`);
   }
   panel.collapse({ status: 'ok' });
+});
+
+test('M6: createActivityPanel renders rolling 3-line recent-step trail, live background_job wait command+tail, and per-round vs total elapsed timing', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { stripVTControlCharacters } = await import('node:util');
+  const { displayWidth } = await import('./terminal.mjs');
+  const plain = terminal(new PassThrough());
+  const snapshots = [];
+  const stored = [];
+  let clockMs = 1000;
+  const output = Object.assign(new EventEmitter(), { columns: 100, rows: 30 });
+
+  const panel = createActivityPanel({
+    live: {
+      canLiveRender: true,
+      setLiveBlock(lines) { snapshots.push(lines.map(stripVTControlCharacters)); },
+      commitLiveBlock() {},
+      clearLiveBlock() {},
+    },
+    output,
+    style: plain,
+    taskId: 9,
+    label: 'Train and validate model',
+    maxRecentSteps: 3,
+    updateThrottleMs: 0,
+    animate: true,
+    now: () => clockMs,
+    plan: [
+      { step: 'Prepare dataset', status: 'done' },
+      { step: 'Monitor training run', status: 'in_progress' },
+    ],
+    rememberCollapsed(title, content) {
+      stored.push({ title, content });
+      return stored.length;
+    },
+  });
+
+  // Round 1: single elapsed clock
+  clockMs = 6000;
+  panel.setPhase('Thinking', { round: 1 });
+  assert.ok(snapshots.at(-1)[0].includes('#9 · Thinking · 5.0s'), snapshots.at(-1)[0]);
+  assert.equal(snapshots.at(-1)[0].includes('total'), false);
+
+  // Finish 5 steps -> rolling trail retains ONLY the last 3 completed steps in chronological order
+  panel.finishTool(null, { tool: 'read_file', status: 'ok', path: 'old-step-1.mjs', durationMs: 10 });
+  panel.finishTool(null, { tool: 'search_files', status: 'ok', query: 'old-step-2', totalMatches: 4, durationMs: 12 });
+  panel.finishTool(null, { tool: 'edit_file', status: 'ok', path: 'train.py', additions: 14, deletions: 3, durationMs: 45 });
+  panel.finishTool(null, { tool: 'shell', status: 'error', command: 'pytest -q', exitCode: 1, durationMs: 1200 });
+  panel.finishTool(null, { tool: 'shell', status: 'ok', command: 'pytest -q', exitCode: 0, filesChanged: 1, durationMs: 1500 });
+
+  const trailSnap = snapshots.at(-1);
+  const trailLines = trailSnap.filter(l => /^\s+[✓!–]\s/.test(l));
+  assert.equal(trailLines.length, 3, `Expected rolling 3-line trail, got:\n${trailSnap.join('\n')}`);
+  assert.equal(trailSnap.some(l => l.includes('old-step-1') || l.includes('old-step-2')), false, 'older steps must roll off the 3-line trail');
+  assert.match(trailLines[0], /✓ Edit train\.py \(\+14\/-3\) · 45ms/);
+  assert.match(trailLines[1], /! Shell pytest -q · exit 1 · 1\.2s/);
+  assert.match(trailLines[2], /✓ Shell pytest -q · 1 file · 1\.5s/);
+
+  // Round 2 after 30s elapsed -> shows split round vs total timing on wide and compact terminals
+  clockMs = 31000;
+  panel.setPhase('Thinking · round 2', { round: 2 });
+  clockMs = 35000; // 4.0s into round 2, 34s total
+  panel.setPhase('Thinking · round 2', { round: 2 });
+  assert.ok(snapshots.at(-1)[0].includes('4.0s (total 34s)'), `Expected wide split timing, got: ${snapshots.at(-1)[0]}`);
+
+  // Start background_job wait with command label + live tail output
+  const bgKey = panel.startTool({
+    tool: 'background_job',
+    action: 'wait',
+    jobId: 'bg-4',
+    command: 'CUDA_VISIBLE_DEVICES=0 python train.py --epochs 10',
+    matchRegex: 'Epoch 5',
+    outputLine: 'Epoch 1/10 loss=0.92',
+  });
+  let bgSnap = snapshots.at(-1);
+  assert.ok(bgSnap.some(l => l.includes('▸ Bg · wait bg-4 · train.py --epochs 10 (gpu:0) (/Epoch 5/)')), bgSnap.join('\n'));
+  assert.ok(bgSnap.some(l => l.includes('↳ Epoch 1/10 loss=0.92')), bgSnap.join('\n'));
+
+  // Live tail updates in-place as new output streams in
+  clockMs = 45000; // 10s elapsed on bg tool
+  panel.updateTool(bgKey, { outputLine: 'Epoch 3/10 loss=0.41 acc=0.89' });
+  bgSnap = snapshots.at(-1);
+  assert.ok(bgSnap.some(l => l.includes('↳ Epoch 3/10 loss=0.41 acc=0.89')), bgSnap.join('\n'));
+  assert.ok(bgSnap.some(l => /▸ Bg · wait bg-4 .* · 10s/.test(l)), bgSnap.join('\n'));
+
+  // Compact width (cols=56) switches to compact round/total timing and keeps every line strictly <= 56 cols
+  output.columns = 56;
+  output.emit('resize');
+  const midSnap = snapshots.at(-1);
+  assert.ok(midSnap[0].includes('14s/44s'), `Expected compact split timing, got: ${midSnap[0]}`);
+  for (const line of midSnap) {
+    assert.ok(displayWidth(line) <= 56, `Line exceeded 56 cols (${displayWidth(line)}): ${line}`);
+  }
+
+  // Short & narrow terminal (28 cols x 12 rows) clamps recent trail height to 1 and width strictly <= 28 cols
+  output.columns = 28;
+  output.rows = 12;
+  output.emit('resize');
+  const tinySnap = snapshots.at(-1);
+  const tinyTrail = tinySnap.filter(l => /^\s+[✓!–]\s/.test(l));
+  assert.equal(tinyTrail.length, 1, 'short terminal (12 rows) must clamp recent trail to 1 line');
+  for (const line of tinySnap) {
+    assert.ok(displayWidth(line) <= 28, `Line exceeded 28 cols (${displayWidth(line)}): ${line}`);
+  }
+
+  // Ultra-short terminal (8 rows) drops recent trail completely to avoid vertical overflow
+  output.rows = 8;
+  output.emit('resize');
+  assert.equal(snapshots.at(-1).filter(l => /^\s+[✓!–]\s/.test(l)).length, 0);
+
+  // Finish background_job wait and verify transcript preserves command label
+  output.columns = 100;
+  output.rows = 30;
+  panel.finishTool(bgKey, {
+    tool: 'background_job',
+    status: 'ok',
+    action: 'wait',
+    jobId: 'bg-4',
+    command: 'CUDA_VISIBLE_DEVICES=0 python train.py --epochs 10',
+    durationMs: 10000,
+  });
+  assert.ok(snapshots.at(-1).some(l => /✓ Bg wait bg-4 · train\.py --epochs 10/.test(l)), snapshots.at(-1).join('\n'));
+  panel.collapse({ status: 'ok' });
+  assert.equal(stored.length, 1);
+  assert.match(stored[0].content, /\[bg: wait bg-4\]  train\.py --epochs 10 \(gpu:0\) \(10s\)/);
+
+  // #17: Raw VT escape sequences in rejected/errored tool args must NEVER survive into the rendered live block
+  const rawSnaps = [];
+  const secPanel = createActivityPanel({
+    live: {
+      canLiveRender: true,
+      setLiveBlock(lines) { rawSnaps.push(lines); },
+      commitLiveBlock() {},
+      clearLiveBlock() {},
+    },
+    output: Object.assign(new EventEmitter(), { columns: 80, rows: 24 }),
+    style: plain,
+    maxRecentSteps: 3,
+    updateThrottleMs: 0,
+  });
+  secPanel.finishTool(null, { tool: 'shell', status: 'error', command: 'echo \x1b[2J\x1b[Hboom', error: 'bad \x1b]0;title\x07cmd' });
+  const renderedRaw = rawSnaps.at(-1).join('\n');
+  assert.equal(renderedRaw.includes('\x1b[2J'), false, 'escape sequence \\x1b[2J must be stripped from activity trail');
+  assert.equal(renderedRaw.includes('\x1b]0;'), false, 'OSC escape sequence must be stripped from activity trail');
+  secPanel.collapse({ status: 'ok' });
 });
 

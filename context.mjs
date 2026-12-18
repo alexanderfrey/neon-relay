@@ -30,7 +30,6 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
   // Track the latest write/read index per file path so we know which older read_file outputs are superseded.
   const latestMutationByPath = new Map();
   const latestFullReadByPath = new Map();
-  const callArgsById = new Map();
   const callArgsByMsgIdx = new Map();
 
   for (let i = 0; i < contents.length; i++) {
@@ -40,9 +39,8 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
     for (const part of msg.parts) {
       const fc = part?.functionCall;
       if (!fc) continue;
-      const info = { name: fc.name, args: fc.args || {} };
+      const info = { id: fc._auditCallId || fc.id || null, name: fc.name, args: fc.args || {} };
       callsInMsg.push(info);
-      if (fc.id) callArgsById.set(fc.id, info);
       const p = fc.args?.path || fc.args?.from;
       if (p) {
         if (fc.name === 'edit_file' || fc.name === 'multi_edit' || fc.name === 'write_file' || fc.name === 'delete_file' || fc.name === 'move_file') {
@@ -73,6 +71,13 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
 
     const isPausedMsg = Boolean(msg[auditPausedSym]);
     const prevCalls = callArgsByMsgIdx.get(msgIdx - 1) || [];
+    const prevCallsById = new Map();
+    const duplicatePrevIds = new Set();
+    for (const pc of prevCalls) {
+      if (!pc.id) continue;
+      if (prevCallsById.has(pc.id)) duplicatePrevIds.add(pc.id);
+      else prevCallsById.set(pc.id, pc);
+    }
     let callCursor = 0;
     let msgChanged = false;
 
@@ -94,7 +99,10 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
       }
       const fr = part?.functionResponse;
       if (!fr || !fr.response || typeof fr.response !== 'object') return part;
-      const callInfo = (fr.id && callArgsById.get(fr.id)) || prevCalls[callCursor++] || null;
+      const frId = fr._auditCallId || fr.id || null;
+      const byPrevId = frId && !duplicatePrevIds.has(frId) ? prevCallsById.get(frId) : null;
+      const callInfo = byPrevId || prevCalls[callCursor] || null;
+      callCursor++;
       const name = fr.name || callInfo?.name || '';
       const toolOccurrenceIndex = toolOccurrenceCounter.get(name) || 0;
       toolOccurrenceCounter.set(name, toolOccurrenceIndex + 1);
@@ -118,7 +126,7 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
             msgChanged = true;
             const nextResp = { ...resp, text: stub, _pruned: true };
             if (!isPausedMsg) {
-              prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr.id || null, tool: name, response: nextResp });
+              prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr._auditCallId || fr.id || null, tool: name, response: nextResp });
             }
             return {
               ...part,
@@ -144,7 +152,7 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
             msgChanged = true;
             const nextResp = { ...resp, content: stub, _pruned: true };
             if (!isPausedMsg) {
-              prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr.id || null, tool: name, response: nextResp });
+              prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr._auditCallId || fr.id || null, tool: name, response: nextResp });
             }
             return {
               ...part,
@@ -183,7 +191,7 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
           prunedCount++;
           msgChanged = true;
           if (!isPausedMsg) {
-            prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr.id || null, tool: name, response: nextResp });
+            prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr._auditCallId || fr.id || null, tool: name, response: nextResp });
           }
           return { ...part, functionResponse: { ...fr, response: nextResp } };
         }
@@ -203,7 +211,7 @@ export function pruneStaleToolOutputs(context, { keepRecentToolTurns = 4, minPru
             prunedCount++;
             msgChanged = true;
             if (!isPausedMsg) {
-              prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr.id || null, tool: name, response: nextResp });
+              prunedItems.push({ messageIndex: msgIdx, partIndex, toolOccurrenceIndex, toolCallId: fr._auditCallId || fr.id || null, tool: name, response: nextResp });
             }
             return { ...part, functionResponse: { ...fr, response: nextResp } };
           }

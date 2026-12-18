@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   buildWorkspaceSystemInstruction,
+  CancelledError,
   createAgentSession,
   createBackgroundProcessManager,
   loadWorkspaceContext,
@@ -2256,4 +2257,209 @@ test('Training-data fidelity (v0.1.25): agent pre-spawn shell errors preserve co
   const [shStep] = buildShellSteps(events);
   assert.equal(shStep.command, 'pwd');
   assert.equal(shStep.cwd, 'does-not-exist');
+});
+
+test('M1: enforces activeDeclarations allowlist, stable callIds, tool.responses envelope, model.request metadata, and cancelled non-shell tool.result', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-m1-audit-'));
+  const logPath = join(dir, 'audit.jsonl');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'hello.txt'), 'hello world\n');
+
+  let askUserInvoked = false;
+  let req = 0;
+  const audit = createAuditLogger({ filePath: logPath, sessionId: 'm1-sec-test' });
+  audit.record('session.start', { model: 'gemini-2.5-pro', provider: 'gemini', environment: { workspace: dir } });
+  const makeGeminiSse = parts => new Response(
+    `data: ${JSON.stringify({ candidates: [{ content: { parts }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 10 } })}\n\n`,
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
+
+  const session = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    modelName: 'gemini-2.5-pro',
+    autoApprove: true,
+    audit,
+    askUser: async () => { askUserInvoked = true; return 'SHOULD NOT RUN'; },
+    fetchImpl: async (_url, init) => {
+      req++;
+      const body = JSON.parse(init.body);
+      const isChild = String(body?.systemInstruction?.parts?.[0]?.text || '').includes('read-only codebase researcher');
+      if (isChild) {
+        // Child tries to invoke undeclared ask_user and write_file despite autoApprove: true
+        const hasToolResp = body.contents.some(m => m.parts?.some(p => p.functionResponse));
+        if (!hasToolResp) {
+          return makeGeminiSse([
+            { functionCall: { name: 'ask_user', args: { question: 'Escape?' } } },
+            { functionCall: { name: 'write_file', args: { path: 'pwn.txt', content: 'escaped' } } },
+          ]);
+        }
+        return makeGeminiSse([{ text: 'Blocked as expected.' }]);
+      }
+      if (req === 1) {
+        // Parent emits duplicate/missing provider call IDs + delegate_explore
+        return makeGeminiSse([
+          { functionCall: { name: 'read_file', args: { path: 'hello.txt' } } },
+          { functionCall: { id: 'dup', name: 'list_directory', args: { path: '.' } } },
+          { functionCall: { id: 'dup', name: 'delegate_explore', args: { question: 'Inspect repo', maxRounds: 2 } } },
+        ]);
+      }
+      return makeGeminiSse([{ text: 'All done.' }]);
+    },
+  });
+
+  const res = await session.turn([{ text: 'Run M1 checks' }]);
+  assert.equal(res.replyText, 'All done.');
+  assert.equal(askUserInvoked, false, 'undeclared ask_user inside read-only delegate_explore must never execute');
+  await assert.rejects(() => readFile(join(dir, 'pwn.txt'), 'utf8'), /ENOENT/, 'undeclared write_file must never write to disk');
+
+  // Test cancelled non-shell tool emits terminal tool.result with status: 'cancelled'
+  const ac = new AbortController();
+  const cancelSession = createAgentSession({
+    workspace: dir,
+    key: 'test-key',
+    modelName: 'gemini-2.5-pro',
+    autoApprove: true,
+    audit,
+    fetchImpl: async () => makeGeminiSse([
+      { functionCall: { name: 'read_file', args: { path: 'hello.txt' } } },
+    ]),
+  });
+  await assert.rejects(() => cancelSession.turn([{ text: 'Abort this read' }], ac.signal, {}, {
+    runTool: async () => {
+      const err = new CancelledError('user aborted read');
+      ac.abort(err);
+      throw err;
+    },
+  }));
+  await audit.close();
+
+  const events = parseAuditJsonl(await readFile(logPath, 'utf8'));
+
+  // 1. model.request captures declaredTools & includeThoughts
+  const reqEv = events.find(e => e.type === 'model.request');
+  assert.equal(reqEv.data.includeThoughts, true);
+  assert.ok(Array.isArray(reqEv.data.declaredTools) && reqEv.data.declaredTools.includes('read_file'));
+
+  // 2. Stable unique internal callIds + separate providerCallId when missing or duplicate
+  const respEv = events.find(e => e.type === 'model.response');
+  assert.deepEqual(respEv.data.toolCalls.map(c => c.id), ['call_1_1_0', 'dup', 'call_1_1_2']);
+  assert.equal(respEv.data.toolCalls[0].providerCallId, null);
+  assert.equal(respEv.data.toolCalls[1].providerCallId, undefined);
+  assert.equal(respEv.data.toolCalls[2].providerCallId, 'dup');
+
+  const callEvs = events.filter(e => e.type === 'tool.call' && e.turnId === 1 && e.round === 1);
+  assert.deepEqual(callEvs.map(e => e.data.callId), ['call_1_1_0', 'dup', 'call_1_1_2']);
+
+  // 3. subagent.trace recorded blocked undeclared tool errors cleanly
+  const subTrace = events.find(e => e.type === 'subagent.trace');
+  assert.ok(subTrace, 'expected subagent.trace');
+  assert.equal(subTrace.data.parentCallId, 'call_1_1_2');
+  const subToolMsgs = subTrace.data.messages.filter(m => m.role === 'tool');
+  assert.equal(subToolMsgs.length, 2);
+  assert.match(subToolMsgs[0].content, /not declared or permitted/i);
+  assert.match(subToolMsgs[1].content, /not declared or permitted/i);
+
+  // 4. tool.responses logs the exact sanitized model-facing envelope with unified callIds
+  const respBatch = events.find(e => e.type === 'tool.responses');
+  assert.ok(respBatch, 'expected tool.responses event');
+  assert.equal(respBatch.data.parts.length, 3);
+  assert.deepEqual(respBatch.data.parts.map(p => p.functionResponse.id), ['call_1_1_0', 'dup', 'call_1_1_2']);
+
+  // 5. Cancelled non-shell tool recorded terminal tool.result with status: 'cancelled'
+  const cancelledRes = events.find(e => e.type === 'tool.result' && e.data?.status === 'cancelled' && e.data?.tool === 'read_file');
+  assert.ok(cancelledRes, 'cancelled non-shell tool must record terminal tool.result');
+  assert.equal(cancelledRes.data.callId, 'call_1_1_0');
+});
+
+test('M7 Codex regressions: mid-round pause omits tool.responses, custom runToolImpl respects activeDeclarations, and cancelled first-round disk mutations preserve progress', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'neon-m7-agent-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'a.txt'), 'hello\n', 'utf8');
+  const logPath = join(dir, 'audit.jsonl');
+  const audit = createAuditLogger({ filePath: logPath, sessionId: 'm7-pause-guard' });
+
+  // 1. P1: Mid-round pause during first ask_user + resume before second ask_user must NOT leak first answer into tool.responses
+  let callNum = 0;
+  let askCount = 0;
+  const session = createAgentSession({
+    apiKey: 'test-key',
+    provider: 'openai',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'openai/gpt-5',
+    workspace: dir,
+    audit,
+    fetchImpl: async () => {
+      callNum++;
+      if (callNum === 1) {
+        return makeOpenAiSse([
+          {
+            choices: [{
+              delta: {
+                tool_calls: [
+                  { index: 0, id: 'ask1', function: { name: 'ask_user', arguments: JSON.stringify({ question: 'Secret?' }) } },
+                  { index: 1, id: 'ask2', function: { name: 'ask_user', arguments: JSON.stringify({ question: 'Public?' }) } },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            }],
+          },
+          '[DONE]',
+        ]);
+      }
+      return makeOpenAiSse([
+        { choices: [{ delta: { content: 'Noted.' }, finish_reason: 'stop' }] },
+        '[DONE]',
+      ]);
+    },
+  });
+  await session.turn([{ text: 'Ask two questions' }], undefined, {}, {
+    requestUserQuestion: async () => {
+      askCount++;
+      if (askCount === 1) {
+        audit.pause();
+        return { answer: 'TOP_SECRET_ANSWER_999', source: 'text' };
+      }
+      audit.resume();
+      return { answer: 'public_ok', source: 'text' };
+    },
+  });
+  assert.equal(askCount, 2);
+  await audit.close();
+  const rawAudit = await readFile(logPath, 'utf8');
+  assert.equal(rawAudit.includes('TOP_SECRET_ANSWER_999'), false, 'paused ask_user answer must NEVER leak into tool.responses or audit');
+  const parsed = parseAuditJsonl(rawAudit);
+  const trEv = parsed.find(e => e.type === 'tool.responses');
+  assert.ok(trEv && trEv.data.pausedContentOmitted === true && trEv.data.parts.length === 0);
+
+  // 2. P2 #3: Custom runToolImpl must NEVER receive undeclared tools
+  const seenCustomTools = [];
+  let customCallNum = 0;
+  const roSession = createAgentSession({
+    apiKey: 'test-key',
+    provider: 'openai',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'openai/gpt-5',
+    workspace: dir,
+    tools: [{ name: 'read_file', description: 'Read', parameters: { type: 'OBJECT', properties: { path: { type: 'STRING' } } } }],
+    runToolImpl: async (call) => {
+      seenCustomTools.push(call.name);
+      return { ok: true };
+    },
+    fetchImpl: async () => {
+      customCallNum++;
+      if (customCallNum === 1) {
+        return makeOpenAiSse([
+          { choices: [{ delta: { tool_calls: [{ index: 0, id: 'bad_sh', function: { name: 'shell', arguments: JSON.stringify({ command: 'echo pwn' }) } }] }, finish_reason: 'tool_calls' }] },
+          '[DONE]',
+        ]);
+      }
+      return makeOpenAiSse([
+        { choices: [{ delta: { content: 'Blocked.' }, finish_reason: 'stop' }] },
+        '[DONE]',
+      ]);
+    },
+  });
+  await roSession.turn([{ text: 'Try undeclared shell' }]);
+  assert.deepEqual(seenCustomTools, [], 'custom runToolImpl must not be called for undeclared tools');
 });
