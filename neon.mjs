@@ -11,6 +11,8 @@ import {
   createAgentSession,
   createRedactor,
   declarations,
+  defaultRequestTimeoutMs,
+  defaultStreamIdleTimeoutMs,
   defaultSystemInstruction,
   display,
   effortLevels,
@@ -464,10 +466,10 @@ async function main() {
       enableBackgroundCompaction: true,
       shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
       offlineWaitMs: parseOfflineWaitMs(getConfigValue(['NEON_OFFLINE_WAIT_SECONDS'], process.env, localEnv)),
-      requestTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_REQUEST_TIMEOUT_SECONDS'], process.env, localEnv)),
-      streamIdleTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_IDLE_TIMEOUT_SECONDS'], process.env, localEnv)),
+      requestTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_REQUEST_TIMEOUT_SECONDS'], process.env, localEnv), defaultRequestTimeoutMs),
+      streamIdleTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_IDLE_TIMEOUT_SECONDS'], process.env, localEnv), defaultStreamIdleTimeoutMs),
       ...(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv)
-        ? { streamProgressTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv), 360_000) }
+        ? { streamProgressTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv), defaultStreamIdleTimeoutMs * 2) }
         : {}),
       pricing,
       onBackgroundExit(info) {
@@ -959,10 +961,10 @@ async function main() {
     })(),
     enableBackgroundCompaction: interactiveChat,
     offlineWaitMs: parseOfflineWaitMs(getConfigValue(['NEON_OFFLINE_WAIT_SECONDS'], process.env, localEnv)),
-    requestTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_REQUEST_TIMEOUT_SECONDS'], process.env, localEnv)),
-    streamIdleTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_IDLE_TIMEOUT_SECONDS'], process.env, localEnv)),
+    requestTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_REQUEST_TIMEOUT_SECONDS'], process.env, localEnv), defaultRequestTimeoutMs),
+    streamIdleTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_IDLE_TIMEOUT_SECONDS'], process.env, localEnv), defaultStreamIdleTimeoutMs),
     ...(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv)
-      ? { streamProgressTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv), 360_000) }
+      ? { streamProgressTimeoutMs: parseTimeoutMs(getConfigValue(['NEON_STREAM_PROGRESS_TIMEOUT_SECONDS'], process.env, localEnv), defaultStreamIdleTimeoutMs * 2) }
       : {}),
     shouldTrackFileChanges: () => Boolean(reviewer?.enabled),
     pricing,

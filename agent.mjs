@@ -374,7 +374,10 @@ export function formatOfflineDuration(ms) {
   return hrs > 0 ? `${hrs}h ${pad(mins)}m` : `${mins}m ${pad(secs)}s`;
 }
 
-export function parseTimeoutMs(value, defaultMs = 180_000) {
+export const defaultRequestTimeoutMs = 300_000;
+export const defaultStreamIdleTimeoutMs = 600_000;
+
+export function parseTimeoutMs(value, defaultMs = defaultRequestTimeoutMs) {
   if (value === undefined || value === null || String(value).trim() === '') return defaultMs;
   const normalized = String(value).trim().toLowerCase();
   if (normalized === '0' || normalized === 'off' || normalized === 'false' || normalized === 'no' || normalized === 'infinite' || normalized === 'none') {
@@ -2990,8 +2993,8 @@ export function createAgentSession({
   offlineWaitMs = 30 * 60 * 1000,
   offlineInitialBackoffMs = 1000,
   offlineMaxBackoffMs = 15_000,
-  requestTimeoutMs = 180_000,
-  streamIdleTimeoutMs = 180_000,
+  requestTimeoutMs = defaultRequestTimeoutMs,
+  streamIdleTimeoutMs = defaultStreamIdleTimeoutMs,
   streamProgressTimeoutMs = undefined,
   maxTimeoutRetries = 3,
 } = {}) {

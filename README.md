@@ -390,9 +390,9 @@ Slash commands execute immediately — even while a task is running:
 | `--update` / `-v, --version` / `-h, --help` | — | — | Self-update standalone binary, print version, or print CLI help |
 | — | `NEON_POST_EDIT_CHECK` | `1` | Fast post-edit check (`node --check`, `JSON.parse`, `ruff` / `py_compile`), `0` to disable, or custom command |
 | — | `NEON_OFFLINE_WAIT_SECONDS` | `1800` | Seconds to wait & auto-resume on network disconnect (`0` to disable, `infinite` to wait forever) |
-| — | `NEON_REQUEST_TIMEOUT_SECONDS` | `180` | Seconds to wait for initial API response headers (`0` to disable) |
-| — | `NEON_STREAM_IDLE_TIMEOUT_SECONDS` | `180` | Seconds of stream inactivity before timing out (resets on every received chunk; `0` to disable) |
-| — | `NEON_STREAM_PROGRESS_TIMEOUT_SECONDS` | `360` | Max seconds without meaningful model events (guards against keepalive-only zombies; `0` to disable) |
+| — | `NEON_REQUEST_TIMEOUT_SECONDS` | `300` | Seconds to wait for initial API response headers (`0` to disable) |
+| — | `NEON_STREAM_IDLE_TIMEOUT_SECONDS` | `600` | Seconds of stream inactivity before timing out (resets on every received chunk; `0` to disable) |
+| — | `NEON_STREAM_PROGRESS_TIMEOUT_SECONDS` | `1200` | Max seconds without meaningful model events (guards against keepalive-only zombies; `0` to disable) |
 | — | `NEON_PLAN_MAX_RETRIES` | `8` | Max automatic retries per plan milestone on transient errors (`0` to disable, `infinite` to retry indefinitely) |
 | — | `NEON_BELL` | `1` | Terminal bell / OSC 9 notification on approvals, long turns (≥15s), and background job exits (`0` to disable) |
 | — | `NEON_HISTORY_FILE` | `~/.neon/history` | Persistent CLI prompt history file (`0` or `off` to disable) |

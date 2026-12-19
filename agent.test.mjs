@@ -9,6 +9,8 @@ import {
   CancelledError,
   createAgentSession,
   createBackgroundProcessManager,
+  defaultRequestTimeoutMs,
+  defaultStreamIdleTimeoutMs,
   isNetworkDisconnectError,
   isTimeoutError,
   loadWorkspaceContext,
@@ -2471,10 +2473,12 @@ test('split headers/stream-idle timeouts do not kill active streams, retry timeo
   const dir = await mkdtemp(join(tmpdir(), 'neon-agent-timeouts-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  // 1. Helpers distinguish TimeoutError from network disconnects
-  assert.equal(parseTimeoutMs('', 180_000), 180_000);
-  assert.equal(parseTimeoutMs('0', 180_000), 0);
-  assert.equal(parseTimeoutMs('45', 180_000), 45_000);
+  // 1. Helpers distinguish TimeoutError from network disconnects and expose raised defaults
+  assert.equal(defaultRequestTimeoutMs, 300_000);
+  assert.equal(defaultStreamIdleTimeoutMs, 600_000);
+  assert.equal(parseTimeoutMs('', defaultStreamIdleTimeoutMs), 600_000);
+  assert.equal(parseTimeoutMs('0', defaultStreamIdleTimeoutMs), 0);
+  assert.equal(parseTimeoutMs('45', defaultStreamIdleTimeoutMs), 45_000);
   const timeoutErr = Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' });
   assert.equal(isTimeoutError(timeoutErr), true);
   assert.equal(isNetworkDisconnectError(timeoutErr), false);
